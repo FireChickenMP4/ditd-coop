@@ -251,6 +251,31 @@
   - 当前 PoC 阶段：本仓库 `/home/fcmp4/workspace/DITD/` 已 `git init`，`.local/` 通过 `.git/info/exclude` 排除（存本地副本/工具/反编译/日志，不进仓库）；正式拆分时可新建两个 repo，`src/Probe` 可作为 `ditd-framework` 的起点。
   - 后续可做 mod 启动器：选择 vanilla / mod engine；vanilla 方案可用 `--no-mods`（MelonLoader 仍加载但跳过 mod）或独立干净副本/不同 prefix；modded 用 `WINEDLLOVERRIDES=winhttp=n,b` + MelonLoader。
 
+### 4.6 平台范围与 host/client 代码组织建议
+
+**平台范围（Proton 的影响）**
+- 本 PoC 跑的是游戏的 **Windows x64 IL2CPP 构建**，在 Linux 上只是用 Proton 包一层 Wine；mod 是 net6.0 的 Windows DLL，在 Wine 里看到的路径/环境都是 Windows 语义（`Z:\...`、`AppData\LocalLow`）。因此不需要给 mod 做 Linux 原生移植，也不需要考虑 Proton 与 Windows 之间的 ABI 差异。
+- 建议正式项目**只支持 Windows x64 构建**（Steam 直接运行或 Proton/Steam Deck 运行都一样），不处理 macOS 原生版（游戏有 macOS 版本，但 IL2CPP mod loader 支持度与 Windows 不同，首版直接排除）。host 和 client 必须使用**相同的游戏版本 + 相同的 mod 版本 + 相同的引擎版本**，握手时校验版本号并在不一致时拒绝连接。
+- CI/自动化测试只需 Linux + Proton（本 PoC 已验证），或 Windows 原生跑同样流程。
+
+**为什么需要把 host / client 代码隔开**
+- 虽然 host 也是玩家（listen-server 模式：host 进程里同时跑权威逻辑和本地玩家），但**权威逻辑**和**客户端逻辑**的职责完全不同：前者只有 host 能执行，后者只做输入发送、状态镜像和表现。如果混在一个类里，很容易出现“client 也改了本地战斗状态导致不同步”或者 host 代码泄漏进 client 路径的问题，后续做断线重连、状态校验会非常难。
+
+**建议的模块/项目拆分（由内到外）**
+- `Coop.Protocol`：纯 .NET（尽量不引用 Il2Cpp）的共享库：消息 DTO、序列化（建议 JSON 或内存二进制）、协议版本、玩家 ID、消息类型、状态 hash、错误码。可单测、可作为引擎和 coop 之间的契约。
+- `Coop.Runtime` / `Coop.Core`：纯逻辑：回合/会话状态机、动作校验、重放/去重、序号 ack、snapshot/delta 合并；不直接访问 UnityEngine/IL2CPP 对象，靠适配器接口与游戏交互。
+- `Coop.Host`（server 端）：`ICoopAuthority` 的实现 + 游戏权威适配器。只允许在 host 进程创建：把 client 意图（`PlaceDice/FinishTurn/...`）应用到真实游戏逻辑，产出事件/快照/hash 广播；本地玩家也走同一套意图路径（本地环回），不要为本地玩家写特权捷径，避免 host/remote 行为不一致。
+- `Coop.Client`：`ICoopView` 的实现：只保存 host 同步来的镜像状态，发送输入意图，接收事件并驱动表现/UI；不直接修改权威 run/battle 状态。client 进程里不应该引用 `Coop.Host` 类型。
+- `Coop.Transport.*`：`ITransport` 接口的 LAN TCP 实现、后续 Steam（SteamNetworkingMessages）实现；只负责收发字节/消息，不理解游戏逻辑。
+- `Engine/Adapter`：与游戏强耦合的 MelonLoader/Harmony 钩子、IL2CPP 反射/存档读写、状态快照读写，集中在适配器层；尽量薄，把数据转成 `Coop.Runtime` 的纯数据模型。引擎本身不包含联机业务规则。
+
+**代码层面的硬边界建议**
+- host 与 client 共用 `Coop.Protocol`/`Coop.Runtime`，但 `Coop.Host` 与 `Coop.Client` 分别引用、分别编译成独立程序集（或至少独立 namespace + 明确目录）；client 只暴露 `ICoopView`，host 只暴露 `ICoopAuthority`，两边不直接互相调用。
+- 所有状态变更只通过 host 广播的 `Snapshot/Delta/Event` 应用到 client；client 的输入只是**意图**，必须等 host ack 后才体现在权威状态里。
+- host 也是玩家的本地视图同样通过 `ICoopView` 读取，避免 host 代码直接读真实游戏对象给 UI/逻辑用，保证 host 与 remote 视图一致性。
+- 协议带 `protocolVersion` + `gameVersion` + `modVersion`；每条消息带 `seq`/`ack`；周期发送状态 hash（可在 `Coop.Runtime` 用纯逻辑计算），发现不一致时拒绝继续或请求全量 snapshot。
+- 联机入口做成 `CoopSession.StartHost()/StartClient()`，不要散落在 Harmony patch 里；patch 只负责把游戏事件转成适配器事件。
+
 ### 4.5 自动化测试（用户问题）
 
 - 结论：**本机自动化可行**，Probe mod + TCP 控制服务已验证无键鼠跑完整流程；不需要用户一直协助。
