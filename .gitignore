@@ -4,5 +4,12 @@ src/**/obj/
 scripts/__pycache__/
 *.pyc
 
-# Local-only working files are excluded via .git/info/exclude:
-#   .local/ (game copy, Proton prefix, tools, decompiled sources, logs)
+# Local-only game copy, Proton prefixes, tools, decompiled sources, and logs
+# (Never commit game binaries, assets, or decompiled IL2CPP outputs)
+.local/
+*.bytes
+*.assets
+*.resource
+GameAssembly.dll
+global-metadata.dat
+Assembly-CSharp.dll
