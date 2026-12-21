@@ -1,0 +1,52 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Nullable>enable</Nullable>
+    <AssemblyName>DitdCoop.GameAdapter</AssemblyName>
+    <RootNamespace>DitdCoop.GameAdapter</RootNamespace>
+    <NoWarn>$(NoWarn);CS0618;CS0619</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\DitdFramework\DitdFramework.csproj" Private="false" />
+    <ProjectReference Include="..\DitdCoop.Protocol\DitdCoop.Protocol.csproj" Private="false" />
+    <ProjectReference Include="..\DitdCoop.Core\DitdCoop.Core.csproj" Private="false" />
+    <ProjectReference Include="..\DitdCoop.Transport.Lan\DitdCoop.Transport.Lan.csproj" Private="false" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="0Harmony">
+      <HintPath>$(MelonLoaderDir)/0Harmony.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="MelonLoader">
+      <HintPath>$(MelonLoaderDir)/MelonLoader.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Il2CppInterop.Runtime">
+      <HintPath>$(MelonLoaderDir)/Il2CppInterop.Runtime.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Assembly-CSharp">
+      <HintPath>$(Il2CppDir)/Assembly-CSharp.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Il2Cppmscorlib">
+      <HintPath>$(Il2CppDir)/Il2Cppmscorlib.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.CoreModule">
+      <HintPath>$(Il2CppDir)/UnityEngine.CoreModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+  <Target Name="CopyToGame" AfterTargets="Build">
+    <MakeDir Directories="$(GameDir)/Mods;$(GameDir)/UserLibs" />
+    <Copy SourceFiles="$(OutputPath)$(AssemblyName).dll" DestinationFolder="$(GameDir)/Mods" SkipUnchangedFiles="true" />
+    <!-- 纯 .NET 依赖放入 UserLibs，符合 MelonLoader 依赖加载约定 -->
+    <Copy SourceFiles="$(MSBuildThisFileDirectory)../DitdCoop.Protocol/bin/$(Configuration)/DitdCoop.Protocol.dll" DestinationFolder="$(GameDir)/UserLibs" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="$(MSBuildThisFileDirectory)../DitdCoop.Core/bin/$(Configuration)/DitdCoop.Core.dll" DestinationFolder="$(GameDir)/UserLibs" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="$(MSBuildThisFileDirectory)../DitdCoop.Transport.Lan/bin/$(Configuration)/DitdCoop.Transport.Lan.dll" DestinationFolder="$(GameDir)/UserLibs" SkipUnchangedFiles="true" />
+    <Message Text="Copied $(AssemblyName).dll to $(GameDir)/Mods and runtime dependencies to $(GameDir)/UserLibs" Importance="high" />
+  </Target>
+</Project>

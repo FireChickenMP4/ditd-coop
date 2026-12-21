@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Nullable>enable</Nullable>
+    <AssemblyName>DitdCoop.Transport.Lan</AssemblyName>
+    <RootNamespace>DitdCoop.Transport.Lan</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\DitdCoop.Protocol\DitdCoop.Protocol.csproj" />
+    <ProjectReference Include="..\DitdCoop.Core\DitdCoop.Core.csproj" />
+  </ItemGroup>
+</Project>

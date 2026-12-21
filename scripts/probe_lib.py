@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Small helper library for talking to the DITD probe mod and niri."""
-import json, socket, subprocess, time
+import json, os, socket, subprocess, time
 
-HOST, PORT = "127.0.0.1", 17890
+HOST = "127.0.0.1"
+DEFAULT_PORT = int((os.environ.get("DITD_BRIDGE_PORT") or "").strip() or "17890")
+PORT = DEFAULT_PORT
 
-def send(cmd, timeout=20):
-    with socket.create_connection((HOST, PORT), timeout=timeout) as s:
+
+def send(cmd, timeout=20, port=None):
+    target_port = PORT if port is None else int(port)
+    with socket.create_connection((HOST, target_port), timeout=timeout) as s:
         s.sendall((cmd + "\n").encode("utf-8"))
         data = b""
         while not data.endswith(b"\n"):
@@ -15,18 +19,20 @@ def send(cmd, timeout=20):
             data += chunk
     return data.decode("utf-8", "replace").rstrip("\n")
 
-def cmd_json(cmd, timeout=25):
-    raw = send(cmd, timeout=timeout)
+
+def cmd_json(cmd, timeout=25, port=None):
+    raw = send(cmd, timeout=timeout, port=port)
     if raw.startswith("ERR"):
         raise RuntimeError(f"{cmd}: {raw}")
     return json.loads(raw)
 
-def wait_for(pred, timeout=40, interval=1.0, what=""):
+
+def wait_for(pred, timeout=40, interval=1.0, what="", port=None):
     t0 = time.time()
     last = None
     while time.time() - t0 < timeout:
         try:
-            last = cmd_json("status")
+            last = cmd_json("status", port=port)
             if pred(last):
                 return last
         except Exception as e:

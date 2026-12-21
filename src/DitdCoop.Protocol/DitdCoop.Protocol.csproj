@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- 纯 .NET 6 协议层：不引用任何游戏或 MelonLoader 程序集，便于离线测试 -->
+  <PropertyGroup>
+    <Nullable>enable</Nullable>
+    <AssemblyName>DitdCoop.Protocol</AssemblyName>
+    <RootNamespace>DitdCoop.Protocol</RootNamespace>
+  </PropertyGroup>
+</Project>

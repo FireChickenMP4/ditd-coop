@@ -24,7 +24,11 @@ namespace DitdProbe;
 
 public class ProbeMod : MelonMod
 {
-    public const int Port = 17890;
+    public const int DefaultPort = 17890;
+
+    public static int ActivePort { get; } = ResolvePort();
+    public static int Port => ActivePort;
+    public static string InstanceTag { get; } = ResolveInstanceTag();
 
     private static TcpListener _listener;
     private static Thread _acceptThread;
@@ -57,7 +61,7 @@ public class ProbeMod : MelonMod
             Application.targetFrameRate = 60;
             Ready = true;
             StartServer();
-            LoggerInstance.Msg($"DITD Probe listening on 127.0.0.1:{Port}, logs at {LogDir}");
+            LoggerInstance.Msg($"DITD Probe listening on 127.0.0.1:{ActivePort}, logs at {LogDir}");
         }
         catch (Exception ex)
         {
@@ -108,7 +112,34 @@ public class ProbeMod : MelonMod
         try { _listener?.Stop(); } catch { }
     }
 
-    public static string LogDir => Path.Combine(MelonEnvironment.UserDataDirectory, "DitdProbe");
+    public static string LogDir => string.IsNullOrEmpty(InstanceTag)
+        ? Path.Combine(MelonEnvironment.UserDataDirectory, "DitdProbe")
+        : Path.Combine(MelonEnvironment.UserDataDirectory, "DitdProbe", InstanceTag);
+
+    private static int ResolvePort()
+    {
+        string raw = Environment.GetEnvironmentVariable("DITD_BRIDGE_PORT");
+        return int.TryParse(raw, out int port) && port > 0 && port <= 65535 ? port : DefaultPort;
+    }
+
+    private static string ResolveInstanceTag()
+    {
+        string raw = Environment.GetEnvironmentVariable("DITD_INSTANCE_TAG") ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+        var sb = new StringBuilder(raw.Length);
+        foreach (char ch in raw.Trim())
+        {
+            // 与 scripts/launch-instance.sh 的校验保持一致：仅允许 ASCII [a-zA-Z0-9_-]
+            bool allowed = (ch >= 'a' && ch <= 'z')
+                || (ch >= 'A' && ch <= 'Z')
+                || (ch >= '0' && ch <= '9')
+                || ch == '-'
+                || ch == '_';
+            if (allowed) sb.Append(ch);
+        }
+        string tag = sb.ToString();
+        return tag.Length > 64 ? tag.Substring(0, 64) : tag;
+    }
 
     public static void LogEvent(string message)
     {
@@ -127,7 +158,7 @@ public class ProbeMod : MelonMod
 
     private static void StartServer()
     {
-        _listener = new TcpListener(IPAddress.Loopback, Port);
+        _listener = new TcpListener(IPAddress.Loopback, ActivePort);
         _listener.Start();
         _running = true;
         _acceptThread = new Thread(AcceptLoop) { IsBackground = true, Name = "DitdProbeServer" };
@@ -676,6 +707,8 @@ public class ProbeMod : MelonMod
         var sb = new StringBuilder();
         sb.Append("{\"ok\":true");
         sb.Append(",\"t\":").Append(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        sb.Append(",\"instance_tag\":\"").Append(Esc(InstanceTag)).Append('"');
+        sb.Append(",\"bridge_port\":").Append(ActivePort);
         try { sb.Append(",\"scene\":\"").Append(Esc(SceneManager.GetActiveScene().name)).Append('"'); } catch { }
         try
         {

@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Nullable>enable</Nullable>
+    <AssemblyName>DitdCoop.Core</AssemblyName>
+    <RootNamespace>DitdCoop.Core</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\DitdCoop.Protocol\DitdCoop.Protocol.csproj" />
+  </ItemGroup>
+</Project>

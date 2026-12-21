@@ -1,0 +1,13 @@
+<Project>
+  <!-- 所有 src 下项目共享构建属性；本地游戏程序集路径可通过 -p:GameDir=... 覆盖 -->
+  <PropertyGroup>
+    <GameDir Condition="'$(GameDir)' == ''">$(MSBuildThisFileDirectory)../.local/game</GameDir>
+    <MelonLoaderDir>$(GameDir)/MelonLoader/net6</MelonLoaderDir>
+    <Il2CppDir>$(GameDir)/MelonLoader/Il2CppAssemblies</Il2CppDir>
+    <TargetFramework>net6.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <PlatformTarget>x64</PlatformTarget>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+  </PropertyGroup>
+</Project>
