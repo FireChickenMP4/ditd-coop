@@ -27,6 +27,8 @@ public sealed class CoopSession
     // 心跳参数同时驱动连接超时判定与 UI/看门狗重发节奏，公开常量供测试与适配层共享。
     public const int HeartbeatIntervalMs = 3000;
     public const int HeartbeatTimeoutMs = 15000;
+    public const int HandshakeTimeoutMs = 10000;
+    public const int MaxFramesPerTick = 64;
 
     private readonly ITransport _transport;
     private readonly string _localPlayerName;
@@ -34,8 +36,12 @@ public sealed class CoopSession
     private readonly int _maxPlayers;
     private readonly EnemyLedger _ledger = new();
     private readonly TurnBarrierCoordinator _barrier = new();
+    private readonly EnemyPhaseCoordinator _enemyPhase = new();
     private readonly Dictionary<int, TeammateStatusMessage> _teammates = new();
     private readonly Dictionary<(int BattleId, int TurnNumber, TurnBarrierPhase Phase), TurnBarrierReleaseMessage> _releasedMessages = new();
+    private readonly HashSet<int> _downedPlayers = new();
+    private readonly HashSet<string> _processedDonationIds = new();
+    private readonly HashSet<(int BattleId, int TurnNumber, string PhaseName, int DefenderId)> _seenEnemyPhaseGrants = new();
 
     private PlayerId _localPlayerId;
     private CoopSessionState _state = CoopSessionState.Disconnected;
@@ -53,6 +59,13 @@ public sealed class CoopSession
     private string? _lastError;
     private long _lastHeartbeatSentUtcMs;
     private long _lastPeerActivityUtcMs;
+    private long _connectingStartedUtcMs;
+    private long _lastResyncRequestUtcMs;
+    private int _activeEnemyPhaseDefenderId;
+    private string? _activeEnemyPhaseName;
+    private EnemyPhaseTurnGrantMessage? _latestEnemyPhaseGrant;
+    private bool _teamDefeated;
+    private int _battleVictoryNotifiedId;
     private bool _peerDisconnectNotified;
     private string? _peerDisconnectedReason;
     // Hello 仅允许在主线程 Tick 中发送，避免后台建连线程与 Tick 竞争 _nextSeq
@@ -101,6 +114,21 @@ public sealed class CoopSession
         new Dictionary<int, TeammateStatusMessage>(_teammates);
     public string? LastError => _lastError;
     public string? PeerDisconnectedReason => _peerDisconnectedReason;
+    public int MaxPlayers => _maxPlayers;
+    public IReadOnlyList<int> AttackOrder =>
+        _lobbyState != null && _lobbyState.AttackOrder.Count > 0
+            ? new List<int>(_lobbyState.AttackOrder)
+            : GetLobbyPlayerIdsRaw();
+    public IReadOnlyList<int> DownedPlayerIds => _downedPlayers.OrderBy(id => id).ToArray();
+    public int ActiveEnemyPhaseDefenderId => _activeEnemyPhaseDefenderId;
+    public string ActiveEnemyPhaseName => _activeEnemyPhaseName ?? string.Empty;
+    public long LastResyncRequestUtcMs => _lastResyncRequestUtcMs;
+
+    /// <summary>查询指定战斗与回合的屏障阶段是否已经释放，避免对已释放阶段重复拦截。</summary>
+    public bool IsBarrierReleased(int battleId, int turnNumber, TurnBarrierPhase phase)
+    {
+        return _releasedKeys.Contains((battleId, turnNumber, phase));
+    }
 
     public event Action<LobbyStateMessage>? LobbyUpdated;
     public event Action<string>? HandshakeRejected;
@@ -112,6 +140,13 @@ public sealed class CoopSession
     public event Action<TeammateStatusMessage>? TeammateStatusReceived;
     public event Action<string>? PeerDisconnected;
     public event Action<string>? LogMessage;
+    public event Action<AttackOrderUpdateMessage>? AttackOrderUpdated;
+    public event Action<EnemySummonedMessage>? EnemySummoned;
+    public event Action<EnemyPhaseTurnGrantMessage>? EnemyPhaseTurnGranted;
+    public event Action<PlayerDownedMessage>? PlayerDownedReceived;
+    public event Action<TeamDefeatedMessage>? TeamDefeated;
+    public event Action<BattleVictoryReviveMessage>? BattleVictoryReviveReceived;
+    public event Action<DonateHealthAppliedMessage>? DonateHealthAppliedReceived;
 
     public async Task StartAsync(CancellationToken ct = default)
     {
@@ -154,6 +189,17 @@ public sealed class CoopSession
         _nextSeq = 1;
         _lastHeartbeatSentUtcMs = 0;
         _lastPeerActivityUtcMs = 0;
+        _connectingStartedUtcMs = 0;
+        _lastResyncRequestUtcMs = 0;
+        _downedPlayers.Clear();
+        _processedDonationIds.Clear();
+        _seenEnemyPhaseGrants.Clear();
+        _enemyPhase.Reset();
+        _activeEnemyPhaseDefenderId = 0;
+        _activeEnemyPhaseName = null;
+        _latestEnemyPhaseGrant = null;
+        _teamDefeated = false;
+        _battleVictoryNotifiedId = 0;
         _peerDisconnectNotified = false;
         _peerDisconnectedReason = null;
         _barrier.Reset(0, 0, TurnBarrierPhase.SelectReady);
@@ -173,14 +219,19 @@ public sealed class CoopSession
         {
             // 传输建连完成后由主线程发送握手，确保 _nextSeq 与状态机无竞态
             if (_state == CoopSessionState.Disconnected)
+            {
                 _state = CoopSessionState.Connecting;
+                _connectingStartedUtcMs = NowMs();
+            }
             _helloSent = true;
             SendHello();
             Log("client connecting, hello sent");
         }
 
-        while (_transport.TryDequeue(out byte[] payload))
+        int processedFrames = 0;
+        while (processedFrames < MaxFramesPerTick && _transport.TryDequeue(out byte[] payload))
         {
+            processedFrames++;
             // 连接已断开时丢弃残留帧，避免对已结束会话继续裁决与推进回合
             if (_state == CoopSessionState.Disconnected) continue;
             try
@@ -194,8 +245,10 @@ public sealed class CoopSession
             }
         }
 
-        // 先处理完已到达帧再判定心跳，避免刚到的合法消息被误判为超时
-        ProcessHeartbeat(NowMs());
+        // 先处理完已到达帧再判定心跳与握手超时，避免刚到的合法消息被误判
+        long now = NowMs();
+        ProcessHeartbeat(now);
+        ProcessHandshakeTimeout(now);
         ProcessPendingDisconnect();
     }
 
@@ -205,8 +258,8 @@ public sealed class CoopSession
         if (!IsHost) throw new InvalidOperationException("only host can start a run");
         if (_state != CoopSessionState.Lobby)
             throw new InvalidOperationException("run can only be started from lobby");
-        if (sessionSeed == -1 || sessionSeed == 999)
-            throw new ArgumentException("sessionSeed must not be -1 or 999", nameof(sessionSeed));
+        if (sessionSeed < 0 || sessionSeed == 999)
+            throw new ArgumentException("sessionSeed must be non-negative and not 999", nameof(sessionSeed));
         if (string.IsNullOrWhiteSpace(difficulty))
             throw new ArgumentException("difficulty is required", nameof(difficulty));
 
@@ -251,6 +304,15 @@ public sealed class CoopSession
         _releasedMessages.Clear();
         _latestBarrierRelease = null;
         _pendingBarrier = null;
+        _downedPlayers.Clear();
+        _processedDonationIds.Clear();
+        _seenEnemyPhaseGrants.Clear();
+        _enemyPhase.Reset();
+        _activeEnemyPhaseDefenderId = 0;
+        _activeEnemyPhaseName = null;
+        _latestEnemyPhaseGrant = null;
+        _teamDefeated = false;
+        _battleVictoryNotifiedId = 0;
         _barrier.Reset(battleId, turnNumber, TurnBarrierPhase.SelectReady);
 
         SendEnvelope(MessageTypes.BattleInit, EnvelopeCodec.EncodePayload(battleInit));
@@ -321,10 +383,193 @@ public sealed class CoopSession
         }
     }
 
+    /// <summary>Host 设置受击顺序：保留大厅玩家的有效排列并补齐缺失成员后广播。</summary>
+    public void SetAttackOrder(IReadOnlyList<int> order)
+    {
+        if (!IsHost) throw new InvalidOperationException("only host can set attack order");
+        ArgumentNullException.ThrowIfNull(order);
+
+        List<int> lobbyIds = GetLobbyPlayerIdsRaw();
+        List<int> normalized = new();
+        foreach (int id in order)
+        {
+            if (lobbyIds.Contains(id) && !normalized.Contains(id)) normalized.Add(id);
+        }
+        foreach (int id in lobbyIds)
+        {
+            if (!normalized.Contains(id)) normalized.Add(id);
+        }
+
+        if (_lobbyState != null)
+        {
+            _lobbyState = new LobbyStateMessage(
+                _lobbyState.MaxPlayers,
+                _lobbyState.Difficulty,
+                new List<LobbyPlayerInfo>(_lobbyState.Players),
+                normalized);
+        }
+
+        var message = new AttackOrderUpdateMessage(new List<int>(normalized));
+        SendEnvelope(MessageTypes.AttackOrderUpdate, EnvelopeCodec.EncodePayload(message));
+        AttackOrderUpdated?.Invoke(message);
+        Log($"attack order updated: {string.Join(',', normalized)}");
+    }
+
+    /// <summary>Host 召唤随人数缩放的新敌人并广播召唤事件与完整账本快照。</summary>
+    public void HostSummonEnemy(int battleId, int turnNumber, string enemyName, int baseMaxHp, int currentBlock)
+    {
+        if (!IsHost) throw new InvalidOperationException("only host can summon enemy");
+
+        int playerCount = _lobbyState?.Players.Count ?? 1;
+        if (playerCount < 1) playerCount = 1;
+        var (summoned, delta) = _ledger.SummonEnemy(battleId, enemyName, baseMaxHp, currentBlock, playerCount);
+        _latestEnemySnapshot = delta;
+
+        var summonedMessage = new EnemySummonedMessage(
+            battleId,
+            turnNumber,
+            summoned.Index,
+            summoned.Name,
+            summoned.BaseMaxHp,
+            summoned.CurrentBlock,
+            summoned.ScaledMaxHp);
+        SendEnvelope(MessageTypes.EnemySummoned, EnvelopeCodec.EncodePayload(summonedMessage));
+        SendEnvelope(MessageTypes.EnemyStateDelta, EnvelopeCodec.EncodePayload(delta));
+        EnemySummoned?.Invoke(summonedMessage);
+        EnemyStateUpdated?.Invoke(delta);
+        Log($"enemy summoned index={summoned.Index} name={summoned.Name} hp={summoned.ScaledMaxHp}");
+    }
+
+    /// <summary>进入敌方阶段（BeforePlayer / AfterPlayer）；两端调用后由 Host 逐个授予受击权。</summary>
+    public void EnterEnemyPhase(int battleId, int turnNumber, string phaseName)
+    {
+        if (string.IsNullOrWhiteSpace(phaseName))
+            throw new ArgumentException("phaseName is required", nameof(phaseName));
+        string normalized = phaseName.Trim();
+
+        if (IsHost)
+        {
+            if (battleId != _currentBattleId || turnNumber != _currentTurnNumber)
+            {
+                Log($"ignore stale enemy phase enter battle={battleId} turn={turnNumber} phase={normalized}");
+                return;
+            }
+            if (!TryNormalizeEnemyPhaseName(normalized, out string hostPhase))
+            {
+                Log($"reject invalid enemy phase enter name '{normalized}'");
+                return;
+            }
+            EnemyPhaseStep beginStep = EnsureEnemyPhaseContext(battleId, turnNumber, hostPhase);
+            if (!_enemyPhase.Matches(battleId, turnNumber, hostPhase))
+            {
+                Log($"reject enemy phase enter without matching context battle={battleId} turn={turnNumber} phase={hostPhase}");
+                return;
+            }
+            HandleEnemyPhaseStep(beginStep, battleId, turnNumber, hostPhase);
+            EnemyPhaseStep readyStep = _enemyPhase.MarkReady(_localPlayerId.Value);
+            HandleEnemyPhaseStep(readyStep, battleId, turnNumber, hostPhase);
+        }
+        else
+        {
+            var ready = new EnemyPhaseReadyMessage(battleId, turnNumber, normalized, _localPlayerId.Value);
+            SendEnvelope(MessageTypes.EnemyPhaseReady, EnvelopeCodec.EncodePayload(ready));
+        }
+    }
+
+    /// <summary>当前防御者本地敌方阶段结束后上报完成，Host 推进到下一位存活防御者或结束阶段。</summary>
+    public void ReportEnemyPhaseDone(int battleId, int turnNumber, string phaseName)
+    {
+        if (string.IsNullOrWhiteSpace(phaseName))
+            throw new ArgumentException("phaseName is required", nameof(phaseName));
+        string normalized = phaseName.Trim();
+        var message = new EnemyPhaseTurnDoneMessage(battleId, turnNumber, normalized, _localPlayerId.Value);
+        if (IsHost)
+        {
+            HandleEnemyPhaseDoneOnHost(message, null);
+        }
+        else
+        {
+            SendEnvelope(MessageTypes.EnemyPhaseTurnDone, EnvelopeCodec.EncodePayload(message));
+        }
+    }
+
+    /// <summary>本地玩家倒地后进入观战；Host 会立即重算屏障与敌方阶段，避免死等倒地者。</summary>
+    public void ReportLocalPlayerDowned(int battleId, int turnNumber)
+    {
+        if (IsHost)
+        {
+            HandlePlayerDownedOnHost(battleId, turnNumber, _localPlayerId.Value, true);
+        }
+        else
+        {
+            var message = new PlayerDownedMessage(battleId, turnNumber, _localPlayerId.Value, true);
+            SendEnvelope(MessageTypes.PlayerDowned, EnvelopeCodec.EncodePayload(message));
+        }
+    }
+
+    /// <summary>Host 宣布战斗胜利：倒地玩家免费恢复 1 HP，幸存者血量保持不变。</summary>
+    public void HostNotifyBattleVictory(int battleId)
+    {
+        if (!IsHost) throw new InvalidOperationException("only host can notify battle victory");
+
+        var revived = new Dictionary<int, int>();
+        foreach (int playerId in _downedPlayers.OrderBy(id => id).ToList())
+        {
+            int maxHp = _teammates.TryGetValue(playerId, out TeammateStatusMessage? status) && status.MaxHp > 0
+                ? status.MaxHp
+                : CoopHealthRules.FreeReviveHp;
+            int revivedHp = CoopHealthRules.ComputePostBattleReviveHp(0, maxHp);
+            revived[playerId] = revivedHp;
+            SetTeammateHealth(playerId, revivedHp, maxHp, isDowned: false);
+        }
+        _downedPlayers.Clear();
+        _teamDefeated = false;
+        _battleVictoryNotifiedId = battleId;
+
+        var message = new BattleVictoryReviveMessage(battleId, revived);
+        SendEnvelope(MessageTypes.BattleVictoryRevive, EnvelopeCodec.EncodePayload(message));
+        BattleVictoryReviveReceived?.Invoke(message);
+        Log($"battle victory revive battle={battleId} revived={revived.Count}");
+    }
+
+    /// <summary>发起 1:1 无损匀血请求，返回本次唯一 donationId 供幂等追踪。</summary>
+    public string RequestDonateHealth(int toPlayerId, int amount)
+    {
+        string donationId = Guid.NewGuid().ToString("N");
+        var intent = new DonateHealthIntentMessage(
+            donationId,
+            _currentBattleId,
+            _localPlayerId.Value,
+            toPlayerId,
+            amount);
+        if (IsHost)
+        {
+            HandleDonateHealthIntentOnHost(intent, null);
+        }
+        else
+        {
+            SendEnvelope(MessageTypes.DonateHealthIntent, EnvelopeCodec.EncodePayload(intent));
+        }
+        return donationId;
+    }
+
+    /// <summary>登记玩家当前血量与上限，供匀血与复活规则读取最新记录。</summary>
+    public void RegisterPlayerHealth(int playerId, int currentHp, int maxHp)
+    {
+        SetTeammateHealth(playerId, currentHp, maxHp, isDowned: null);
+    }
+
+    public void RegisterPlayerHealth(TeammateStatusMessage status)
+    {
+        ArgumentNullException.ThrowIfNull(status);
+        _teammates[status.PlayerId] = status;
+    }
+
     /// <summary>请求 Host 重发权威敌人快照与最近一次已释放屏障，用于丢包或状态卡死恢复。</summary>
     public void RequestResync(string reason = "manual")
     {
         string normalized = string.IsNullOrWhiteSpace(reason) ? "manual" : reason;
+        _lastResyncRequestUtcMs = NowMs();
         if (IsHost)
         {
             ResendAuthoritativeState(normalized);
@@ -454,6 +699,59 @@ public sealed class CoopSession
                     envelope.SenderId);
                 break;
 
+            case MessageTypes.AttackOrderUpdate:
+                HandleAttackOrderUpdate(
+                    EnvelopeCodec.DecodePayload<AttackOrderUpdateMessage>(envelope.PayloadJson),
+                    envelope.SenderId);
+                break;
+
+            case MessageTypes.EnemyPhaseReady:
+                HandleEnemyPhaseReadyOnHost(
+                    EnvelopeCodec.DecodePayload<EnemyPhaseReadyMessage>(envelope.PayloadJson),
+                    envelope.SenderId);
+                break;
+
+            case MessageTypes.EnemyPhaseTurnGrant:
+                HandleEnemyPhaseTurnGrant(
+                    EnvelopeCodec.DecodePayload<EnemyPhaseTurnGrantMessage>(envelope.PayloadJson));
+                break;
+
+            case MessageTypes.EnemyPhaseTurnDone:
+                HandleEnemyPhaseDoneOnHost(
+                    EnvelopeCodec.DecodePayload<EnemyPhaseTurnDoneMessage>(envelope.PayloadJson),
+                    envelope.SenderId);
+                break;
+
+            case MessageTypes.EnemySummoned:
+                HandleEnemySummoned(EnvelopeCodec.DecodePayload<EnemySummonedMessage>(envelope.PayloadJson));
+                break;
+
+            case MessageTypes.PlayerDowned:
+                HandlePlayerDownedOnHost(
+                    EnvelopeCodec.DecodePayload<PlayerDownedMessage>(envelope.PayloadJson),
+                    envelope.SenderId);
+                break;
+
+            case MessageTypes.TeamDefeated:
+                HandleTeamDefeated(EnvelopeCodec.DecodePayload<TeamDefeatedMessage>(envelope.PayloadJson));
+                break;
+
+            case MessageTypes.BattleVictoryRevive:
+                HandleBattleVictoryRevive(
+                    EnvelopeCodec.DecodePayload<BattleVictoryReviveMessage>(envelope.PayloadJson));
+                break;
+
+            case MessageTypes.DonateHealthIntent:
+                HandleDonateHealthIntentOnHost(
+                    EnvelopeCodec.DecodePayload<DonateHealthIntentMessage>(envelope.PayloadJson),
+                    envelope.SenderId);
+                break;
+
+            case MessageTypes.DonateHealthApplied:
+                HandleDonateHealthApplied(
+                    EnvelopeCodec.DecodePayload<DonateHealthAppliedMessage>(envelope.PayloadJson));
+                break;
+
             default:
                 Log($"unknown message type: {envelope.MsgType}");
                 break;
@@ -522,6 +820,7 @@ public sealed class CoopSession
     {
         if (IsHost) return;
 
+        _connectingStartedUtcMs = 0;
         if (!ack.Accepted)
         {
             string reason = string.IsNullOrWhiteSpace(ack.RejectReason) ? "handshake rejected" : ack.RejectReason;
@@ -602,6 +901,15 @@ public sealed class CoopSession
         _releasedMessages.Clear();
         _latestBarrierRelease = null;
         _pendingBarrier = null;
+        _downedPlayers.Clear();
+        _processedDonationIds.Clear();
+        _seenEnemyPhaseGrants.Clear();
+        _enemyPhase.Reset();
+        _activeEnemyPhaseDefenderId = 0;
+        _activeEnemyPhaseName = null;
+        _latestEnemyPhaseGrant = null;
+        _teamDefeated = false;
+        _battleVictoryNotifiedId = 0;
         _barrier.Reset(message.BattleId, message.TurnNumber, TurnBarrierPhase.SelectReady);
         BattleInitialized?.Invoke(message);
         Log($"battle init received id={message.BattleId} turn={message.TurnNumber}");
@@ -635,6 +943,17 @@ public sealed class CoopSession
         _latestEnemySnapshot = delta;
         SendEnvelope(MessageTypes.EnemyStateDelta, EnvelopeCodec.EncodePayload(delta));
         EnemyStateUpdated?.Invoke(delta);
+
+        // 前排反伤等效果可能在敌方阶段中途击杀全部敌人，立即结束阶段并跳过后继防御者
+        if (delta.AllEnemiesDefeated
+            && _enemyPhase.HasContext
+            && !_enemyPhase.Completed
+            && _enemyPhase.BattleId == _currentBattleId
+            && _enemyPhase.TurnNumber == _currentTurnNumber)
+        {
+            EnemyPhaseStep step = _enemyPhase.CompleteByAllEnemiesDefeated();
+            HandleEnemyPhaseStep(step, _enemyPhase.BattleId, _enemyPhase.TurnNumber, _enemyPhase.PhaseName);
+        }
     }
 
     private void HandleEnemyStateDelta(EnemyStateDeltaMessage delta)
@@ -656,6 +975,28 @@ public sealed class CoopSession
             }
             message = message with { PlayerId = senderId.Value };
         }
+
+        // 先确认发送者仍是活跃玩家，再判定是否允许将 SelectReady 前移为 EndTurn，
+        // 防止非活跃/倒地玩家消息提前改写屏障阶段导致真正 Ready 被忽略。
+        List<PlayerId> activePlayers = GetActivePlayerIds();
+        PlayerId barrierPlayer = new(message.PlayerId);
+        if (!activePlayers.Contains(barrierPlayer))
+        {
+            Log($"ignore barrier from inactive player {message.PlayerId}");
+            return;
+        }
+
+        if (message.BattleId == _currentBattleId
+            && message.TurnNumber == _currentTurnNumber
+            && message.Phase == TurnBarrierPhase.EndTurn
+            && _barrier.CurrentPhase == TurnBarrierPhase.SelectReady)
+        {
+            // 若本回合因自动推进/单人存活/技能切态跳过 SelectReady 直接进入 EndTurn，
+            // 自动将屏障阶段前移到 EndTurn，避免把合法的回合结束请求误判为过期消息而永久卡死。
+            Log($"advancing skipped SelectReady barrier to EndTurn battle={message.BattleId} turn={message.TurnNumber}");
+            _barrier.Reset(message.BattleId, message.TurnNumber, TurnBarrierPhase.EndTurn);
+        }
+
         if (message.BattleId != _currentBattleId
             || message.TurnNumber != _currentTurnNumber
             || message.Phase != _barrier.CurrentPhase)
@@ -674,14 +1015,6 @@ public sealed class CoopSession
             return;
         }
 
-        List<PlayerId> activePlayers = GetActivePlayerIds();
-        PlayerId barrierPlayer = new(message.PlayerId);
-        if (!activePlayers.Contains(barrierPlayer))
-        {
-            Log($"ignore barrier from inactive player {message.PlayerId}");
-            return;
-        }
-
         bool released = _barrier.SetPlayerReady(
             message.BattleId,
             message.TurnNumber,
@@ -692,30 +1025,38 @@ public sealed class CoopSession
 
         if (!released) return;
 
-        int nextTurnNumber = message.Phase == TurnBarrierPhase.EndTurn
-            ? message.TurnNumber + 1
-            : message.TurnNumber;
+        ReleaseCurrentBarrierOnHost();
+    }
+
+    /// <summary>当前屏障已满足放行条件时生成权威快照并广播释放消息。</summary>
+    private void ReleaseCurrentBarrierOnHost()
+    {
+        int battleId = _barrier.BattleId;
+        int turnNumber = _barrier.TurnNumber;
+        TurnBarrierPhase phase = _barrier.CurrentPhase;
+        int nextTurnNumber = phase == TurnBarrierPhase.EndTurn ? turnNumber + 1 : turnNumber;
 
         EnemyStateDeltaMessage snapshot = _ledger.CreateSnapshot();
         _latestEnemySnapshot = snapshot;
-        if (message.Phase == TurnBarrierPhase.EndTurn) _currentTurnNumber = nextTurnNumber;
+        if (phase == TurnBarrierPhase.EndTurn) _currentTurnNumber = nextTurnNumber;
 
         var release = new TurnBarrierReleaseMessage(
-            message.BattleId,
-            message.TurnNumber,
-            message.Phase,
+            battleId,
+            turnNumber,
+            phase,
             nextTurnNumber,
             new List<EnemyStateDto>(snapshot.Enemies),
-            snapshot.StateHash);
+            snapshot.StateHash,
+            snapshot.Revision);
 
         _releasedKeys.Add((release.BattleId, release.TurnNumber, release.Phase));
         _releasedMessages[(release.BattleId, release.TurnNumber, release.Phase)] = release;
         _latestBarrierRelease = release;
         // 先切到下一屏障阶段，防止事件回调里立刻发起下一阶段时撞上已释放标记
-        ResetBarrierForNextPhase(message.BattleId, nextTurnNumber, message.Phase);
+        ResetBarrierForNextPhase(battleId, nextTurnNumber, phase);
         SendEnvelope(MessageTypes.TurnBarrierRelease, EnvelopeCodec.EncodePayload(release));
         RaiseTurnBarrierRelease(release);
-        Log($"barrier released battle={message.BattleId} turn={message.TurnNumber} phase={message.Phase} next={nextTurnNumber}");
+        Log($"barrier released battle={battleId} turn={turnNumber} phase={phase} next={nextTurnNumber}");
     }
 
     private void HandleTurnBarrierRelease(TurnBarrierReleaseMessage release)
@@ -757,7 +1098,10 @@ public sealed class CoopSession
     private void UpdateClientSnapshot(TurnBarrierReleaseMessage release)
     {
         EnemyStateDto[] enemies = release.Enemies.ToArray();
-        long revision = _latestEnemySnapshot?.Revision ?? 0;
+        // 新版本释放消息携带账本 Revision，优先采用以保持与 Host 账本版本号一致
+        long revision = release.Revision > 0
+            ? release.Revision
+            : (_latestEnemySnapshot?.Revision ?? 0);
         bool allDefeated = enemies.Length > 0 && enemies.All(e => e.IsDead);
         _latestEnemySnapshot = new EnemyStateDeltaMessage(
             release.BattleId,
@@ -812,7 +1156,8 @@ public sealed class CoopSession
             Log($"ignore resync request from unexpected sender {senderId.Value}");
             return;
         }
-        if (_latestEnemySnapshot == null && _latestBarrierRelease == null)
+        _lastResyncRequestUtcMs = NowMs();
+        if (_latestEnemySnapshot == null && _latestBarrierRelease == null && _latestEnemyPhaseGrant == null)
         {
             Log($"ignore resync request before battle reason={request.Reason}");
             return;
@@ -841,7 +1186,17 @@ public sealed class CoopSession
             sentRelease = true;
         }
 
-        Log($"resync state sent reason={reason} delta={sentDelta} release={sentRelease}");
+        // 敌方阶段授权帧丢失会让防御者永久等待，resync 时一并补发当前 Grant
+        bool sentPhaseGrant = false;
+        if (_latestEnemyPhaseGrant != null
+            && _latestEnemyPhaseGrant.BattleId == _currentBattleId
+            && _latestEnemyPhaseGrant.TurnNumber == _currentTurnNumber)
+        {
+            SendEnvelope(MessageTypes.EnemyPhaseTurnGrant, EnvelopeCodec.EncodePayload(_latestEnemyPhaseGrant));
+            sentPhaseGrant = true;
+        }
+
+        Log($"resync state sent reason={reason} delta={sentDelta} release={sentRelease} phaseGrant={sentPhaseGrant}");
     }
 
     private void ProcessHeartbeat(long now)
@@ -862,6 +1217,21 @@ public sealed class CoopSession
             var ping = new PingMessage { Nonce = now };
             SendEnvelope(MessageTypes.Ping, EnvelopeCodec.EncodePayload(ping));
         }
+    }
+
+    private void ProcessHandshakeTimeout(long now)
+    {
+        if (IsHost || _state != CoopSessionState.Connecting || !_helloSent) return;
+        if (_connectingStartedUtcMs <= 0 || now - _connectingStartedUtcMs <= HandshakeTimeoutMs) return;
+
+        const string reason = "handshake timeout";
+        _lastError = reason;
+        _remoteConnected = false;
+        _state = CoopSessionState.Disconnected;
+        _connectingStartedUtcMs = 0;
+        CloseTransportInBackground("handshake_timeout");
+        HandshakeRejected?.Invoke(reason);
+        Log($"handshake timeout after {HandshakeTimeoutMs}ms");
     }
 
     private void MarkPeerConnected()
@@ -904,6 +1274,16 @@ public sealed class CoopSession
         _latestBarrierRelease = null;
         _pendingBarrier = null;
         _barrier.Reset(_currentBattleId, _currentTurnNumber, TurnBarrierPhase.SelectReady);
+        // 断线后统一清理局内残留状态，避免倒地图、阶段协调器与队友缓存继续影响单人兜底逻辑。
+        _downedPlayers.Clear();
+        _seenEnemyPhaseGrants.Clear();
+        _enemyPhase.Reset();
+        _activeEnemyPhaseDefenderId = 0;
+        _activeEnemyPhaseName = null;
+        _latestEnemyPhaseGrant = null;
+        _teammates.Clear();
+        _battleVictoryNotifiedId = 0;
+        if (!IsHost) _lobbyState = null;
     }
 
     private static long NowMs() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -916,15 +1296,464 @@ public sealed class CoopSession
         return senderId == 1;
     }
 
-    private List<PlayerId> GetActivePlayerIds()
+    private void SetTeammateHealth(int playerId, int currentHp, int? maxHpOverride = null, bool? isDowned = null)
+    {
+        if (_teammates.TryGetValue(playerId, out TeammateStatusMessage? existing))
+        {
+            int maxHp = maxHpOverride.HasValue ? maxHpOverride.Value : existing.MaxHp;
+            _teammates[playerId] = existing with
+            {
+                Hp = currentHp,
+                MaxHp = maxHp,
+                IsDowned = isDowned ?? existing.IsDowned,
+            };
+            return;
+        }
+
+        int fallbackMaxHp = maxHpOverride.HasValue && maxHpOverride.Value > 0
+            ? maxHpOverride.Value
+            : Math.Max(1, currentHp);
+        _teammates[playerId] = new TeammateStatusMessage(
+            playerId,
+            currentHp,
+            fallbackMaxHp,
+            0,
+            0,
+            0,
+            0,
+            isDowned ?? false,
+            false);
+    }
+
+    private void HandleAttackOrderUpdate(AttackOrderUpdateMessage message, int? senderId = null)
+    {
+        if (IsHost) return;
+        if (senderId.HasValue && !IsExpectedPeerSender(senderId.Value))
+        {
+            Log($"ignore attack order from unexpected sender {senderId.Value}");
+            return;
+        }
+        if (_lobbyState != null)
+        {
+            _lobbyState = new LobbyStateMessage(
+                _lobbyState.MaxPlayers,
+                _lobbyState.Difficulty,
+                new List<LobbyPlayerInfo>(_lobbyState.Players),
+                new List<int>(message.AttackOrder));
+        }
+        AttackOrderUpdated?.Invoke(message);
+        Log($"attack order received: {string.Join(',', message.AttackOrder)}");
+    }
+
+    private void HandleEnemySummoned(EnemySummonedMessage message)
+    {
+        if (IsHost) return;
+        EnemySummoned?.Invoke(message);
+        Log($"enemy summoned received index={message.LogicalIndex} name={message.EnemyName}");
+    }
+
+    private List<int> GetAliveAttackOrder()
+    {
+        List<int> online = GetLobbyPlayerIdsRaw();
+        var ordered = new List<int>();
+        if (_lobbyState != null)
+        {
+            foreach (int id in _lobbyState.AttackOrder)
+            {
+                if (online.Contains(id) && !_downedPlayers.Contains(id) && !ordered.Contains(id))
+                    ordered.Add(id);
+            }
+        }
+        foreach (int id in online)
+        {
+            if (!_downedPlayers.Contains(id) && !ordered.Contains(id)) ordered.Add(id);
+        }
+        return ordered;
+    }
+
+    private EnemyPhaseStep EnsureEnemyPhaseContext(int battleId, int turnNumber, string phaseName)
+    {
+        if (!TryNormalizeEnemyPhaseName(phaseName, out string normalized))
+        {
+            Log($"reject invalid enemy phase name '{phaseName}'");
+            return EnemyPhaseStep.Idle;
+        }
+        if (_enemyPhase.Matches(battleId, turnNumber, normalized)) return EnemyPhaseStep.Idle;
+        if (_enemyPhase.HasContext
+            && !_enemyPhase.Completed
+            && _enemyPhase.BattleId == battleId
+            && _enemyPhase.TurnNumber == turnNumber
+            && _enemyPhase.PhaseName != normalized)
+        {
+            // 进行中的阶段不得被不同 PhaseName 的 Ready 覆盖重建，保留已就绪集合与当前防御者。
+            Log($"reject enemy phase rebuild active={_enemyPhase.PhaseName} incoming={normalized} battle={battleId} turn={turnNumber}");
+            return EnemyPhaseStep.Idle;
+        }
+
+        var policy = new AllPlayersOrderedPolicy();
+        List<PlayerId> aliveOrder = GetAliveAttackOrder().Select(id => new PlayerId(id)).ToList();
+        EnemyAttackPlan plan = policy.BuildTurnPlan(aliveOrder);
+        List<int> defenders = plan.OrderedDefenders.Select(p => p.Value).ToList();
+        _activeEnemyPhaseDefenderId = 0;
+        _activeEnemyPhaseName = normalized;
+        _latestEnemyPhaseGrant = null;
+        return _enemyPhase.Begin(battleId, turnNumber, normalized, defenders);
+    }
+
+    private static bool TryNormalizeEnemyPhaseName(string? raw, out string normalized)
+    {
+        string trimmed = raw?.Trim() ?? string.Empty;
+        if (string.Equals(trimmed, "BeforePlayer", StringComparison.OrdinalIgnoreCase))
+        {
+            normalized = "BeforePlayer";
+            return true;
+        }
+        if (string.Equals(trimmed, "AfterPlayer", StringComparison.OrdinalIgnoreCase))
+        {
+            normalized = "AfterPlayer";
+            return true;
+        }
+        normalized = string.Empty;
+        return false;
+    }
+
+    private void HandleEnemyPhaseStep(EnemyPhaseStep step, int battleId, int turnNumber, string phaseName)
+    {
+        if (!step.NeedsBroadcast) return;
+        int activeDefender = step.Completed ? 0 : step.ActiveDefenderPlayerId;
+        BroadcastEnemyPhaseGrant(battleId, turnNumber, phaseName, activeDefender);
+    }
+
+    private void BroadcastEnemyPhaseGrant(int battleId, int turnNumber, string phaseName, int activeDefenderPlayerId)
+    {
+        EnemyStateDeltaMessage snapshot = _ledger.CreateSnapshot();
+        _latestEnemySnapshot = snapshot;
+        var message = new EnemyPhaseTurnGrantMessage(
+            battleId,
+            turnNumber,
+            phaseName,
+            activeDefenderPlayerId,
+            new List<EnemyStateDto>(snapshot.Enemies),
+            snapshot.Revision,
+            snapshot.StateHash);
+        _latestEnemyPhaseGrant = message;
+        _activeEnemyPhaseDefenderId = activeDefenderPlayerId;
+        _activeEnemyPhaseName = activeDefenderPlayerId != 0 ? phaseName : null;
+        SendEnvelope(MessageTypes.EnemyPhaseTurnGrant, EnvelopeCodec.EncodePayload(message));
+        EnemyPhaseTurnGranted?.Invoke(message);
+        Log($"enemy phase grant battle={battleId} turn={turnNumber} phase={phaseName} defender={activeDefenderPlayerId}");
+    }
+
+    private void HandleEnemyPhaseReadyOnHost(EnemyPhaseReadyMessage message, int? senderId = null)
+    {
+        if (!IsHost) return;
+        int playerId = message.PlayerId;
+        if (senderId.HasValue)
+        {
+            if (!IsExpectedPeerSender(senderId.Value))
+            {
+                Log($"ignore enemy phase ready from unexpected sender {senderId.Value}");
+                return;
+            }
+            playerId = senderId.Value;
+        }
+        if (message.BattleId != _currentBattleId || message.TurnNumber != _currentTurnNumber)
+        {
+            Log($"ignore stale enemy phase ready battle={message.BattleId} turn={message.TurnNumber}");
+            return;
+        }
+        string phaseName = string.Empty;
+        if (!TryNormalizeEnemyPhaseName(message.PhaseName, out phaseName))
+        {
+            Log($"reject invalid enemy phase ready name '{message.PhaseName}' player={playerId}");
+            return;
+        }
+        List<PlayerId> activePlayers = GetActivePlayerIds();
+        if (!activePlayers.Contains(new PlayerId(playerId)))
+        {
+            Log($"ignore enemy phase ready from inactive player {playerId}");
+            return;
+        }
+        if (_enemyPhase.HasContext
+            && !_enemyPhase.Completed
+            && _enemyPhase.BattleId == message.BattleId
+            && _enemyPhase.TurnNumber == message.TurnNumber
+            && _enemyPhase.PhaseName != phaseName)
+        {
+            Log($"reject enemy phase ready with mismatched phase active={_enemyPhase.PhaseName} incoming={phaseName} player={playerId}");
+            return;
+        }
+
+        EnemyPhaseStep beginStep = EnsureEnemyPhaseContext(message.BattleId, message.TurnNumber, phaseName);
+        HandleEnemyPhaseStep(beginStep, message.BattleId, message.TurnNumber, phaseName);
+        EnemyPhaseStep readyStep = _enemyPhase.MarkReady(playerId);
+        HandleEnemyPhaseStep(readyStep, message.BattleId, message.TurnNumber, phaseName);
+    }
+
+    private void HandleEnemyPhaseDoneOnHost(EnemyPhaseTurnDoneMessage message, int? senderId = null)
+    {
+        if (!IsHost) return;
+        int playerId = message.PlayerId;
+        if (senderId.HasValue)
+        {
+            if (!IsExpectedPeerSender(senderId.Value))
+            {
+                Log($"ignore enemy phase done from unexpected sender {senderId.Value}");
+                return;
+            }
+            playerId = senderId.Value;
+        }
+        if (message.BattleId != _currentBattleId || message.TurnNumber != _currentTurnNumber)
+        {
+            Log($"ignore stale enemy phase done battle={message.BattleId} turn={message.TurnNumber}");
+            return;
+        }
+        string phaseName = message.PhaseName?.Trim() ?? string.Empty;
+        if (!_enemyPhase.Matches(message.BattleId, message.TurnNumber, phaseName) || _enemyPhase.Completed)
+        {
+            Log($"ignore enemy phase done without active phase battle={message.BattleId} turn={message.TurnNumber} phase={phaseName}");
+            return;
+        }
+
+        EnemyPhaseStep step = _enemyPhase.MarkTurnDone(playerId);
+        HandleEnemyPhaseStep(step, message.BattleId, message.TurnNumber, phaseName);
+    }
+
+    private void HandleEnemyPhaseTurnGrant(EnemyPhaseTurnGrantMessage message)
+    {
+        if (IsHost) return;
+        if (message.BattleId != _currentBattleId || message.TurnNumber != _currentTurnNumber)
+        {
+            Log($"ignore stale enemy phase grant battle={message.BattleId} turn={message.TurnNumber}");
+            return;
+        }
+
+        var key = (message.BattleId, message.TurnNumber, message.PhaseName, message.ActiveDefenderPlayerId);
+        if (!_seenEnemyPhaseGrants.Add(key))
+        {
+            Log($"ignore duplicate enemy phase grant phase={message.PhaseName} defender={message.ActiveDefenderPlayerId}");
+            return;
+        }
+
+        _latestEnemyPhaseGrant = message;
+        _activeEnemyPhaseDefenderId = message.ActiveDefenderPlayerId;
+        _activeEnemyPhaseName = message.ActiveDefenderPlayerId != 0 ? message.PhaseName : null;
+        if (message.Enemies != null && message.Enemies.Count > 0)
+        {
+            bool allDefeated = message.Enemies.All(e => e.IsDead);
+            _latestEnemySnapshot = new EnemyStateDeltaMessage(
+                message.BattleId,
+                message.Revision,
+                new List<EnemyStateDto>(message.Enemies),
+                allDefeated,
+                message.StateHash);
+        }
+        EnemyPhaseTurnGranted?.Invoke(message);
+        Log($"enemy phase grant received phase={message.PhaseName} defender={message.ActiveDefenderPlayerId}");
+    }
+
+    private void HandlePlayerDownedOnHost(PlayerDownedMessage message, int? senderId = null)
+    {
+        if (IsHost)
+        {
+            if (senderId.HasValue)
+            {
+                if (!IsExpectedPeerSender(senderId.Value))
+                {
+                    Log($"ignore player downed from unexpected sender {senderId.Value}");
+                    return;
+                }
+                message = message with { PlayerId = senderId.Value };
+            }
+            HandlePlayerDownedOnHost(message.BattleId, message.TurnNumber, message.PlayerId, message.IsDowned);
+            return;
+        }
+
+        if (senderId.HasValue && !IsExpectedPeerSender(senderId.Value))
+        {
+            Log($"ignore player downed from unexpected sender {senderId.Value}");
+            return;
+        }
+        if (message.IsDowned) _downedPlayers.Add(message.PlayerId);
+        else _downedPlayers.Remove(message.PlayerId);
+        PlayerDownedReceived?.Invoke(message);
+    }
+
+    private void HandlePlayerDownedOnHost(int battleId, int turnNumber, int playerId, bool isDowned)
+    {
+        if (!IsHost) return;
+        if (battleId != _currentBattleId || turnNumber != _currentTurnNumber)
+        {
+            Log($"ignore stale player downed battle={battleId} turn={turnNumber} player={playerId}");
+            return;
+        }
+
+        bool changed;
+        if (isDowned) changed = _downedPlayers.Add(playerId);
+        else changed = _downedPlayers.Remove(playerId);
+        if (!changed) return;
+
+        var message = new PlayerDownedMessage(battleId, turnNumber, playerId, isDowned);
+        SendEnvelope(MessageTypes.PlayerDowned, EnvelopeCodec.EncodePayload(message));
+        PlayerDownedReceived?.Invoke(message);
+        Log($"player downed changed player={playerId} downed={isDowned}");
+        if (!isDowned) return;
+
+        List<int> onlinePlayers = GetLobbyPlayerIdsRaw();
+        bool allDowned = onlinePlayers.Count > 0 && onlinePlayers.All(id => _downedPlayers.Contains(id));
+        if (allDowned)
+        {
+            if (!_teamDefeated)
+            {
+                _teamDefeated = true;
+                var defeated = new TeamDefeatedMessage(battleId, turnNumber, "all_players_downed");
+                SendEnvelope(MessageTypes.TeamDefeated, EnvelopeCodec.EncodePayload(defeated));
+                TeamDefeated?.Invoke(defeated);
+                Log($"team defeated battle={battleId} turn={turnNumber}");
+            }
+            return;
+        }
+
+        if (_enemyPhase.HasContext
+            && !_enemyPhase.Completed
+            && _enemyPhase.BattleId == battleId
+            && _enemyPhase.TurnNumber == turnNumber)
+        {
+            EnemyPhaseStep step = _enemyPhase.MarkPlayerDowned(playerId);
+            HandleEnemyPhaseStep(step, battleId, turnNumber, _enemyPhase.PhaseName);
+        }
+
+        if (_barrier.HasKey
+            && _barrier.BattleId == _currentBattleId
+            && _barrier.TurnNumber == _currentTurnNumber
+            && _barrier.TryReleaseIfAllReady(GetActivePlayerIds()))
+        {
+            ReleaseCurrentBarrierOnHost();
+        }
+    }
+
+    private void HandleTeamDefeated(TeamDefeatedMessage message)
+    {
+        if (IsHost) return;
+        _teamDefeated = true;
+        TeamDefeated?.Invoke(message);
+        Log($"team defeated received battle={message.BattleId} reason={message.Reason}");
+    }
+
+    private void HandleBattleVictoryRevive(BattleVictoryReviveMessage message)
+    {
+        if (IsHost) return;
+        foreach (KeyValuePair<int, int> pair in message.RevivedPlayerHp)
+        {
+            _downedPlayers.Remove(pair.Key);
+            SetTeammateHealth(pair.Key, pair.Value, maxHpOverride: null, isDowned: false);
+        }
+        _teamDefeated = false;
+        BattleVictoryReviveReceived?.Invoke(message);
+        Log($"battle victory revive received battle={message.BattleId} revived={message.RevivedPlayerHp.Count}");
+    }
+
+    private void HandleDonateHealthIntentOnHost(DonateHealthIntentMessage intent, int? senderId = null)
+    {
+        if (!IsHost) return;
+        if (senderId.HasValue)
+        {
+            if (!IsExpectedPeerSender(senderId.Value))
+            {
+                Log($"ignore donate intent from unexpected sender {senderId.Value}");
+                return;
+            }
+            intent = intent with { FromPlayerId = senderId.Value };
+        }
+        if (string.IsNullOrWhiteSpace(intent.DonationId))
+        {
+            Log("ignore donate intent without donation id");
+            return;
+        }
+        if (intent.BattleId != _currentBattleId)
+        {
+            Log($"ignore stale donate intent battle={intent.BattleId}");
+            return;
+        }
+        if ((_state == CoopSessionState.InBattle && _battleVictoryNotifiedId != _currentBattleId)
+            || _downedPlayers.Count > 0)
+        {
+            Log($"ignore donate intent outside post-battle state battle={_currentBattleId} victoryNotified={_battleVictoryNotifiedId} downed={_downedPlayers.Count}");
+            return;
+        }
+        if (intent.FromPlayerId <= 0 || intent.ToPlayerId <= 0 || intent.FromPlayerId == intent.ToPlayerId)
+        {
+            Log($"ignore invalid donate intent from={intent.FromPlayerId} to={intent.ToPlayerId}");
+            return;
+        }
+        if (!_processedDonationIds.Add(intent.DonationId))
+        {
+            Log($"ignore duplicate donation id={intent.DonationId}");
+            return;
+        }
+
+        _teammates.TryGetValue(intent.FromPlayerId, out TeammateStatusMessage? fromStatus);
+        _teammates.TryGetValue(intent.ToPlayerId, out TeammateStatusMessage? toStatus);
+        int fromHp = Math.Max(0, fromStatus?.Hp ?? 0);
+        int toHp = Math.Max(0, toStatus?.Hp ?? 0);
+        int toMaxHp = toStatus?.MaxHp ?? 0;
+        int applied = CoopHealthRules.ComputeVoluntaryDonation(fromHp, toHp, toMaxHp, intent.Amount);
+        int fromNewHp = fromHp - applied;
+        int toNewHp = toHp + applied;
+
+        if (fromStatus != null)
+            _teammates[intent.FromPlayerId] = fromStatus with { Hp = fromNewHp };
+        else if (applied > 0)
+            _teammates[intent.FromPlayerId] = new TeammateStatusMessage(
+                intent.FromPlayerId, fromNewHp, Math.Max(1, fromNewHp), 0, 0, 0, 0, false, false);
+
+        if (toStatus != null)
+            _teammates[intent.ToPlayerId] = toStatus with { Hp = toNewHp };
+        else if (applied > 0 && toMaxHp > 0)
+            _teammates[intent.ToPlayerId] = new TeammateStatusMessage(
+                intent.ToPlayerId, toNewHp, toMaxHp, 0, 0, 0, 0, false, false);
+
+        var appliedMessage = new DonateHealthAppliedMessage(
+            intent.DonationId,
+            intent.BattleId,
+            intent.FromPlayerId,
+            intent.ToPlayerId,
+            applied,
+            fromNewHp,
+            toNewHp);
+        SendEnvelope(MessageTypes.DonateHealthApplied, EnvelopeCodec.EncodePayload(appliedMessage));
+        DonateHealthAppliedReceived?.Invoke(appliedMessage);
+        Log($"donate health applied id={intent.DonationId} from={intent.FromPlayerId} to={intent.ToPlayerId} amount={applied}");
+    }
+
+    private void HandleDonateHealthApplied(DonateHealthAppliedMessage message)
+    {
+        if (IsHost) return;
+        if (_teammates.TryGetValue(message.FromPlayerId, out TeammateStatusMessage? fromStatus))
+            _teammates[message.FromPlayerId] = fromStatus with { Hp = message.FromNewHp };
+        if (_teammates.TryGetValue(message.ToPlayerId, out TeammateStatusMessage? toStatus))
+            _teammates[message.ToPlayerId] = toStatus with { Hp = message.ToNewHp };
+        DonateHealthAppliedReceived?.Invoke(message);
+        Log($"donate health applied received id={message.DonationId} amount={message.AppliedAmount}");
+    }
+
+    private List<int> GetLobbyPlayerIdsRaw()
     {
         if (_lobbyState != null && _lobbyState.Players.Count > 0)
-            return _lobbyState.Players.Select(p => new PlayerId(p.PlayerId)).ToList();
+            return _lobbyState.Players.Select(p => p.PlayerId).ToList();
 
-        var fallback = new List<PlayerId> { new(1) };
+        var fallback = new List<int> { 1 };
         if (_remoteConnected && _localPlayerId.Value != 0 && _localPlayerId.Value != 1)
-            fallback.Add(_localPlayerId);
+            fallback.Add(_localPlayerId.Value);
         return fallback;
+    }
+
+    private List<PlayerId> GetActivePlayerIds()
+    {
+        return GetLobbyPlayerIdsRaw()
+            .Where(id => !_downedPlayers.Contains(id))
+            .Select(id => new PlayerId(id))
+            .ToList();
     }
 
     private void SendEnvelope(string msgType, string payloadJson)
@@ -944,8 +1773,29 @@ public sealed class CoopSession
         byte[] bytes = EnvelopeCodec.EncodeEnvelope(envelope);
         try
         {
-            // 同步等待发送完成，保证单线程 Tick 场景下的消息顺序确定性
-            _transport.SendAsync(bytes).GetAwaiter().GetResult();
+            // 非阻塞发送：LAN 传输在内部有界队列入队后立即返回，避免主线程卡在阻塞对端上
+            Task sendTask = _transport.SendAsync(bytes);
+            if (sendTask.IsFaulted)
+            {
+                Exception? ex = sendTask.Exception?.GetBaseException();
+                if (ex != null)
+                {
+                    _lastError = ex.Message;
+                    Log($"send {msgType} failed: {ex.Message}");
+                }
+            }
+            else if (!sendTask.IsCompleted)
+            {
+                _ = sendTask.ContinueWith(
+                    t =>
+                    {
+                        Exception? ex = t.Exception?.GetBaseException();
+                        if (ex != null) _lastError = ex.Message;
+                    },
+                    CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            }
         }
         catch (Exception ex)
         {

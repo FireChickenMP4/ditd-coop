@@ -16,4 +16,14 @@ public static class MessageTypes
     public const string TurnBarrierRelease = "TurnBarrierRelease";
     public const string TeammateStatus = "TeammateStatus";
     public const string ResyncRequest = "ResyncRequest";
+    public const string AttackOrderUpdate = "AttackOrderUpdate";
+    public const string EnemyPhaseReady = "EnemyPhaseReady";
+    public const string EnemyPhaseTurnGrant = "EnemyPhaseTurnGrant";
+    public const string EnemyPhaseTurnDone = "EnemyPhaseTurnDone";
+    public const string EnemySummoned = "EnemySummoned";
+    public const string PlayerDowned = "PlayerDowned";
+    public const string TeamDefeated = "TeamDefeated";
+    public const string BattleVictoryRevive = "BattleVictoryRevive";
+    public const string DonateHealthIntent = "DonateHealthIntent";
+    public const string DonateHealthApplied = "DonateHealthApplied";
 }

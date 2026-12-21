@@ -40,6 +40,13 @@ public sealed class CoopRuntimeController
         CommandBridgeRegistry.Register("coop_resync", _ => SafeCommand(ResyncCommand));
         CommandBridgeRegistry.Register("coop_unlock", _ => SafeCommand(UnlockCommand));
         CommandBridgeRegistry.Register("coop_status", _ => SafeCommand(GetStatusJson));
+        CommandBridgeRegistry.Register("coop_attack_order", args => SafeCommand(() => AttackOrderCommand(args)));
+        CommandBridgeRegistry.Register("coop_donate", args => SafeCommand(() => DonateCommand(args)));
+        CommandBridgeRegistry.Register("coop_down_self", _ => SafeCommand(DownSelfCommand));
+        CommandBridgeRegistry.Register("coop_summon", args => SafeCommand(() => SummonCommand(args)));
+        CommandBridgeRegistry.Register("coop_add_modifier", args => SafeCommand(() => AddModifierCommand(args)));
+        CommandBridgeRegistry.Register("coop_set_block", args => SafeCommand(() => SetBlockCommand(args)));
+        CommandBridgeRegistry.Register("coop_kill_all", _ => SafeCommand(KillAllCommand));
     }
 
     public CoopSession? Session => _session;
@@ -50,6 +57,7 @@ public sealed class CoopRuntimeController
         try
         {
             _session?.Tick();
+            _battleAdapter?.ProcessDeferredActions();
             _battleAdapter?.UpdateWatchdog();
             TryPushLocalStatusThrottled();
         }
@@ -101,20 +109,26 @@ public sealed class CoopRuntimeController
             forceAllUnlocked: true,
             blockAchievementsAndLeaderboards: true);
 
-        LanTcpTransport transport = LanTcpTransport.CreateHost(IPAddress.Any, port);
-        var session = new CoopSession(transport, isHost: true, localPlayerName: "Host");
-        var adapter = new CoopBattleAdapter(session);
-        session.LogMessage += OnSessionLog;
-
+        LanTcpTransport? transport = null;
+        CoopSession? session = null;
+        CoopBattleAdapter? adapter = null;
         try
         {
+            transport = LanTcpTransport.CreateHost(IPAddress.Any, port);
+            session = new CoopSession(transport, isHost: true, localPlayerName: "Host");
+            adapter = new CoopBattleAdapter(session);
+            session.LogMessage += OnSessionLog;
             session.StartAsync().GetAwaiter().GetResult();
         }
         catch
         {
-            session.LogMessage -= OnSessionLog;
-            adapter.Dispose();
-            try { session.StopAsync().GetAwaiter().GetResult(); } catch { }
+            if (session != null) session.LogMessage -= OnSessionLog;
+            adapter?.Dispose();
+            if (session != null)
+            {
+                try { session.StopAsync().GetAwaiter().GetResult(); } catch { }
+            }
+            RestoreProfileIsolationIfInactive();
             throw;
         }
 
@@ -173,8 +187,12 @@ public sealed class CoopRuntimeController
             {
                 DitdFrameworkMod.Dispatcher.Enqueue(() =>
                 {
-                    if (ReferenceEquals(_session, session))
-                        _lastError = ex.Message;
+                    if (!ReferenceEquals(_session, session)) return;
+                    _lastError = ex.Message;
+                    MelonLogger.Warning($"[CoopRuntime] client connect failed: {ex.Message}");
+                    // 连接失败时清理残留会话与适配器，避免界面长期停在半连接状态
+                    StopActiveSession(waitForStop: false);
+                    RestoreProfileIsolationIfInactive();
                 });
             }
         });
@@ -199,8 +217,8 @@ public sealed class CoopRuntimeController
             return ErrorJson("run can only be started from lobby");
 
         int actualSeed = seed ?? Random.Shared.Next(1000, int.MaxValue);
-        if (actualSeed == -1 || actualSeed == 999)
-            return ErrorJson("seed must not be -1 or 999");
+        if (actualSeed < 0 || actualSeed == 999)
+            return ErrorJson("seed must be non-negative and not 999");
 
         string diff = string.IsNullOrWhiteSpace(difficulty) ? "D1" : difficulty.Trim();
         session.RequestStartRun(actualSeed, diff);
@@ -220,6 +238,57 @@ public sealed class CoopRuntimeController
 
         bool target = requested ?? !adapter.LocalReady;
         return adapter.SetLocalTurnReady(target);
+    }
+
+    /// <summary>Host 调整受击顺序：轮转队列并广播，用于 UI 与调试命令。</summary>
+    public bool SwapOrRotateAttackOrder()
+    {
+        try
+        {
+            CoopSession? session = _session;
+            if (session == null || !session.IsHost) return false;
+            IReadOnlyList<int> current = session.AttackOrder;
+            if (current == null || current.Count < 2) return false;
+            List<int> rotated = current.Skip(1).Concat(current.Take(1)).ToList();
+            session.SetAttackOrder(rotated);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _lastError = ex.Message;
+            MelonLogger.Warning($"[CoopRuntime] SwapOrRotateAttackOrder failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>发起战后 1:1 无损匀血：先刷新本端最新血量，再交由 Host 裁决。</summary>
+    public string RequestDonateHealth(int toPlayerId, int amount)
+    {
+        CoopSession? session = _session;
+        if (session == null) throw new InvalidOperationException("no active session");
+        if (toPlayerId <= 0) throw new ArgumentException("toPlayerId must be positive", nameof(toPlayerId));
+        if (toPlayerId == session.LocalPlayerId.Value) throw new ArgumentException("cannot donate to self", nameof(toPlayerId));
+        if (amount <= 0) throw new ArgumentException("amount must be positive", nameof(amount));
+
+        TryPushLocalStatusThrottled(force: true);
+        return session.RequestDonateHealth(toPlayerId, amount);
+    }
+
+    /// <summary>读取本端当前血量/上限/格挡，供 UI 与状态摘要使用。</summary>
+    public (int CurrentHp, int MaxHp, int CurrentBlock) GetLocalHealthSnapshot()
+    {
+        try
+        {
+            BattleSystem? bs = SafeGameApi.FindBattleSystem();
+            (int hp, int maxHp, int block) = SafeGameApi.GetPlayerHealth(bs);
+            if (_battleAdapter?.IsLocalDowned == true)
+                hp = 0;
+            return (Math.Max(0, hp), Math.Max(0, maxHp), Math.Max(0, block));
+        }
+        catch
+        {
+            return (0, 0, 0);
+        }
     }
 
     public void StopAllAndRestore()
@@ -262,6 +331,7 @@ public sealed class CoopRuntimeController
     public string GetStatusJson()
     {
         CoopSession? session = _session;
+        CoopBattleAdapter? adapter = _battleAdapter;
         string forceMode = string.Empty;
         try
         {
@@ -291,6 +361,19 @@ public sealed class CoopRuntimeController
         {
             foreach (EnemyStateDto dto in snapshotEnemies)
             {
+                var modifiers = new List<Dictionary<string, object?>>();
+                if (dto.Modifiers != null)
+                {
+                    foreach (ModifierStateDto modifier in dto.Modifiers)
+                    {
+                        modifiers.Add(new Dictionary<string, object?>
+                        {
+                            ["type"] = modifier.ModifierType,
+                            ["value"] = modifier.Value,
+                            ["turns"] = modifier.TurnsLeft,
+                        });
+                    }
+                }
                 enemies.Add(new Dictionary<string, object?>
                 {
                     ["index"] = dto.Index,
@@ -300,6 +383,8 @@ public sealed class CoopRuntimeController
                     ["hp"] = dto.CurrentHp,
                     ["block"] = dto.CurrentBlock,
                     ["dead"] = dto.IsDead,
+                    ["is_summon"] = dto.IsSummon,
+                    ["modifiers"] = modifiers,
                 });
             }
         }
@@ -324,6 +409,38 @@ public sealed class CoopRuntimeController
             }
         }
 
+        bool localDowned = adapter?.IsLocalDowned ?? false;
+        (int localHp, int localMaxHp, int _) = GetLocalHealthSnapshot();
+        if (localDowned) localHp = 0;
+
+        List<int> attackOrder = new();
+        List<int> downedPlayers = new();
+        string stateHash = string.Empty;
+        string localStateHash = string.Empty;
+        long revision = 0;
+        int activeDefender = 0;
+        string activeEnemyPhase = string.Empty;
+        string waitingEnemyPhase = string.Empty;
+        string executingEnemyPhase = string.Empty;
+        bool postBattleDonationAllowed = false;
+
+        if (session != null)
+        {
+            try { attackOrder = session.AttackOrder.ToList(); } catch { }
+            try { downedPlayers = session.DownedPlayerIds.ToList(); } catch { }
+            stateHash = session.LatestEnemySnapshot?.StateHash ?? string.Empty;
+            revision = session.LatestEnemySnapshot?.Revision ?? 0;
+            activeDefender = session.ActiveEnemyPhaseDefenderId;
+            activeEnemyPhase = session.ActiveEnemyPhaseName ?? string.Empty;
+        }
+        if (adapter != null)
+        {
+            try { localStateHash = adapter.LocalStateHash; } catch { }
+            waitingEnemyPhase = adapter.WaitingEnemyPhaseName ?? string.Empty;
+            executingEnemyPhase = adapter.ExecutingEnemyPhaseName ?? string.Empty;
+            try { postBattleDonationAllowed = adapter.IsPostBattleDonationAllowed; } catch { }
+        }
+
         var payload = new Dictionary<string, object?>
         {
             ["ok"] = true,
@@ -336,14 +453,27 @@ public sealed class CoopRuntimeController
             ["session_seed"] = session?.SessionSeed ?? 0,
             ["battle_id"] = session?.CurrentBattleId ?? 0,
             ["turn"] = session?.CurrentTurnNumber ?? 0,
-            ["local_ready"] = _battleAdapter?.LocalReady ?? false,
-            ["waiting_end_turn"] = _battleAdapter?.WaitingEndTurnBarrier ?? false,
-            ["barrier_wait_sec"] = _battleAdapter != null ? Math.Round(_battleAdapter.BarrierWaitSeconds, 3) : 0d,
+            ["local_ready"] = adapter?.LocalReady ?? false,
+            ["waiting_end_turn"] = adapter?.WaitingEndTurnBarrier ?? false,
+            ["barrier_wait_sec"] = adapter != null ? Math.Round(adapter.BarrierWaitSeconds, 3) : 0d,
             ["peer_disconnected_reason"] = session?.PeerDisconnectedReason ?? string.Empty,
             ["isolation_enabled"] = ProfileAndComplianceService.IsIsolationEnabled,
             ["unlock_force_mode"] = forceMode,
             ["available_characters"] = availableCharacters,
             ["last_error"] = lastError,
+            ["state_hash"] = stateHash,
+            ["local_state_hash"] = localStateHash,
+            ["revision"] = revision,
+            ["attack_order"] = attackOrder,
+            ["active_defender"] = activeDefender,
+            ["active_enemy_phase"] = activeEnemyPhase,
+            ["downed_players"] = downedPlayers,
+            ["local_downed"] = localDowned,
+            ["local_hp"] = localHp,
+            ["local_max_hp"] = localMaxHp,
+            ["post_battle_donation_allowed"] = postBattleDonationAllowed,
+            ["waiting_enemy_phase"] = waitingEnemyPhase,
+            ["executing_enemy_phase"] = executingEnemyPhase,
             ["enemies"] = enemies,
             ["teammates"] = teammates,
         };
@@ -431,6 +561,208 @@ public sealed class CoopRuntimeController
         });
     }
 
+    private string AttackOrderCommand(string[] args)
+    {
+        CoopSession? session = _session;
+        if (session == null)
+            return ErrorJson("no active session");
+        if (!session.IsHost)
+            return ErrorJson("only host can change attack order");
+        if (args == null || args.Length == 0)
+            return ErrorJson("usage: coop_attack_order <comma_or_space_separated_ids>");
+
+        string joined = string.Join(" ", args);
+        string[] tokens = joined.Split(
+            new[] { ',', ' ', ';', '|', '-', '>', ':' },
+            StringSplitOptions.RemoveEmptyEntries);
+        var ids = new List<int>();
+        foreach (string rawToken in tokens)
+        {
+            string token = rawToken.Trim();
+            if (token.Length == 0) continue;
+            if ((token[0] == 'P' || token[0] == 'p') && token.Length > 1)
+                token = token.Substring(1);
+            if (!int.TryParse(token, out int id) || id <= 0)
+                return ErrorJson($"invalid player id: {rawToken}");
+            if (!ids.Contains(id)) ids.Add(id);
+        }
+        if (ids.Count == 0)
+            return ErrorJson("no player ids parsed");
+
+        session.SetAttackOrder(ids);
+        return Json(new Dictionary<string, object?>
+        {
+            ["ok"] = true,
+            ["attack_order"] = session.AttackOrder.ToList(),
+        });
+    }
+
+    private string DonateCommand(string[] args)
+    {
+        if (_session == null)
+            return ErrorJson("no active session");
+        if (args == null || args.Length < 2)
+            return ErrorJson("usage: coop_donate <toPlayerId> <amount>");
+        if (!int.TryParse(args[0], out int toPlayerId) || toPlayerId <= 0)
+            return ErrorJson("toPlayerId must be a positive integer");
+        if (!int.TryParse(args[1], out int amount) || amount <= 0)
+            return ErrorJson("amount must be a positive integer");
+
+        string donationId = RequestDonateHealth(toPlayerId, amount);
+        return Json(new Dictionary<string, object?>
+        {
+            ["ok"] = true,
+            ["donation_id"] = donationId,
+            ["to_player_id"] = toPlayerId,
+            ["amount"] = amount,
+        });
+    }
+
+    private string DownSelfCommand()
+    {
+        if (_session == null)
+            return ErrorJson("no active session");
+        if (_battleAdapter == null)
+            return ErrorJson("no active battle adapter");
+        if (_session.State != CoopSessionState.InBattle)
+            return ErrorJson("battle not active");
+        bool downed = _battleAdapter.SimulateLocalDowned();
+        return Json(new Dictionary<string, object?>
+        {
+            ["ok"] = true,
+            ["local_downed"] = downed,
+        });
+    }
+
+    private string SummonCommand(string[] args)
+    {
+        CoopSession? session = _session;
+        if (session == null)
+            return ErrorJson("no active session");
+        if (!session.IsHost)
+            return ErrorJson("only host can summon enemy");
+        if (session.State != CoopSessionState.InBattle)
+            return ErrorJson("battle not active");
+        if (args == null || args.Length < 1 || string.IsNullOrWhiteSpace(args[0]))
+            return ErrorJson("usage: coop_summon <enemyName>");
+        string enemyName = string.Join(" ", args).Trim();
+
+        BattleSystem? bs = SafeGameApi.FindBattleSystem();
+        if (bs == null)
+            return ErrorJson("battle system not found");
+        Enemy? enemy = SafeGameApi.SpawnSummonEnemy(bs, enemyName, suppressEvents: false);
+        if (enemy == null)
+            return ErrorJson($"failed to summon enemy: {enemyName}");
+
+        return Json(new Dictionary<string, object?>
+        {
+            ["ok"] = true,
+            ["enemy"] = enemyName,
+            ["hp"] = enemy.MaxHealth,
+            ["block"] = enemy.CurrentBlock,
+        });
+    }
+
+    private string AddModifierCommand(string[] args)
+    {
+        if (_session == null || _battleAdapter == null)
+            return ErrorJson("no active session");
+        if (_session.State != CoopSessionState.InBattle)
+            return ErrorJson("battle not active");
+        if (args == null || args.Length < 3)
+            return ErrorJson("usage: coop_add_modifier <enemyIdx> <modifierTypeOrName> <value>");
+        if (!int.TryParse(args[0], out int enemyIndex) || enemyIndex < 0)
+            return ErrorJson("enemyIdx must be a non-negative integer");
+        if (!int.TryParse(args[2], out int value) || value <= 0)
+            return ErrorJson("value must be a positive integer");
+
+        int modifierType = 0;
+        if (int.TryParse(args[1], out int parsedType))
+        {
+            modifierType = parsedType;
+        }
+        else if (Enum.TryParse(args[1], true, out ModifierData.Modifier parsedModifier))
+        {
+            modifierType = (int)parsedModifier;
+        }
+        if (modifierType <= 0 || !Enum.IsDefined(typeof(ModifierData.Modifier), modifierType))
+            return ErrorJson($"invalid modifier type or name: {args[1]}");
+
+        bool applied = _battleAdapter.ApplyEnemyModifierLocal(enemyIndex, modifierType, value);
+        if (!applied)
+            return ErrorJson($"failed to apply modifier on enemy {enemyIndex}");
+
+        return Json(new Dictionary<string, object?>
+        {
+            ["ok"] = true,
+            ["enemy_index"] = enemyIndex,
+            ["modifier_type"] = modifierType,
+            ["value"] = value,
+        });
+    }
+
+    private string SetBlockCommand(string[] args)
+    {
+        if (_session == null || _battleAdapter == null)
+            return ErrorJson("no active session");
+        if (_session.State != CoopSessionState.InBattle)
+            return ErrorJson("battle not active");
+        if (args == null || args.Length < 2)
+            return ErrorJson("usage: coop_set_block <enemyIdx> <block>");
+        if (!int.TryParse(args[0], out int enemyIndex) || enemyIndex < 0)
+            return ErrorJson("enemyIdx must be a non-negative integer");
+        if (!int.TryParse(args[1], out int block) || block < 0)
+            return ErrorJson("block must be a non-negative integer");
+
+        bool applied = _battleAdapter.ApplyEnemyBlockLocal(enemyIndex, block);
+        if (!applied)
+            return ErrorJson($"failed to set block on enemy {enemyIndex}");
+
+        return Json(new Dictionary<string, object?>
+        {
+            ["ok"] = true,
+            ["enemy_index"] = enemyIndex,
+            ["block"] = block,
+        });
+    }
+
+    private string KillAllCommand()
+    {
+        if (_session == null || _battleAdapter == null)
+            return ErrorJson("no active session");
+        if (_session.State != CoopSessionState.InBattle)
+            return ErrorJson("battle not active");
+
+        IReadOnlyList<EnemyStateDto>? enemies = _session.LatestEnemySnapshot?.Enemies;
+        if (enemies == null || enemies.Count == 0)
+            return ErrorJson("no enemies in ledger");
+
+        int killed = 0;
+        int battleId = _session.CurrentBattleId;
+        int turn = Math.Max(1, _session.CurrentTurnNumber);
+        int localId = _session.LocalPlayerId.Value;
+        foreach (EnemyStateDto enemy in enemies)
+        {
+            if (enemy.IsDead) continue;
+            _session.SubmitCombatIntent(new CombatEffectIntentMessage(
+                battleId,
+                turn,
+                localId,
+                enemy.Index,
+                CombatEffectKind.ForceKill,
+                0,
+                true,
+                true));
+            killed++;
+        }
+
+        return Json(new Dictionary<string, object?>
+        {
+            ["ok"] = true,
+            ["killed"] = killed,
+        });
+    }
+
     private static int ParsePort(string[] args, int index, int defaultPort, bool allowZero, string argName)
     {
         if (args.Length <= index) return defaultPort;
@@ -471,6 +803,20 @@ public sealed class CoopRuntimeController
     private void OnSessionLog(string message)
     {
         MelonLogger.Msg($"[CoopSession] {message}");
+    }
+
+    private void RestoreProfileIsolationIfInactive()
+    {
+        if (_session != null) return;
+        try
+        {
+            if (ProfileAndComplianceService.IsIsolationEnabled)
+                ProfileAndComplianceService.DisableProfileIsolation();
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopRuntime] disable profile isolation failed: {ex.Message}");
+        }
     }
 
     private void StopActiveSession(bool waitForStop)
@@ -514,55 +860,74 @@ public sealed class CoopRuntimeController
         }
     }
 
-    private void TryPushLocalStatusThrottled()
+    private void TryPushLocalStatusThrottled(bool force = false)
     {
         CoopSession? session = _session;
-        if (session == null || session.State != CoopSessionState.InBattle) return;
+        if (session == null) return;
+        // 战斗内与战后地图/奖励界面都需要持续同步玩家血量，Host 才能裁决 1:1 匀血
+        if (session.State != CoopSessionState.InBattle && session.State != CoopSessionState.InRun) return;
 
         long now = Environment.TickCount64;
-        if (now - _lastStatusPushMs < StatusPushIntervalMs) return;
+        if (!force && now - _lastStatusPushMs < StatusPushIntervalMs) return;
         _lastStatusPushMs = now;
 
         try
         {
             BattleSystem? bs = SafeGameApi.FindBattleSystem();
-            if (bs == null) return;
+            (int sceneHp, int maxHp, int block) = SafeGameApi.GetPlayerHealth(bs);
+            bool downed = _battleAdapter?.IsLocalDowned ?? false;
+            int hp = downed ? 0 : Math.Max(0, sceneHp);
 
-            Player? player = bs.Player;
-            if (player == null)
-            {
-                BattleInfo? info = bs.battleInfo;
-                player = info?.player;
-            }
-            if (player == null) return;
+            int localId = session.LocalPlayerId.Value;
+            if (maxHp <= 0 && session.Teammates.TryGetValue(localId, out TeammateStatusMessage? existing))
+                maxHp = existing.MaxHp;
+            if (maxHp <= 0 && hp <= 0 && !downed) return;
 
             int energy = 0;
             int handCount = 0;
             int boardCount = 0;
-            try
+            if (session.State == CoopSessionState.InBattle)
             {
-                DiceManager? diceManager = DiceManager.Instance;
-                if (diceManager != null)
+                try
                 {
-                    energy = diceManager.currentEnergy;
-                    handCount = diceManager.diceInHand != null ? diceManager.diceInHand.DiceAmount : 0;
-                    boardCount = diceManager.diceOnBoard != null ? diceManager.diceOnBoard.DiceAmount : 0;
+                    DiceManager? diceManager = DiceManager.Instance;
+                    if (diceManager != null)
+                    {
+                        energy = diceManager.currentEnergy;
+                        handCount = diceManager.diceInHand != null ? diceManager.diceInHand.DiceAmount : 0;
+                        boardCount = diceManager.diceOnBoard != null ? diceManager.diceOnBoard.DiceAmount : 0;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    MelonLogger.Warning($"[CoopRuntime] read DiceManager for status failed: {ex.Message}");
                 }
             }
-            catch (Exception ex)
+
+            bool isDowned = downed;
+            if (!downed && session.State == CoopSessionState.InBattle)
             {
-                MelonLogger.Warning($"[CoopRuntime] read DiceManager for status failed: {ex.Message}");
+                try
+                {
+                    Player? player = SafeGameApi.FindActivePlayer(bs);
+                    if (player != null && player.IsDead) isDowned = true;
+                }
+                catch
+                {
+                    // 读取玩家死亡态失败不影响状态推送
+                }
             }
 
+            session.RegisterPlayerHealth(localId, hp, Math.Max(0, maxHp));
             var status = new TeammateStatusMessage(
-                session.LocalPlayerId.Value,
-                Math.Max(0, player.CurrentHealth),
-                Math.Max(0, player.MaxHealth),
-                Math.Max(0, player.CurrentBlock),
+                localId,
+                hp,
+                Math.Max(0, maxHp),
+                downed ? 0 : Math.Max(0, block),
                 energy,
                 handCount,
                 boardCount,
-                player.IsDead,
+                isDowned,
                 _battleAdapter?.LocalReady ?? false);
             session.PublishLocalStatus(status);
         }

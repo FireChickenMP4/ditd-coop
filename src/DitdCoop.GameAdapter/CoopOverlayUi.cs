@@ -10,13 +10,14 @@ using UnityEngine;
 namespace DitdCoop.GameAdapter;
 
 /// <summary>
-/// 极简 IMGUI 联机面板：默认右上角显示一行状态条，F8 展开后可建房/加入/开局/Ready/停止。
-/// 所有绘制与交互都包裹异常保护，避免 UI 异常影响游戏渲染。
+/// 极简 IMGUI 联机面板：默认右上角显示一行状态条，F8 展开后可建房/加入/开局/Ready/停止、
+/// 调整受击顺序与战后 1:1 无损匀血。所有绘制与交互都包裹异常保护，避免 UI 异常影响游戏渲染。
 /// </summary>
 public sealed class CoopOverlayUi
 {
-    private const float BarWidth = 460f;
-    private const float PanelWidth = 380f;
+    private const float BarWidth = 720f;
+    private const float PanelWidth = 400f;
+    private const float PanelHeight = 440f;
 
     private readonly CoopRuntimeController _controller;
     private bool _expanded;
@@ -80,6 +81,17 @@ public sealed class CoopOverlayUi
           .Append(" | Seed ").Append(seed)
           .Append(" | Ready ").Append(ready ? "Y" : "N");
 
+        IReadOnlyList<int> attackOrder = session.AttackOrder;
+        if (attackOrder != null && attackOrder.Count > 0)
+            sb.Append(" | Order: ").Append(FormatAttackOrder(attackOrder));
+
+        int activeDefender = session.ActiveEnemyPhaseDefenderId;
+        if (activeDefender > 0)
+            sb.Append(" | Def: P").Append(activeDefender);
+
+        if (_controller.BattleAdapter?.IsLocalDowned == true)
+            sb.Append(" [DOWNED]");
+
         IReadOnlyDictionary<int, TeammateStatusMessage> teammates = session.Teammates;
         if (teammates.Count > 0)
         {
@@ -89,6 +101,8 @@ public sealed class CoopOverlayUi
                 sb.Append(" P").Append(status.PlayerId)
                   .Append(' ').Append(status.Hp).Append('/').Append(status.MaxHp)
                   .Append(" B").Append(status.Block);
+                if (status.IsDowned)
+                    sb.Append("[DOWNED]");
             }
         }
 
@@ -101,7 +115,7 @@ public sealed class CoopOverlayUi
     private void DrawPanel()
     {
         float x = Math.Max(8f, Screen.width - PanelWidth - 8f);
-        var area = new Rect(x, 38f, PanelWidth, 276f);
+        var area = new Rect(x, 38f, PanelWidth, PanelHeight);
         GUILayout.BeginArea(area, GUI.skin.box);
 
         GUILayout.BeginHorizontal();
@@ -135,6 +149,9 @@ public sealed class CoopOverlayUi
             });
         GUILayout.EndHorizontal();
 
+        DrawAttackOrderSection();
+        DrawDonationSection();
+
         GUILayout.BeginHorizontal();
         if (GUILayout.Button("[Force Resync]"))
             _lastResult = RunSafely(() =>
@@ -154,11 +171,146 @@ public sealed class CoopOverlayUi
             });
         GUILayout.EndHorizontal();
 
-        GUILayout.Label(_controller.GetStatusJson());
+        GUILayout.Label("--- Status ---");
+        GUILayout.Label(BuildCompactStatusSummary());
         if (!string.IsNullOrEmpty(_lastResult))
             GUILayout.Label(_lastResult);
 
         GUILayout.EndArea();
+    }
+
+    private void DrawAttackOrderSection()
+    {
+        CoopSession? session = _controller.Session;
+        IReadOnlyList<int> order = session?.AttackOrder ?? Array.Empty<int>();
+        string orderText = order.Count > 0 ? FormatAttackOrder(order) : "-";
+
+        GUILayout.Label("--- Turn & Order ---");
+        GUILayout.BeginHorizontal();
+        GUILayout.Label("Order: " + orderText, GUILayout.ExpandWidth(true));
+
+        bool previousEnabled = GUI.enabled;
+        GUI.enabled = previousEnabled && session != null && session.IsHost && order.Count > 1;
+        if (GUILayout.Button("[Swap Order]", GUILayout.Width(110f)))
+        {
+            _lastResult = RunSafely(() =>
+            {
+                bool swapped = _controller.SwapOrRotateAttackOrder();
+                return swapped ? "attack order rotated" : "ERR cannot swap order";
+            });
+        }
+        GUI.enabled = previousEnabled;
+        GUILayout.EndHorizontal();
+    }
+
+    private void DrawDonationSection()
+    {
+        CoopSession? session = _controller.Session;
+        CoopBattleAdapter? adapter = _controller.BattleAdapter;
+        if (session == null || adapter == null || !adapter.IsPostBattleDonationAllowed)
+            return;
+
+        int localId = session.LocalPlayerId.Value;
+        var otherIds = new List<int>();
+        foreach (int id in session.AttackOrder)
+        {
+            if (id != localId && !otherIds.Contains(id)) otherIds.Add(id);
+        }
+        foreach (int id in session.Teammates.Keys.OrderBy(k => k))
+        {
+            if (id != localId && !otherIds.Contains(id)) otherIds.Add(id);
+        }
+        if (otherIds.Count == 0) return;
+
+        GUILayout.Label("--- Post-Battle Donation ---");
+        GUILayout.Label("Free 1 HP revive; 1:1 lossless donation (keep >= 1 HP)");
+
+        (int localHp, int _, int __) = _controller.GetLocalHealthSnapshot();
+        foreach (int targetId in otherIds)
+        {
+            session.Teammates.TryGetValue(targetId, out TeammateStatusMessage? status);
+            int targetHp = status?.Hp ?? 0;
+            int targetMaxHp = status?.MaxHp ?? 0;
+            bool fullHp = targetMaxHp > 0 && targetHp >= targetMaxHp;
+            bool canDonate = localHp > 1 && targetMaxHp > 0 && !fullHp;
+
+            GUILayout.BeginHorizontal();
+            GUILayout.Label($"P{targetId} {targetHp}/{targetMaxHp}", GUILayout.Width(120f));
+
+            bool previousEnabled = GUI.enabled;
+            GUI.enabled = previousEnabled && canDonate;
+            if (GUILayout.Button("[+1 HP]", GUILayout.Width(74f)))
+            {
+                _lastResult = RunSafely(() =>
+                {
+                    string id = _controller.RequestDonateHealth(targetId, 1);
+                    return $"donate +1 to P{targetId}: {id}";
+                });
+            }
+            if (GUILayout.Button("[+3 HP]", GUILayout.Width(74f)))
+            {
+                _lastResult = RunSafely(() =>
+                {
+                    string id = _controller.RequestDonateHealth(targetId, 3);
+                    return $"donate +3 to P{targetId}: {id}";
+                });
+            }
+            GUI.enabled = previousEnabled;
+            GUILayout.EndHorizontal();
+        }
+    }
+
+    private string BuildCompactStatusSummary()
+    {
+        CoopSession? session = _controller.Session;
+        if (session == null)
+            return "Offline";
+
+        CoopBattleAdapter? adapter = _controller.BattleAdapter;
+        (int localHp, int localMaxHp, int localBlock) = _controller.GetLocalHealthSnapshot();
+        IReadOnlyList<int> attackOrder = session.AttackOrder;
+        IReadOnlyList<EnemyStateDto>? snapshotEnemies = session.LatestEnemySnapshot?.Enemies;
+        string stateHash = session.LatestEnemySnapshot?.StateHash ?? string.Empty;
+        string localHash = adapter?.LocalStateHash ?? string.Empty;
+        long revision = session.LatestEnemySnapshot?.Revision ?? 0;
+
+        var sb = new StringBuilder();
+        sb.Append("State: ").Append(session.State)
+          .Append(" | Role: ").Append(session.IsHost ? "Host" : "Client")
+          .Append(" | P").Append(session.LocalPlayerId.Value)
+          .Append(" | Seed ").Append(session.SessionSeed).AppendLine();
+        sb.Append("Battle: ").Append(session.CurrentBattleId)
+          .Append(" | Turn: ").Append(session.CurrentTurnNumber)
+          .Append(" | Ready: ").Append(adapter?.LocalReady ?? false)
+          .Append(" | WaitEndTurn: ").Append(adapter?.WaitingEndTurnBarrier ?? false).AppendLine();
+        sb.Append("Local: ").Append(localHp).Append('/').Append(localMaxHp)
+          .Append(" B").Append(localBlock)
+          .Append(" | Downed: ").Append(adapter?.IsLocalDowned ?? false)
+          .Append(" | Donate: ").Append(adapter?.IsPostBattleDonationAllowed ?? false).AppendLine();
+        sb.Append("Order: ").Append(attackOrder.Count > 0 ? FormatAttackOrder(attackOrder) : "-")
+          .Append(" | Defender: P").Append(session.ActiveEnemyPhaseDefenderId)
+          .Append(" | Phase: ").Append(string.IsNullOrEmpty(session.ActiveEnemyPhaseName) ? "-" : session.ActiveEnemyPhaseName).AppendLine();
+        sb.Append("Phase wait: ").Append(adapter?.WaitingEnemyPhaseName ?? "-")
+          .Append(" | Phase exec: ").Append(adapter?.ExecutingEnemyPhaseName ?? "-").AppendLine();
+        sb.Append("Enemies: ").Append(snapshotEnemies?.Count ?? 0)
+          .Append(" | Rev: ").Append(revision)
+          .Append(" | Hash: ").Append(ShortHash(stateHash))
+          .Append(" | LocalHash: ").Append(ShortHash(localHash));
+        string lastError = session.LastError ?? string.Empty;
+        if (!string.IsNullOrEmpty(lastError))
+            sb.AppendLine().Append("LastError: ").Append(lastError);
+        return sb.ToString();
+    }
+
+    private static string FormatAttackOrder(IReadOnlyList<int> order)
+    {
+        return string.Join("->", order.Select(id => "P" + id));
+    }
+
+    private static string ShortHash(string hash)
+    {
+        if (string.IsNullOrEmpty(hash)) return "-";
+        return hash.Length > 8 ? hash.Substring(0, 8) : hash;
     }
 
     private bool ParsePort(out int port)

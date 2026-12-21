@@ -19,6 +19,8 @@ public sealed record RunStartMessage(
     List<LobbyPlayerInfo> Players,
     List<int> AttackOrder);
 
+public sealed record ModifierStateDto(int ModifierType, int Value, int TurnsLeft);
+
 public sealed record EnemyStateDto(
     int Index,
     string Name,
@@ -26,7 +28,9 @@ public sealed record EnemyStateDto(
     int ScaledMaxHp,
     int CurrentHp,
     int CurrentBlock,
-    bool IsDead);
+    bool IsDead,
+    List<ModifierStateDto>? Modifiers = null,
+    bool IsSummon = false);
 
 public sealed record BattleInitMessage(
     int BattleId,
@@ -39,6 +43,10 @@ public enum CombatEffectKind
     ForceKill,
     SetBlock,
     Heal,
+    BlockDelta,
+    AddModifier,
+    RemoveModifier,
+    SetModifier,
 }
 
 public sealed record CombatEffectIntentMessage(
@@ -49,7 +57,9 @@ public sealed record CombatEffectIntentMessage(
     CombatEffectKind EffectKind,
     int Amount,
     bool IgnoreBlock,
-    bool ForceKill);
+    bool ForceKill,
+    int ModifierType = 0,
+    int ModifierTurns = 0);
 
 public sealed record EnemyStateDeltaMessage(
     int BattleId,
@@ -78,7 +88,8 @@ public sealed record TurnBarrierReleaseMessage(
     TurnBarrierPhase Phase,
     int NextTurnNumber,
     List<EnemyStateDto> Enemies,
-    string StateHash);
+    string StateHash,
+    long Revision = 0);
 
 public sealed record TeammateStatusMessage(
     int PlayerId,
@@ -93,3 +104,51 @@ public sealed record TeammateStatusMessage(
 
 // Client 主动请求 Host 重发权威快照与最近一次已释放屏障，用于丢包或状态卡死时恢复。
 public sealed record ResyncRequestMessage(int BattleId, int TurnNumber, string Reason);
+
+public sealed record AttackOrderUpdateMessage(List<int> AttackOrder);
+
+public sealed record EnemyPhaseReadyMessage(int BattleId, int TurnNumber, string PhaseName, int PlayerId);
+
+// ActiveDefenderPlayerId == 0 表示该敌方阶段全部完成或被跳过，所有玩家可以进入下一阶段。
+public sealed record EnemyPhaseTurnGrantMessage(
+    int BattleId,
+    int TurnNumber,
+    string PhaseName,
+    int ActiveDefenderPlayerId,
+    List<EnemyStateDto> Enemies,
+    long Revision,
+    string StateHash);
+
+public sealed record EnemyPhaseTurnDoneMessage(int BattleId, int TurnNumber, string PhaseName, int PlayerId);
+
+public sealed record EnemySummonedMessage(
+    int BattleId,
+    int TurnNumber,
+    int LogicalIndex,
+    string EnemyName,
+    int BaseMaxHp,
+    int CurrentBlock,
+    int ScaledMaxHp);
+
+public sealed record PlayerDownedMessage(int BattleId, int TurnNumber, int PlayerId, bool IsDowned);
+
+public sealed record TeamDefeatedMessage(int BattleId, int TurnNumber, string Reason);
+
+// 仅包含被免费 1 HP 复活的倒地玩家，幸存者不参与该映射也绝不扣血。
+public sealed record BattleVictoryReviveMessage(int BattleId, Dictionary<int, int> RevivedPlayerHp);
+
+public sealed record DonateHealthIntentMessage(
+    string DonationId,
+    int BattleId,
+    int FromPlayerId,
+    int ToPlayerId,
+    int Amount);
+
+public sealed record DonateHealthAppliedMessage(
+    string DonationId,
+    int BattleId,
+    int FromPlayerId,
+    int ToPlayerId,
+    int AppliedAmount,
+    int FromNewHp,
+    int ToNewHp);

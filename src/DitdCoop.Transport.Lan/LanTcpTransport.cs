@@ -5,6 +5,7 @@ using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using DitdCoop.Core;
 using DitdCoop.Protocol;
@@ -13,26 +14,26 @@ namespace DitdCoop.Transport.Lan;
 
 /// <summary>
 /// 基于 TCP 的局域网传输实现：使用长度前缀帧收发，收到的负载进入线程安全队列。
-/// 监听端与客户端共用同一实现，通过工厂方法区分启动方式。
+/// 发送走有界 Channel 与独立写循环，调用线程只做非阻塞入队，避免对端阻塞拖住主线程。
 /// </summary>
 public sealed class LanTcpTransport : ITransport, IAsyncDisposable, IDisposable
 {
+    public const int WriteTimeoutMs = 5000;
+    public const int OutboxCapacity = 256;
+
     private readonly bool _isHost;
     private readonly IPAddress? _bindAddress;
     private readonly string? _connectHost;
     private readonly int _port;
 
     private readonly ConcurrentQueue<byte[]> _received = new();
-    private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly object _stateLock = new();
-    private readonly List<Task> _retiredReceiveTasks = new();
+    private readonly List<Task> _retiredTasks = new();
 
     private TcpListener? _listener;
-    private TcpClient? _client;
-    private NetworkStream? _stream;
+    private Connection? _connection;
     private CancellationTokenSource? _cts;
     private Task? _acceptTask;
-    private Task? _receiveTask;
     private Task? _stopTask;
 
     private volatile bool _connected;
@@ -86,8 +87,9 @@ public sealed class LanTcpTransport : ITransport, IAsyncDisposable, IDisposable
             _stopping = false;
             _stopTask = null;
             _acceptTask = null;
-            _receiveTask = null;
-            _retiredReceiveTasks.Clear();
+            _connection = null;
+            _connected = false;
+            _retiredTasks.Clear();
             _cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             cts = _cts;
             internalToken = cts.Token;
@@ -138,34 +140,37 @@ public sealed class LanTcpTransport : ITransport, IAsyncDisposable, IDisposable
         }
     }
 
-    public async Task SendAsync(byte[] payload, CancellationToken ct = default)
+    /// <summary>
+    /// 非阻塞入队：帧只写入当前连接的有界发送队列，由后台 WriteLoopAsync 顺序落网。
+    /// 无连接时静默丢弃，队列满代表对端已死或严重阻塞，直接断开当前连接而不阻塞调用线程。
+    /// </summary>
+    public Task SendAsync(byte[] payload, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(payload);
+        if (ct.IsCancellationRequested) return Task.FromCanceled(ct);
+
         byte[] frame = EnvelopeCodec.PackFrame(payload);
-
-        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
-        CancellationTokenSource? linked = null;
-        try
+        Connection? fullConnection = null;
+        lock (_stateLock)
         {
-            NetworkStream stream;
-            lock (_stateLock)
+            if (!_connected || _connection == null)
+                return Task.CompletedTask;
+
+            try
             {
-                if (!_connected || _stream == null)
-                    throw new InvalidOperationException("transport is not connected");
-                stream = _stream;
-                CancellationToken internalToken = _cts?.Token ?? CancellationToken.None;
-                linked = CancellationTokenSource.CreateLinkedTokenSource(ct, internalToken);
+                if (!_connection.Outbox.Writer.TryWrite(frame))
+                    fullConnection = _connection;
             }
+            catch (ChannelClosedException)
+            {
+                // 写循环刚好关闭队列时视为连接失效，按断开处理
+                fullConnection = _connection;
+            }
+        }
 
-            CancellationToken sendToken = linked.Token;
-            await stream.WriteAsync(frame, sendToken).ConfigureAwait(false);
-            await stream.FlushAsync(sendToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            linked?.Dispose();
-            _writeLock.Release();
-        }
+        if (fullConnection != null)
+            CloseConnectionIfSame(fullConnection, "send_queue_full");
+        return Task.CompletedTask;
     }
 
     public bool TryDequeue(out byte[] payload) => _received.TryDequeue(out payload!);
@@ -205,7 +210,7 @@ public sealed class LanTcpTransport : ITransport, IAsyncDisposable, IDisposable
             CancellationTokenSource? cts;
             TcpListener? listener;
             Task? acceptTask;
-            Task? receiveTask;
+            Connection? connection;
             Task[] retired;
             lock (_stateLock)
             {
@@ -215,19 +220,27 @@ public sealed class LanTcpTransport : ITransport, IAsyncDisposable, IDisposable
                 _listener = null;
                 acceptTask = _acceptTask;
                 _acceptTask = null;
-                receiveTask = _receiveTask;
-                _receiveTask = null;
-                retired = _retiredReceiveTasks.ToArray();
-                _retiredReceiveTasks.Clear();
+                connection = _connection;
+                _connection = null;
+                retired = _retiredTasks.ToArray();
+                _retiredTasks.Clear();
                 _connected = false;
             }
 
             try { cts?.Cancel(); } catch { }
             try { listener?.Stop(); } catch { }
-            CloseClient();
+            if (connection != null)
+            {
+                connection.Outbox.Writer.TryComplete();
+                try { connection.Client.Dispose(); } catch { }
+            }
 
             await AwaitIgnoreAsync(acceptTask).ConfigureAwait(false);
-            await AwaitIgnoreAsync(receiveTask).ConfigureAwait(false);
+            if (connection != null)
+            {
+                await AwaitIgnoreAsync(connection.ReceiveTask).ConfigureAwait(false);
+                await AwaitIgnoreAsync(connection.WriteTask).ConfigureAwait(false);
+            }
             foreach (Task task in retired)
                 await AwaitIgnoreAsync(task).ConfigureAwait(false);
 
@@ -263,7 +276,7 @@ public sealed class LanTcpTransport : ITransport, IAsyncDisposable, IDisposable
                 break;
             }
 
-            // 单连接模型：新连接顶掉旧连接（含半开连接），接收循环独立后台运行
+            // 单连接模型：新连接顶掉旧连接（含半开连接），接收与写入循环独立后台运行
             if (!AttachClient(accepted, ct))
             {
                 if (_stopping || ct.IsCancellationRequested) break;
@@ -272,27 +285,26 @@ public sealed class LanTcpTransport : ITransport, IAsyncDisposable, IDisposable
         }
     }
 
-    private async Task ReceiveLoopAsync(TcpClient client, CancellationToken ct)
+    private async Task ReceiveLoopAsync(Connection conn, CancellationToken ct)
     {
         try
         {
-            Stream stream = client.GetStream();
             while (!ct.IsCancellationRequested)
             {
-                byte[]? frame = await EnvelopeCodec.ReadFrameAsync(stream, ct).ConfigureAwait(false);
+                byte[]? frame = await EnvelopeCodec.ReadFrameAsync(conn.Stream, ct).ConfigureAwait(false);
                 if (frame == null)
                 {
-                    CloseClientIfSame(client, "remote_closed");
+                    CloseConnectionIfSame(conn, "remote_closed");
                     return;
                 }
 
                 // 仅当前连接（未被新连接顶替且未停止）的帧才允许入队
                 bool isCurrent;
                 lock (_stateLock)
-                    isCurrent = ReferenceEquals(_client, client) && _connected && !_stopping;
+                    isCurrent = ReferenceEquals(_connection, conn) && _connected && !_stopping;
                 if (!isCurrent)
                 {
-                    try { client.Dispose(); } catch { }
+                    try { conn.Client.Dispose(); } catch { }
                     return;
                 }
                 _received.Enqueue(frame);
@@ -303,39 +315,103 @@ public sealed class LanTcpTransport : ITransport, IAsyncDisposable, IDisposable
         catch (IOException) when (_stopping) { }
         catch (Exception ex)
         {
-            CloseClientIfSame(client, ex.Message);
+            CloseConnectionIfSame(conn, ex.Message);
         }
+    }
+
+    private async Task WriteLoopAsync(Connection conn, CancellationToken ct)
+    {
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                byte[] frame;
+                try
+                {
+                    frame = await conn.Outbox.Reader.ReadAsync(ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) { break; }
+                catch (ChannelClosedException) { break; }
+
+                // 每次实际写入单独设置超时，防止对端停读时写循环被内核长期卡住
+                using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeoutCts.CancelAfter(WriteTimeoutMs);
+                try
+                {
+                    Task writeTask = conn.Stream.WriteAsync(frame, timeoutCts.Token).AsTask();
+                    try
+                    {
+                        await writeTask.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        ObserveFailure(writeTask);
+                        throw;
+                    }
+
+                    Task flushTask = conn.Stream.FlushAsync(timeoutCts.Token);
+                    try
+                    {
+                        await flushTask.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        ObserveFailure(flushTask);
+                        throw;
+                    }
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    CloseConnectionIfSame(conn, "write_timeout");
+                    return;
+                }
+                catch (ObjectDisposedException) { return; }
+                catch (Exception ex)
+                {
+                    if (!ct.IsCancellationRequested)
+                        CloseConnectionIfSame(conn, $"write_failed: {ex.Message}");
+                    return;
+                }
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (ObjectDisposedException) { }
+        catch (IOException) when (_stopping) { }
     }
 
     private bool AttachClient(TcpClient client, CancellationToken ct)
     {
-        TcpClient? previous = null;
+        Connection? previous = null;
         bool attached = false;
         lock (_stateLock)
         {
             if (!_stopping && !ct.IsCancellationRequested)
             {
-                TcpClient? oldClient = _client;
-                NetworkStream? oldStream = _stream;
+                Connection? oldConnection = _connection;
                 bool oldConnected = _connected;
                 try
                 {
                     client.NoDelay = true;
                     NetworkStream stream = client.GetStream();
-                    if (_receiveTask != null && !_receiveTask.IsCompleted)
-                        _retiredReceiveTasks.Add(_receiveTask);
-                    _retiredReceiveTasks.RemoveAll(t => t.IsCompleted);
-                    _client = client;
-                    _stream = stream;
+                    Connection next = new(client, stream);
+                    previous = oldConnection;
+                    _connection = next;
                     _connected = true;
-                    _receiveTask = Task.Run(() => ReceiveLoopAsync(client, ct));
-                    previous = oldClient;
+                    next.ReceiveTask = Task.Run(() => ReceiveLoopAsync(next, ct));
+                    next.WriteTask = Task.Run(() => WriteLoopAsync(next, ct));
+                    if (previous != null)
+                    {
+                        if (previous.ReceiveTask != null && !previous.ReceiveTask.IsCompleted)
+                            _retiredTasks.Add(previous.ReceiveTask);
+                        if (previous.WriteTask != null && !previous.WriteTask.IsCompleted)
+                            _retiredTasks.Add(previous.WriteTask);
+                    }
+                    _retiredTasks.RemoveAll(t => t.IsCompleted);
                     attached = true;
                 }
                 catch
                 {
-                    _client = oldClient;
-                    _stream = oldStream;
+                    _connection = oldConnection;
                     _connected = oldConnected;
                     attached = false;
                 }
@@ -348,41 +424,40 @@ public sealed class LanTcpTransport : ITransport, IAsyncDisposable, IDisposable
             return false;
         }
 
-        try { previous?.Dispose(); } catch { }
+        if (previous != null)
+            RetireConnection(previous);
+
         bool stillCurrent;
         lock (_stateLock)
-            stillCurrent = ReferenceEquals(_client, client) && _connected && !_stopping;
+            stillCurrent = _connection != null && _connected && !_stopping;
         if (stillCurrent) RaiseConnected();
         return true;
     }
 
-    private void CloseClientIfSame(TcpClient client, string reason)
+    private void RetireConnection(Connection conn)
+    {
+        conn.Outbox.Writer.TryComplete();
+        try { conn.Client.Dispose(); } catch { }
+    }
+
+    private void CloseConnectionIfSame(Connection conn, string reason)
     {
         bool shouldNotify = false;
         lock (_stateLock)
         {
-            if (!ReferenceEquals(_client, client)) return;
+            if (!ReferenceEquals(_connection, conn)) return;
             bool wasConnected = _connected;
-            _client = null;
-            _stream = null;
+            _connection = null;
             _connected = false;
+            if (conn.ReceiveTask != null && !conn.ReceiveTask.IsCompleted)
+                _retiredTasks.Add(conn.ReceiveTask);
+            if (conn.WriteTask != null && !conn.WriteTask.IsCompleted)
+                _retiredTasks.Add(conn.WriteTask);
             shouldNotify = wasConnected && !_stopping;
         }
-        try { client.Dispose(); } catch { }
+        conn.Outbox.Writer.TryComplete();
+        try { conn.Client.Dispose(); } catch { }
         if (shouldNotify) RaiseDisconnected(reason);
-    }
-
-    private void CloseClient()
-    {
-        TcpClient? client;
-        lock (_stateLock)
-        {
-            client = _client;
-            _client = null;
-            _stream = null;
-            _connected = false;
-        }
-        try { client?.Dispose(); } catch { }
     }
 
     private void CleanupStartFailure(CancellationTokenSource cts)
@@ -403,6 +478,20 @@ public sealed class LanTcpTransport : ITransport, IAsyncDisposable, IDisposable
         }
     }
 
+    private static void ObserveFailure(Task task)
+    {
+        if (task.IsCompleted)
+        {
+            _ = task.Exception;
+            return;
+        }
+        _ = task.ContinueWith(
+            t => { _ = t.Exception; },
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
     private static async Task AwaitIgnoreAsync(Task? task)
     {
         if (task == null) return;
@@ -417,5 +506,26 @@ public sealed class LanTcpTransport : ITransport, IAsyncDisposable, IDisposable
     private void RaiseDisconnected(string reason)
     {
         try { Disconnected?.Invoke(reason); } catch { }
+    }
+
+    private sealed class Connection
+    {
+        public Connection(TcpClient client, NetworkStream stream)
+        {
+            Client = client;
+            Stream = stream;
+            Outbox = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(OutboxCapacity)
+            {
+                SingleReader = true,
+                SingleWriter = false,
+                FullMode = BoundedChannelFullMode.Wait,
+            });
+        }
+
+        public TcpClient Client { get; }
+        public NetworkStream Stream { get; }
+        public Channel<byte[]> Outbox { get; }
+        public Task? ReceiveTask { get; set; }
+        public Task? WriteTask { get; set; }
     }
 }

@@ -19,6 +19,10 @@ public sealed class TurnBarrierCoordinator
     private bool _released;
 
     public TurnBarrierPhase CurrentPhase => _phase;
+    public int BattleId => _battleId;
+    public int TurnNumber => _turnNumber;
+    public bool IsReleased => _released;
+    public bool HasKey => _hasKey;
 
     /// <summary>切换到新的屏障上下文并清空 Ready 记录与释放标记。</summary>
     public void Reset(int battleId, int turnNumber, TurnBarrierPhase phase)
@@ -60,6 +64,18 @@ public sealed class TurnBarrierCoordinator
         if (ready) _readyPlayers.Add(playerId);
         else _readyPlayers.Remove(playerId);
 
+        return TryReleaseIfAllReady(activePlayers);
+    }
+
+    /// <summary>
+    /// 在玩家存活集合变化（例如有人倒地）后重新检查当前屏障是否可由剩余玩家放行，
+    /// 不改变已就绪集合，且同一屏障只释放一次。
+    /// </summary>
+    public bool TryReleaseIfAllReady(IReadOnlyCollection<PlayerId> activePlayers)
+    {
+        ArgumentNullException.ThrowIfNull(activePlayers);
+
+        if (!_hasKey || _released) return false;
         if (activePlayers.Count == 0) return false;
 
         foreach (PlayerId active in activePlayers)

@@ -14,10 +14,12 @@ public sealed class RunStartEventArgs : EventArgs
     {
         NewRunData = newRunData;
         PlayTransition = playTransition;
+        IsApplyingRemote = SyncGuard.IsApplyingRemote;
     }
 
     public RunInfo.NewRunData NewRunData { get; }
     public bool PlayTransition { get; }
+    public bool IsApplyingRemote { get; }
 }
 
 public sealed class BattleStateChangeEventArgs : EventArgs
@@ -26,11 +28,13 @@ public sealed class BattleStateChangeEventArgs : EventArgs
     {
         Battle = battle;
         NextState = nextState;
+        IsApplyingRemote = SyncGuard.IsApplyingRemote;
     }
 
     public BattleSystem Battle { get; }
     public BattleSystem.TurnState NextState { get; }
     public bool Cancel { get; set; }
+    public bool IsApplyingRemote { get; }
 }
 
 public sealed class EnemiesSpawnedEventArgs : EventArgs
@@ -39,10 +43,12 @@ public sealed class EnemiesSpawnedEventArgs : EventArgs
     {
         BattleInfo = battleInfo;
         ActiveEnemies = activeEnemies;
+        IsApplyingRemote = SyncGuard.IsApplyingRemote;
     }
 
     public BattleInfo BattleInfo { get; }
     public IReadOnlyList<Enemy> ActiveEnemies { get; }
+    public bool IsApplyingRemote { get; }
 }
 
 public sealed class EnemySpawnedEventArgs : EventArgs
@@ -53,12 +59,14 @@ public sealed class EnemySpawnedEventArgs : EventArgs
         Enemy = enemy;
         EnemyIndex = enemyIndex;
         IsSummon = isSummon;
+        IsApplyingRemote = SyncGuard.IsApplyingRemote;
     }
 
     public BattleInfo BattleInfo { get; }
     public Enemy Enemy { get; }
     public int EnemyIndex { get; }
     public bool IsSummon { get; }
+    public bool IsApplyingRemote { get; }
 }
 
 public sealed class EnemyDamageEventArgs : EventArgs
@@ -68,12 +76,14 @@ public sealed class EnemyDamageEventArgs : EventArgs
         Enemy = enemy;
         EnemyIndex = enemyIndex;
         Hit = hit;
+        IsApplyingRemote = SyncGuard.IsApplyingRemote;
     }
 
     public Enemy Enemy { get; }
     public int EnemyIndex { get; }
     public Hit Hit { get; }
     public bool SuppressLocalDamage { get; set; }
+    public bool IsApplyingRemote { get; }
 }
 
 public sealed class EnemyDeathEventArgs : EventArgs
@@ -83,12 +93,14 @@ public sealed class EnemyDeathEventArgs : EventArgs
         Enemy = enemy;
         EnemyIndex = enemyIndex;
         DeathInfo = deathInfo;
+        IsApplyingRemote = SyncGuard.IsApplyingRemote;
     }
 
     public Enemy Enemy { get; }
     public int EnemyIndex { get; }
     public DeathInfo DeathInfo { get; }
     public bool Cancel { get; set; }
+    public bool IsApplyingRemote { get; }
 }
 
 public sealed class FinishTurnClickEventArgs : EventArgs
@@ -96,15 +108,115 @@ public sealed class FinishTurnClickEventArgs : EventArgs
     public FinishTurnClickEventArgs(FinishTurnUI ui)
     {
         Ui = ui;
+        IsApplyingRemote = SyncGuard.IsApplyingRemote;
     }
 
     public FinishTurnUI Ui { get; }
     public bool Cancel { get; set; }
+    public bool IsApplyingRemote { get; }
+}
+
+public sealed class EnemyBlockChangedEventArgs : EventArgs
+{
+    public EnemyBlockChangedEventArgs(Enemy enemy, int enemyIndex, int newBlock, bool isApplyingRemote)
+    {
+        Enemy = enemy;
+        EnemyIndex = enemyIndex;
+        NewBlock = newBlock;
+        IsApplyingRemote = isApplyingRemote;
+    }
+
+    public Enemy Enemy { get; }
+    public int EnemyIndex { get; }
+    public int NewBlock { get; }
+    public bool IsApplyingRemote { get; }
+}
+
+public sealed class EnemyModifierAddedEventArgs : EventArgs
+{
+    public EnemyModifierAddedEventArgs(Enemy enemy, int enemyIndex, int modifierType, int value, int turnsLeft, bool isApplyingRemote)
+    {
+        Enemy = enemy;
+        EnemyIndex = enemyIndex;
+        ModifierType = modifierType;
+        Value = value;
+        TurnsLeft = turnsLeft;
+        IsApplyingRemote = isApplyingRemote;
+    }
+
+    public Enemy Enemy { get; }
+    public int EnemyIndex { get; }
+    public int ModifierType { get; }
+    public int Value { get; }
+    public int TurnsLeft { get; }
+    public bool IsApplyingRemote { get; }
+}
+
+public sealed class EnemyModifierRemovedEventArgs : EventArgs
+{
+    public EnemyModifierRemovedEventArgs(Enemy enemy, int enemyIndex, int modifierType, bool isApplyingRemote)
+    {
+        Enemy = enemy;
+        EnemyIndex = enemyIndex;
+        ModifierType = modifierType;
+        IsApplyingRemote = isApplyingRemote;
+    }
+
+    public Enemy Enemy { get; }
+    public int EnemyIndex { get; }
+    public int ModifierType { get; }
+    public bool IsApplyingRemote { get; }
+}
+
+public sealed class PlayerDeathCompletingEventArgs : EventArgs
+{
+    public PlayerDeathCompletingEventArgs(Player player, DeathInfo deathInfo, bool originalCanComplete)
+    {
+        Player = player;
+        DeathInfo = deathInfo;
+        OriginalCanComplete = originalCanComplete;
+        IsApplyingRemote = SyncGuard.IsApplyingRemote;
+    }
+
+    public Player Player { get; }
+    public DeathInfo DeathInfo { get; }
+    public bool OriginalCanComplete { get; }
+    public bool CancelDeath { get; set; }
+    public bool IsApplyingRemote { get; }
+}
+
+public sealed class PlayerDamagingEventArgs : EventArgs
+{
+    public PlayerDamagingEventArgs(Player player, Hit hit)
+    {
+        Player = player;
+        Hit = hit;
+        IsApplyingRemote = SyncGuard.IsApplyingRemote;
+    }
+
+    public Player Player { get; }
+    public Hit Hit { get; }
+    public bool SuppressLocalDamage { get; set; }
+    public bool IsApplyingRemote { get; }
+}
+
+public sealed class BattleLoseEnteringEventArgs : EventArgs
+{
+    public BattleLoseEnteringEventArgs(BattleSystem battle)
+    {
+        Battle = battle;
+        IsApplyingRemote = SyncGuard.IsApplyingRemote;
+    }
+
+    public BattleSystem Battle { get; }
+    public bool Cancel { get; set; }
+    public bool IsApplyingRemote { get; }
 }
 
 /// <summary>
 /// 面向所有 Mod 的强类型游戏事件总线：只暴露安全参数与取消/修改开关，
 /// 任一订阅者抛异常仅记录日志，不拖垮游戏主循环或其他 Mod。
+/// 事件始终照常派发（即使处于 SyncGuard remote 写回期间），由订阅方自行检查 IsApplyingRemote 过滤回声。
 /// </summary>
 public static class GameEventHub
 {
@@ -116,6 +228,12 @@ public static class GameEventHub
     public static event EventHandler<EnemyDamageEventArgs>? EnemyDamaging;
     public static event EventHandler<EnemyDeathEventArgs>? EnemyDying;
     public static event EventHandler<FinishTurnClickEventArgs>? FinishTurnClicking;
+    public static event EventHandler<EnemyBlockChangedEventArgs>? EnemyBlockChanged;
+    public static event EventHandler<EnemyModifierAddedEventArgs>? EnemyModifierAdded;
+    public static event EventHandler<EnemyModifierRemovedEventArgs>? EnemyModifierRemoved;
+    public static event EventHandler<PlayerDeathCompletingEventArgs>? PlayerDeathCompleting;
+    public static event EventHandler<PlayerDamagingEventArgs>? PlayerDamaging;
+    public static event EventHandler<BattleLoseEnteringEventArgs>? BattleLoseEntering;
 
     public static void InstallPatches(SafePatchRegistry registry)
     {
@@ -136,6 +254,9 @@ public static class GameEventHub
         TryInstall(registry, "Event.BattleInfo.SpawnEnemy(1)", typeof(BattleInfo), "SpawnEnemy",
             new[] { typeof(Enemy.Name) }, postfix: nameof(SpawnEnemySinglePostfix));
 
+        TryInstall(registry, "Event.BattleInfo.SpawnSummonEnemy", typeof(BattleInfo), "SpawnSummonEnemy",
+            new[] { typeof(Enemy.Name) }, postfix: nameof(SpawnSummonEnemyPostfix));
+
         TryInstall(registry, "Event.Enemy._Damage", typeof(Enemy), "_Damage",
             new[]
             {
@@ -147,6 +268,27 @@ public static class GameEventHub
 
         TryInstall(registry, "Event.FinishTurnUI.OnClickFinishTurnButton", typeof(FinishTurnUI), "OnClickFinishTurnButton",
             null, prefix: nameof(FinishTurnClickPrefix));
+
+        TryInstall(registry, "Event.Entity.ChangeBlockValue", typeof(Entity), "ChangeBlockValue",
+            new[] { typeof(int) }, postfix: nameof(EnemyChangeBlockValuePostfix));
+
+        TryInstall(registry, "Event.Entity.AddModifier", typeof(Entity), "AddModifier",
+            new[] { typeof(ModifierData) }, postfix: nameof(EnemyAddModifierPostfix));
+
+        TryInstall(registry, "Event.Entity.RemoveModifier(Modifier)", typeof(Entity), "RemoveModifier",
+            new[] { typeof(ModifierData.Modifier) }, postfix: nameof(EnemyRemoveModifierTypePostfix));
+
+        TryInstall(registry, "Event.Entity.RemoveModifier(ModifierData)", typeof(Entity), "RemoveModifier",
+            new[] { typeof(ModifierData) }, postfix: nameof(EnemyRemoveModifierDataPostfix));
+
+        TryInstall(registry, "Event.Player.CanCompleteDeath", typeof(Player), "CanCompleteDeath",
+            new[] { typeof(DeathInfo) }, postfix: nameof(PlayerCanCompleteDeathPostfix));
+
+        TryInstall(registry, "Event.Player._Damage", typeof(Player), "_Damage",
+            new[] { typeof(Hit), typeof(ClipData), typeof(bool), typeof(bool), typeof(bool) }, prefix: nameof(PlayerDamagePrefix));
+
+        TryInstall(registry, "Event.BattleSystem.EnterLoseBattle", typeof(BattleSystem), "EnterLoseBattle",
+            Array.Empty<Type>(), prefix: nameof(BattleLoseEnteringPrefix));
     }
 
     private static void TryInstall(SafePatchRegistry registry, string id, Type targetType, string methodName, Type[]? paramTypes,
@@ -207,7 +349,6 @@ public static class GameEventHub
     {
         try
         {
-            if (SyncGuard.IsApplyingRemote) return;
             Raise(RunStarted, null!, new RunStartEventArgs(newRunData, playTransition), nameof(RunStarted));
         }
         catch (Exception ex)
@@ -220,7 +361,6 @@ public static class GameEventHub
     {
         try
         {
-            if (SyncGuard.IsApplyingRemote) return true;
             var args = new BattleStateChangeEventArgs(__instance, newTurnState);
             Raise(BattleStateChanging, __instance, args, nameof(BattleStateChanging));
             return !args.Cancel;
@@ -236,7 +376,6 @@ public static class GameEventHub
     {
         try
         {
-            if (SyncGuard.IsApplyingRemote) return;
             Raise(BattleStateChanged, __instance, new BattleStateChangeEventArgs(__instance, newTurnState), nameof(BattleStateChanged));
         }
         catch (Exception ex)
@@ -249,7 +388,7 @@ public static class GameEventHub
     {
         try
         {
-            if (SyncGuard.IsApplyingRemote || __instance == null) return;
+            if (__instance == null) return;
             var enemies = new List<Enemy>();
             Il2CppSystem.Collections.Generic.List<Enemy>? raw = __instance.CurrentActiveEnemies;
             if (raw != null)
@@ -278,11 +417,16 @@ public static class GameEventHub
         RaiseEnemySpawned(__instance, false);
     }
 
+    private static void SpawnSummonEnemyPostfix(BattleInfo __instance)
+    {
+        RaiseEnemySpawned(__instance, true);
+    }
+
     private static void RaiseEnemySpawned(BattleInfo battleInfo, bool isSummon)
     {
         try
         {
-            if (SyncGuard.IsApplyingRemote || battleInfo == null) return;
+            if (battleInfo == null) return;
             Il2CppSystem.Collections.Generic.List<Enemy> raw = battleInfo.CurrentActiveEnemies;
             if (raw == null || raw.Count == 0) return;
             int index = raw.Count - 1;
@@ -300,7 +444,7 @@ public static class GameEventHub
     {
         try
         {
-            if (SyncGuard.IsApplyingRemote || __instance == null || hit == null) return true;
+            if (__instance == null || hit == null) return true;
             BattleSystem? bs = SafeGameApi.FindBattleSystem();
             int index = SafeGameApi.GetEnemyIndex(bs, __instance);
             var args = new EnemyDamageEventArgs(__instance, index, hit);
@@ -325,7 +469,7 @@ public static class GameEventHub
     {
         try
         {
-            if (SyncGuard.IsApplyingRemote || __instance == null) return true;
+            if (__instance == null) return true;
             BattleSystem? bs = SafeGameApi.FindBattleSystem();
             int index = SafeGameApi.GetEnemyIndex(bs, __instance);
             var args = new EnemyDeathEventArgs(__instance, index, deathInfo);
@@ -343,7 +487,7 @@ public static class GameEventHub
     {
         try
         {
-            if (SyncGuard.IsApplyingRemote || __instance == null) return true;
+            if (__instance == null) return true;
             var args = new FinishTurnClickEventArgs(__instance);
             Raise(FinishTurnClicking, __instance, args, nameof(FinishTurnClicking));
             return !args.Cancel;
@@ -355,17 +499,173 @@ public static class GameEventHub
         }
     }
 
-    private static BattleSystem? FindBattleSystemFor(BattleInfo battleInfo)
+    private static void EnemyChangeBlockValuePostfix(Entity __instance, int newBlockValue)
     {
-        BattleSystem? bs = SafeGameApi.FindBattleSystem();
-        if (bs != null) return bs;
         try
         {
-            return UnityEngine.Object.FindObjectOfType<BattleSystem>();
+            if (__instance == null) return;
+            // IL2CPP 跨界基类包装可能只暴露 Entity，必须 TryCast 判断派生类型
+            Enemy? enemy = __instance.TryCast<Enemy>();
+            if (enemy == null) return;
+            int newBlock = newBlockValue;
+            try { newBlock = enemy.CurrentBlock; } catch { }
+            BattleSystem? bs = SafeGameApi.FindBattleSystem();
+            int index = SafeGameApi.GetEnemyIndex(bs, enemy);
+            var args = new EnemyBlockChangedEventArgs(enemy, index, newBlock, SyncGuard.IsApplyingRemote);
+            Raise(EnemyBlockChanged, enemy, args, nameof(EnemyBlockChanged));
         }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[GameEventHub] EnemyBlockChanged raise failed: {ex.Message}");
+        }
+    }
+
+    private static void EnemyAddModifierPostfix(Entity __instance, ModifierData modifierData)
+    {
+        try
+        {
+            if (__instance == null || modifierData == null) return;
+            Enemy? enemy = __instance.TryCast<Enemy>();
+            if (enemy == null) return;
+
+            int modifierType = SafeReadModifierType(modifierData);
+            int value = SafeReadModifierValue(modifierData);
+            int turnsLeft = SafeReadModifierTurnsLeft(modifierData);
+            try
+            {
+                Il2CppSystem.Collections.Generic.List<ModifierData>? mods = enemy.modifiers;
+                if (mods != null)
+                {
+                    for (int i = mods.Count - 1; i >= 0; i--)
+                    {
+                        ModifierData? m = mods[i];
+                        if (m == null) continue;
+                        if (SafeReadModifierType(m) != modifierType) continue;
+                        value = SafeReadModifierValue(m);
+                        turnsLeft = SafeReadModifierTurnsLeft(m);
+                        break;
+                    }
+                }
+            }
+            catch
+            {
+                // 读取最新实例失败时退回使用传入的 modifierData 数值
+            }
+
+            BattleSystem? bs = SafeGameApi.FindBattleSystem();
+            int index = SafeGameApi.GetEnemyIndex(bs, enemy);
+            var args = new EnemyModifierAddedEventArgs(enemy, index, modifierType, value, turnsLeft, SyncGuard.IsApplyingRemote);
+            Raise(EnemyModifierAdded, enemy, args, nameof(EnemyModifierAdded));
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[GameEventHub] EnemyModifierAdded raise failed: {ex.Message}");
+        }
+    }
+
+    private static void EnemyRemoveModifierTypePostfix(Entity __instance, ModifierData.Modifier modifierType)
+    {
+        RaiseEnemyModifierRemoved(__instance, (int)modifierType);
+    }
+
+    private static void EnemyRemoveModifierDataPostfix(Entity __instance, ModifierData modifierData)
+    {
+        if (modifierData == null) return;
+        RaiseEnemyModifierRemoved(__instance, SafeReadModifierType(modifierData));
+    }
+
+    private static void RaiseEnemyModifierRemoved(Entity instance, int modifierType)
+    {
+        try
+        {
+            if (instance == null) return;
+            Enemy? enemy = instance.TryCast<Enemy>();
+            if (enemy == null) return;
+            BattleSystem? bs = SafeGameApi.FindBattleSystem();
+            int index = SafeGameApi.GetEnemyIndex(bs, enemy);
+            var args = new EnemyModifierRemovedEventArgs(enemy, index, modifierType, SyncGuard.IsApplyingRemote);
+            Raise(EnemyModifierRemoved, enemy, args, nameof(EnemyModifierRemoved));
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[GameEventHub] EnemyModifierRemoved raise failed: {ex.Message}");
+        }
+    }
+
+    private static void PlayerCanCompleteDeathPostfix(Player __instance, DeathInfo deathInfo, ref bool __result)
+    {
+        try
+        {
+            if (__instance == null) return;
+            bool original = __result;
+            var args = new PlayerDeathCompletingEventArgs(__instance, deathInfo, original);
+            Raise(PlayerDeathCompleting, __instance, args, nameof(PlayerDeathCompleting));
+            if (args.CancelDeath) __result = false;
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[GameEventHub] PlayerDeathCompleting raise failed: {ex.Message}");
+        }
+    }
+
+    private static bool PlayerDamagePrefix(Player __instance, Hit hit)
+    {
+        try
+        {
+            if (__instance == null || hit == null) return true;
+            var args = new PlayerDamagingEventArgs(__instance, hit);
+            Raise(PlayerDamaging, __instance, args, nameof(PlayerDamaging));
+            if (args.SuppressLocalDamage)
+            {
+                // 不返回 false 拦截协程；只清零 Hit 让原版伤害协程安全空跑
+                hit.ModifyFinalDamage(0);
+                hit.baseDamage = 0;
+                hit.forceKill = false;
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[GameEventHub] PlayerDamaging raise failed: {ex.Message}");
+            return true;
+        }
+    }
+
+    private static bool BattleLoseEnteringPrefix(BattleSystem __instance)
+    {
+        try
+        {
+            if (__instance == null) return true;
+            var args = new BattleLoseEnteringEventArgs(__instance);
+            Raise(BattleLoseEntering, __instance, args, nameof(BattleLoseEntering));
+            return !args.Cancel;
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[GameEventHub] BattleLoseEntering raise failed: {ex.Message}");
+            return true;
+        }
+    }
+
+    private static int SafeReadModifierType(ModifierData modifierData)
+    {
+        try { return (int)modifierData.type; }
+        catch { return 0; }
+    }
+
+    private static int SafeReadModifierValue(ModifierData modifierData)
+    {
+        try { return modifierData.CurrentValue(); }
         catch
         {
-            return null;
+            try { return modifierData.value; }
+            catch { return 0; }
         }
+    }
+
+    private static int SafeReadModifierTurnsLeft(ModifierData modifierData)
+    {
+        try { return modifierData.TurnsLeft; }
+        catch { return 0; }
     }
 }
