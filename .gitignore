@@ -1,0 +1,8 @@
+# Build artifacts
+src/**/bin/
+src/**/obj/
+scripts/__pycache__/
+*.pyc
+
+# Local-only working files are excluded via .git/info/exclude:
+#   .local/ (game copy, Proton prefix, tools, decompiled sources, logs)
