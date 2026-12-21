@@ -9,6 +9,9 @@ LOG_DIR="$ROOT/.local/logs"
 mkdir -p "$LOG_DIR"
 export STEAM_COMPAT_DATA_PATH="$PREFIX"
 export STEAM_COMPAT_CLIENT_INSTALL_PATH="$HOME/.local/share/Steam"
+# SteamAppId/SteamGameId are required for Proton/SteamAPI to start offline; with no Steam
+# client running SteamAPI_Init fails gracefully and the game runs offline. Do not launch
+# while a real Steam client is signed in if you want to avoid touching that account.
 export STEAM_COMPAT_APP_ID=2026820
 export SteamAppId=2026820
 export SteamGameId=2026820

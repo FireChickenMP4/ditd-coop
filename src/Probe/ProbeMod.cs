@@ -35,12 +35,12 @@ public class ProbeMod : MelonMod
     private static string _logPath;
 
     public static volatile bool Ready;
-    public static int? ForcedSeed;
 
     private sealed class PendingCommand
     {
         public string Line;
         public readonly ManualResetEventSlim Done = new(false);
+        public volatile bool Cancelled;
         public string Response = "ERR no_response";
     }
 
@@ -51,6 +51,10 @@ public class ProbeMod : MelonMod
             Directory.CreateDirectory(LogDir);
             _logPath = Path.Combine(LogDir, "events.log");
             LogEvent($"mod init; game={MelonEnvironment.GameRootDirectory}");
+            // Keep update loop running while the game window is on an inactive workspace.
+            Application.runInBackground = true;
+            QualitySettings.vSyncCount = 0;
+            Application.targetFrameRate = 60;
             Ready = true;
             StartServer();
             LoggerInstance.Msg($"DITD Probe listening on 127.0.0.1:{Port}, logs at {LogDir}");
@@ -80,6 +84,11 @@ public class ProbeMod : MelonMod
     {
         while (CommandQueue.TryDequeue(out PendingCommand cmd))
         {
+            if (cmd.Cancelled)
+            {
+                cmd.Done.Set();
+                continue;
+            }
             try
             {
                 cmd.Response = Execute(cmd.Line);
@@ -162,6 +171,7 @@ public class ProbeMod : MelonMod
                 CommandQueue.Enqueue(pending);
                 if (!pending.Done.Wait(TimeSpan.FromSeconds(15)))
                 {
+                    pending.Cancelled = true;
                     writer.WriteLine("ERR timeout");
                     continue;
                 }
@@ -192,8 +202,6 @@ public class ProbeMod : MelonMod
                 return StartRun(parts);
             case "loadrun":
                 return LoadRun();
-            case "battle":
-                return EnterBattle();
             case "board":
                 return BoardJson();
             case "slot":
@@ -228,8 +236,6 @@ public class ProbeMod : MelonMod
                 return SeedStatus();
             case "force_seed":
                 return ForceSeed(parts);
-            case "next_seed":
-                return SetNextSeed(parts);
             case "rng_reset":
                 return RngReset();
             case "events":
@@ -237,7 +243,7 @@ public class ProbeMod : MelonMod
             case "types":
                 return DumpTypes(parts);
             case "help":
-                return "commands: ping status startrun loadrun battle board place finish gen_seed init_seed debugkill save savegame seed force_seed next_seed rng_reset events [n] types [filter] quit";
+                return "commands: ping status startrun loadrun board place finish gen_seed init_seed debugkill save savegame seed force_seed rng_reset events [n] types [filter] quit";
             case "quit":
                 LogEvent("quit requested");
                 new Thread(() => { Thread.Sleep(200); Application.Quit(); }) { IsBackground = true }.Start();
@@ -264,7 +270,7 @@ public class ProbeMod : MelonMod
             relics,
             difficulty,
             RunInfo.NewRunData.TutorialMode.ForceTutorialInactive);
-        LogEvent($"startrun requested char={character} diff={difficulty} forcedSeed={ForcedSeed?.ToString() ?? "null"}");
+        LogEvent($"startrun requested char={character} diff={difficulty}");
         gm.StartRun(nrd, null, transition);
         return "{\"ok\":true,\"requested\":\"" + character + "\",\"transition\":" + (transition ? "true" : "false") + "}";
     }
@@ -275,15 +281,6 @@ public class ProbeMod : MelonMod
         if (data == null) return "ERR SavedData is null";
         GameManager.Instance.LoadRun(data);
         LogEvent("loadrun requested");
-        return "{\"ok\":true}";
-    }
-
-    private static string EnterBattle()
-    {
-        GameManager gm = GameManager.Instance;
-        if (gm == null) return "ERR GameManager.Instance is null";
-        LogEvent("battle requested");
-        gm.LoadNewBattle(null, (Il2CppReferenceArray<ActiveMob>)null);
         return "{\"ok\":true}";
     }
 
@@ -346,7 +343,7 @@ public class ProbeMod : MelonMod
     private static string UiList(string[] parts)
     {
         string filter = parts.Length > 1 ? parts[1] : "";
-        var sb = new StringBuilder();
+        var paths = new List<string>();
         Button[] buttons = UnityEngine.Object.FindObjectsOfType<Button>();
         if (buttons != null)
         {
@@ -358,10 +355,13 @@ public class ProbeMod : MelonMod
                 int depth = 0;
                 while (t != null && depth++ < 4) { path = t.name + "/" + path; t = t.parent; }
                 if (filter.Length > 0 && path.IndexOf(filter, StringComparison.OrdinalIgnoreCase) < 0) continue;
-                sb.Append(path).Append(" active=").Append(b.gameObject.activeInHierarchy ? "1" : "0").Append(" interactable=").Append(b.interactable ? "1" : "0").Append('\n');
+                paths.Add(path + " active=" + (b.gameObject.activeInHierarchy ? "1" : "0") + " interactable=" + (b.interactable ? "1" : "0"));
             }
         }
-        return sb.Length == 0 ? "(no buttons)" : sb.ToString();
+        var outSb = new StringBuilder("[");
+        for (int i = 0; i < paths.Count; i++) { if (i > 0) outSb.Append(','); outSb.Append('"').Append(Esc(paths[i])).Append('"'); }
+        outSb.Append(']');
+        return outSb.ToString();
     }
 
     private static string UiClick(string[] parts)
@@ -438,8 +438,8 @@ public class ProbeMod : MelonMod
         string diceDesc = activeDice.FirstType + ":" + activeDice.CurrentFaceValue;
         ProbeMod.LogEvent($"place hand[{index}]={diceDesc} -> slot({slot.coord.x},{slot.coord.y}) energyBefore={dm.currentEnergy}");
         GameObjectDice placed = board.PlaceDiceOnSlot(activeDice, player, slot, BattleBoard.PlaceDiceContext.Player, false, null);
-        return "{\"ok\":true,\"dice\":\"" + Esc(diceDesc) + "\",\"slot\":[" + slot.coord.x + "," + slot.coord.y + "],\"energy\":" + dm.currentEnergy
-            + ",\"placed\":" + (placed != null ? "true" : "false") + "}";
+        if (placed == null) return "ERR PlaceDiceOnSlot returned null";
+        return "{\"ok\":true,\"dice\":\"" + Esc(diceDesc) + "\",\"slot\":[" + slot.coord.x + "," + slot.coord.y + "],\"energy\":" + dm.currentEnergy + ",\"placed\":true}";
     }
 
     private static string SlotJson(string[] parts)
@@ -566,7 +566,6 @@ public class ProbeMod : MelonMod
         }
         catch (Exception ex) { sb.Append(",\"seed_err\":\"").Append(Esc(ex.Message)).Append('"'); }
         sb.Append(",\"rng\":").Append(RngStepsJson());
-        sb.Append(",\"forced_next_seed\":").Append(ForcedSeed.HasValue ? ForcedSeed.Value.ToString() : "null");
         sb.Append('}');
         return sb.ToString();
     }
@@ -580,19 +579,6 @@ public class ProbeMod : MelonMod
         run.Seed.ForceSeed(ref v);
         LogEvent($"force_seed {value} -> seed.now={run.Seed.seed}");
         return "{\"ok\":true,\"seed\":" + run.Seed.seed + "}";
-    }
-
-    private static string SetNextSeed(string[] parts)
-    {
-        if (parts.Length < 2) return "ERR usage: next_seed <int|off>";
-        if (parts[1].Equals("off", StringComparison.OrdinalIgnoreCase))
-        {
-            ForcedSeed = null;
-            return "{\"ok\":true,\"forced_next_seed\":null}";
-        }
-        if (!int.TryParse(parts[1], out int value)) return "ERR bad int";
-        ForcedSeed = value;
-        return "{\"ok\":true,\"forced_next_seed\":" + value + "}";
     }
 
     private static string RngReset()
@@ -610,7 +596,7 @@ public class ProbeMod : MelonMod
 
     private static string EventsResponse(int count)
     {
-        var sb = new StringBuilder();
+        var lines = new List<string>();
         lock (EventLock)
         {
             int skip = Math.Max(0, RecentEvents.Count - count);
@@ -618,11 +604,17 @@ public class ProbeMod : MelonMod
             foreach (string e in RecentEvents)
             {
                 if (i++ < skip) continue;
-                if (sb.Length > 0) sb.Append('\n');
-                sb.Append(e);
+                lines.Add(e);
             }
         }
-        return sb.Length == 0 ? "(no events)" : sb.ToString();
+        var sb = new StringBuilder("[");
+        for (int i = 0; i < lines.Count; i++)
+        {
+            if (i > 0) sb.Append(',');
+            sb.Append('"').Append(Esc(lines[i])).Append('"');
+        }
+        sb.Append(']');
+        return sb.ToString();
     }
 
     private static string DumpTypes(string[] parts)
@@ -651,7 +643,7 @@ public class ProbeMod : MelonMod
         {
             return "ERR " + Esc(ex.Message);
         }
-        return sb.ToString();
+        return "\"" + Esc(sb.ToString()) + "\"";
     }
 
     private static void AppendType(StringBuilder sb, Type t)
@@ -915,7 +907,7 @@ public static class ProbePatches
 
     private static void StartRunPrefix(RunInfo.NewRunData newRunData, ActiveCustomRun customRun, bool playTransition)
     {
-        ProbeMod.LogEvent($"GM.StartRun prefix char={newRunData?.playerName} diff={newRunData?.chosenDifficulty} forcedNext={ProbeMod.ForcedSeed?.ToString() ?? "null"}");
+        ProbeMod.LogEvent($"GM.StartRun prefix char={newRunData?.playerName} diff={newRunData?.chosenDifficulty}");
     }
 
     private static void StartRunPostfix()
@@ -945,16 +937,7 @@ public static class ProbePatches
 
     private static void SeedPostfix(ref int __result)
     {
-        int? forced = ProbeMod.ForcedSeed;
-        if (forced.HasValue)
-        {
-            ProbeMod.LogEvent($"Seed postfix: vanilla={__result} forced={forced.Value}");
-            __result = forced.Value;
-        }
-        else
-        {
-            ProbeMod.LogEvent($"Seed postfix: {__result}");
-        }
+        ProbeMod.LogEvent($"Seed postfix: {__result}");
     }
 
     private static void ForceSeedPrefix(ref int seed)

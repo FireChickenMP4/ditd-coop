@@ -35,7 +35,7 @@
 - MelonLoader v0.7.4 的代理 DLL 是 **`winhttp.dll`**（不是旧文档里的 `version.dll`），Proton 启动需 `WINEDLLOVERRIDES="winhttp=n,b"`。
 - IL2CPP 游戏需要 **Windows 版 .NET 6 Desktop Runtime 6.0.36 安装进 Proton prefix**（本机没装 protontricks，直接 `proton run windowsdesktop-runtime-6.0.36-win-x64.exe /install /quiet /norestart` 成功）。host 还需要 dotnet SDK 6.0.428 用来编译 mod。
 - 首次启动需要 MelonLoader 下载 Cpp2IL 与 UnityDependencies：本机走了本地代理 `127.0.0.1:7897`（Clash 本地端口，无需切节点），之后已缓存；重跑无需网络。
-- 启动脚本：`scripts/launch-game.sh`（设置上述环境变量 + `--melonloader.hideconsole`）；停止脚本：`scripts/stop-game.sh`（只杀 `.local/game` 副本进程与 PoC prefix wineserver）。
+- 启动脚本：`scripts/launch-game.sh`（设置上述环境变量 + `--melonloader.hideconsole`）；停止脚本：`scripts/stop-game.sh`（只杀 `.local/game` 副本进程与 PoC prefix wineserver）。注意：`SteamAppId/SteamGameId` 必须保留才能离线启动；如果本机 Steam 客户端正在登录状态，副本的 `SteamAPI_Init()` 可能成功并连接真实账号（触发时长/成就/云存档副作用），离线 PoC 请确认 Steam 未运行或使用独立账号/独立 prefix。
 - `SaveGameData` / `SaveActiveRun` 写入的是 Odin JSON，带 `$iref:8` 这种非标准写法，Python 不能直接 `json.loads`；后续建议用游戏自带的 `Il2CppSirenix.Serialization` 读写。
 - Steam API：在没有 Steam 客户端时 `Player.log` 有 `[Steamworks.NET] SteamAPI_Init() failed`，但游戏仍可离线运行；要验证 Steam 联机传输需要启动 Steam 并通过 Steam 以 AppID 2026820 启动（或配置 `steam_appid.txt`）。
 - 截图：`niri msg action screenshot-window --id <窗口id> --write-to-disk true` 可在**不聚焦**游戏窗口的情况下截取该窗口到 `~/Pictures/Screenshots/`（副作用是同时写入剪贴板）。本轮验证时截过一次，确认能拍到游戏画面（教程对话框界面）。
@@ -61,7 +61,7 @@
   - `GameManager.LoadRun(SaveData)`、`SaveDataManager.SaveActiveRun()/SaveGameData()/LoadGameData()/StartContinueActiveRun()`
   - `GameManager.LoadNewBattle(ActiveMapTile, Il2CppReferenceArray<ActiveMob>)`
   - `DiceManager.Instance`、`SeedSystem.Rng`、`RunInfo.CurrentRun.Seed`
-- `GameState` 枚举（部分）：`NONE, GameBoot, TitleScreen, RunStart, Map, MapDeath, MapAreaFinish, FloorInit, BattleFloor, EventFloor, ShopFloor, LootFloor, DungeonProgress, FloorEndSuccess, FloorEndFail, RunFinish, GameOver, GameWin` 等。
+- `GameState` 枚举：`NONE, GameBoot, TitleScreen, RunStart, Map, MapDeath, MapAreaFinish, FloorInit, BattleFloor, EventFloor, LootFloor, ShopFloor, DungeonFloorInit, DungeonFloorProgress, FloorEndSuccess, FloorEndFail, GameOver, RunFinish, GameWin`。
 
 ### 2.2 开局/流程实测
 
@@ -76,15 +76,15 @@
       RunInfo.NewRunData.TutorialMode.ForceTutorialInactive)
   ```
 - `GameManager.StartRun(newRunData, null, false)`（`playTransition=false`）：
-  - 自动进入 Map 状态并触发 `SaveDataManager.SaveActiveRun()`（约 2 秒内）；
-  - 随后自动加载首场战斗（约 3 秒后进入 Battle 场景），不需要任何点击；
+  - 自动进入 Map 状态并触发 `SaveDataManager.SaveActiveRun()`（约 1 秒内）；
+  - 随后自动加载首场战斗，不需要任何点击；应用 `Application.runInBackground=true`/关 vsync 后，从 `startrun` 到 `SelectDice` 约 8.5 秒（未优化且窗口在非活动 workspace 时曾观察到 12~45 秒）；
   - 状态推进：`Intro -> StartTurn -> DrawDice -> PreBoardActions -> ShowBoard -> TurnBeginningActions -> SelectDice`，全部通过 `BattleSystem.ChangeState` 可 patch/记录。
   - 如果 `playTransition=true`（游戏正常 UI 流程默认）：会播放开场过场/教程；**首局默认 D0 + TutorialMode.LetRunDecide 会弹出教程对话**（截图确认：Instructoad “Welcome to Die in the Dungeon!”），需点击才会继续，因此自动化测试建议 `playTransition=false` 或 `ForceTutorialInactive`。
 - 通过 UI 路径复现：`CanvasTitleScreen.OnClickNewRunButton()` -> `CharacterSelection` 显示 -> `CharacterSelection.SelectedCharacter(list[0])` 会直接触发游戏自己的 `GameManager.StartRun`（D0、seed=999）。这条路径同样受教程对话/过场影响，且需要窗口可见否则过场卡住。
 - 实测完整一轮战斗（`scripts/poc_smoke.py` 手工等价操作）：
   1. 进战斗 `SelectDice` 时：玩家 Cinder HP 20/20，能量 3，手牌 5 个骰子（Boost:3, Attack:3, Block:2, Boost:2, Heal:1），敌人 `Fly` HP 8；
   2. `board.PlaceDiceOnSlot(activeDice, player, slot, BattleBoard.PlaceDiceContext.Player, false, null)` 把 Attack:3 放到 (4,4)、Boost:3 放到 (5,4)，能量 3->1，`diceOnBoard` 两个骰子，`BoardSlot.TryGetPlacedDice` 能查到；
-  3. `FinishTurnUI.OnClickFinishTurnButton()` 触发结算：`PreExecuteDice -> EnemyPhaseBeforePlayer -> ExecuteDice -> EnemyPhaseAfterPlayer -> EndTurn -> StartTurn -> DrawDice`，Fly HP 8->5，玩家 HP 20->20，进入第 2 回合；
+  3. `FinishTurnUI.OnClickFinishTurnButton()` 触发结算：`PreExecuteDice -> EnemyPhaseBeforePlayer -> ExecuteDice -> EnemyPhaseAfterPlayer -> EndTurn -> StartTurn -> DrawDice`，Fly HP 8->5，玩家 HP 20->18（吃 Fly 2 点伤害），进入第 2 回合；
   4. `BattleSystem.DebugKillAllEnemies()` 触发胜利流程 `DefeatedAllEnemies -> WinBattle -> SelectReward`，金币 0->1。
 
 > 注意：直接调用 `GameObjectDice.PlaceOnBoard(slot, entity, ctx)` 会把骰子从手牌移到 board 列表并扣能量，但**不会**挂到 `BoardSlot`、不会产生战斗效果（实测攻击/格挡都未生效）。必须用 `BattleBoard.PlaceDiceOnSlot(ActiveDice, Entity, BoardSlot, PlaceDiceContext, ...)` 或走 UI 的 `BoardSlot.OnPointerClick`。
@@ -108,12 +108,12 @@
 - `SeedSystem`（在 `CurrentRunData.Seed` 实例上）：
   - 字段 `seed`；常量 `Null_Seed_Value = -1`、`First_Seed_Value = 999`；
   - 方法 `Seed(bool mapGeneration=false)`（返回 int）、`InitSeed()`、`ForceSeed(ref int seed)`、`ForceRngStepsFromSaveData()`、`StartRun(NewRunData, ActiveCustomRun)`、`LoadRun(ActiveRunData)`、`EndRun(bool)`、`ResetRun()`、`SeedEndsInThisNumber(int)`；
-  - 静态 `SeedSystem.Rng`：10 个随机上下文（`Context` enum）：General / Battle / Hand / Dice / Enemy / Relic / Event / Reward / Potion（RngSteps 里还有 map 字段）；`RngSteps` 字段：`generalRngStep/handRngStep/battleRngStep/diceRngStep/enemyRngStep/relicRngStep/eventRngStep/mapRngStep/rewardRngStep/potionRngStep`（初始 -1 或 0）；`Rng.CurrentRNGSteps`、`Rng.ResetSteps()`、`Rng.ForceRngSteps(ref RngSteps)`；
+  - 静态 `SeedSystem.Rng`：**9 个随机上下文**（`Context` enum：General / Battle / Hand / Dice / Enemy / Relic / Event / Reward / Potion）；`RngSteps` 里另有独立的 `mapRngStep` 字段（没有 Context.Map）；`RngSteps` 字段：`generalRngStep/handRngStep/battleRngStep/diceRngStep/enemyRngStep/relicRngStep/eventRngStep/mapRngStep/rewardRngStep/potionRngStep`（初始 -1 或 0）；`Rng.CurrentRNGSteps`、`Rng.ResetSteps()`、`Rng.ForceRngSteps(ref RngSteps)`；
   - RNG API：`Rng.RandomIntRange(ref int min, ref int max, Context ctx)`、`RandomIntRange(ref int, ref int, ref Random)`、`RandomFloatRange`、`RandomInt/RandomDouble/RandomValue`、`EnumerableIntRange`、`GetRandomRng(Context)` 等；
   - 保存结构 `SaveData.ActiveSeedSaveData { int seed; RngSteps rngSteps; }`（存在 `activeRunData.seedSaveData`）。
 - 实测现象（需 Neon/后续继续确认）：
   - `GameManager.StartRun` / `SeedSystem.StartRun` 后 `seed=999`（First_Seed_Value），**未观察到 `SeedSystem.Seed()` 被调用**（已 patch 但零次触发）；`InitSeed()` 也会把 seed 重置回 999；`ForceSeed(111)` 能把 seed 改成 111，但随后 `InitSeed()` 又变回 999。
-  - 4 次全新 run 的首战完全一致：敌人 Fly(8HP)、手牌 (Boost:3/Attack:3/Block:2/Boost:2/Heal:1)、`random_battle_seed=1351050993`、`random_turn_seed=1351050994`、RNG steps 在战斗开始时都是 `general=179, battle=1, dice=0, enemy=3, relic=0, reward=0, potion=0`。
+  - 两次独立重启 + 全新 run 的首战逐字段一致（已落盘证据：`.local/logs/poc_smoke_runA.jsonl` 与 `poc_smoke_runB.jsonl`）：敌人 Fly(8HP)、手牌 (Boost:3/Attack:3/Block:2/Boost:2/Heal:1)、`random_battle_seed=1351050993`、`random_turn_seed=1351050994`；首回合结束后的结果也完全一致（Fly 5HP、玩家 18HP、turn=2、`random_turn_seed=1351050995`、RNG steps 相同）。另外较早的多次直接 run 也观察到相同首战数值。
   - 说明：seed + rngSteps 的确定性是成立的（同样 seed+steps 得到相同随机序列）；首战可能是固定教学/首战，或正常 UI 流程在别处做了种子随机化（尚未验证）。**做 lockstep 前必须搞清正常新游戏的 seed 来源**；做 host-authoritative 则影响较小。
   - `SaveActiveRun` 中保存了 `seedSaveData`（seed + rngSteps），`LoadRun` 可恢复；`ForceRngStepsFromSaveData` 用于从存档恢复。
 
@@ -122,7 +122,7 @@
 - 存档结构（`SaveData_RELEASE.bytes`，Odin JSON）：
   - `userData`: `stats`, `info`, `completedAchievements`（`List<Achievements.Title>`）, `runHistoryEntries`, `testerName` 等 —— **解锁进度由 `completedAchievements` + `Unlockables.IsUnlockable` 驱动**（角色、骰子、圣物、药水等；初始角色只有 Cinder，`CharacterSelection.GetNumberOfAvailableCharacters()`=1）。
   - `activeRunData`（`SaveData.ActiveRunData`）字段（实测保存文件）：`version, timestamp, deck(ActiveDeckSaveData: dice/faces/uid/types/properties), relics, potions, defeatedEnemies, allMinionDragonflyFleed, mapMoveData, coordHistory, dungeonIndex, achievementsCompletedBeforeRun, achievementsCompletedDuringRun, selectedChallenges, completedChallenges, failedChallenges, seedSaveData, stats, timer, mapAreas, tutorials, playerEntity, playerName, playerSkin, companionName, initialRelics, maxRelicsLimit, currencyAmount, diceUID, moveDiceUID, difficultyLevel, startingExperience, activeCustomRunSaveData, startedTrueEnding, futureBattleChanges/futureEventChanges/futureShopChanges/futureMapChanges, ...` 等。
-  - `SaveSafeManager`（`SaveDataManager`）静态入口：`SavedData`, `SavePath`, `GetSaveFileName(slot)`, `GetSavePath(slot)`, `TotalAmountSlots`, `DefaultActiveSlot`, `CurrentActiveSlot`, `ChangeActiveSlot(int)`, `SaveGameData/LoadGameData/CreateNewGameData/Init/ResetAll/ReloadTitleScreen`, `ShouldLoadActiveRun`, `SaveActiveRun/DeleteActiveRun/StartContinueActiveRun/EndContinueActiveRun/CaptureActiveRunScreenshot/LoadActiveRunScreenshot`。
+  - `SaveDataManager` 静态入口：`SavedData`, `SavePath`, `GetSaveFileName(slot)`, `GetSavePath(slot)`, `TotalAmountSlots`, `DefaultActiveSlot`, `CurrentActiveSlot`, `ChangeActiveSlot(int)`, `SaveGameData/LoadGameData/CreateNewGameData/Init/ResetAll/ReloadTitleScreen`, `ShouldLoadActiveRun`, `SaveActiveRun/DeleteActiveRun/StartContinueActiveRun/EndContinueActiveRun/CaptureActiveRunScreenshot/LoadActiveRunScreenshot`。
   - 游戏在 `OnEnterRunMap` 会自动 `SaveActiveRun()`；手动调用 `SaveActiveRun()` 在战斗中只会保存地图层 run 状态（**不含战斗内敌人/手牌/回合状态**），因此“战斗中断线重连/中途存档”需要自行序列化战斗态或用 seed+steps+输入 replay。
 - 存档隔离：PoC 通过独立 Proton prefix 天然隔离（全新 `SaveData_RELEASE.bytes`，不影响真实存档）。Mod 引擎可进一步 hook `SaveDataManager` 的路径/槽位方法，或在启动器层为 vanilla / modded 使用不同用户目录/prefix/存档名。
 
@@ -154,15 +154,17 @@
   - `place <handIndex> [x y]` -> `BattleBoard.PlaceDiceOnSlot`
   - `finish` -> `FinishTurnUI.OnClickFinishTurnButton()`
   - `debugkill` -> `BattleSystem.DebugKillAllEnemies()`
-  - `battle`、`loadrun`、`save`、`savegame`
-  - `seed`、`force_seed <int>`、`next_seed <int|off>`（尝试通过 Seed postfix 强制）、`gen_seed [bool]`、`init_seed`、`rng_reset`
-  - `events [n]`、`types [filter]`（反射 dump Assembly-CSharp 类型）、`help`、`quit`
+  - `loadrun`、`save`、`savegame`；**已移除 `battle` 命令**：实测 `GameManager.LoadNewBattle(null, null)` 会在 `Floor+RoomBattle.GetTheme()` 抛 `IndexOutOfRange`，需要有效地图 tile/ActiveMob 才能手动开战；正常 `startrun` 会自动进首战
+  - `seed`、`force_seed <int>`、`gen_seed [bool]`、`init_seed`、`rng_reset`（注：`next_seed` 已移除，因为 `SeedSystem.Seed` 在 `StartRun` 路径根本不被调用，之前通过 Seed postfix 覆盖的方案无效）
+  - `events [n]`（返回 JSON 字符串数组）、`types [filter]`（返回转义后的单行 JSON 字符串）、`help`、`quit`；所有响应均为单行，避免多行帧边界问题
   - UI 辅助：`ui_list [filter]`、`ui_click <substr>`、`ui_newrun`、`charstate`、`selectchar <idx>`、`startchar [input|response]`
 - 限制/已知问题：
   - `BattleSystem.CurrentTurnCount` 是 ref 属性，interop 读出来垃圾值；已改用 `currentTurnCount` 或 `BattleInfo.CurrentTurnNumber`。
   - 直接 `GameObjectDice.PlaceOnBoard` 不挂槽，已改用 `BattleBoard.PlaceDiceOnSlot`。
   - `RunInfo.CurrentFloor` 在部分时机/手动 LoadNewBattle 时可能为 null（正常从 StartRun 进首战时非 null 且 `IsRoomBattle=true`）。
-  - 游戏窗口放在非活动 niri workspace 时，状态机/DOTween 动画明显变慢（每步约 2 秒；一场战斗从进入场景到 SelectDice 约 40 秒）；自动化仍可跑通，但建议测试时优化（`Application.runInBackground = true`、关闭 vsync/提高 timeScale、或专用可见 workspace/虚拟显示）。
+  - 游戏窗口放在非活动 niri workspace 时状态机/DOTween 明显变慢（未优化时每步约 2 秒，整场到 SelectDice 曾需 40+ 秒）；已在 `OnInitializeMelon` 设置 `Application.runInBackground = true`、`QualitySettings.vSyncCount = 0`、`Application.targetFrameRate = 60` 后，非活动窗口下 startrun->SelectDice 约 8.5 秒（证据 runA/runB）。
+  - `Player.log` 在两次 run 里都有 `ERROR! Stuck while choosing type for tile! Defaulting to Battle type...`（`MapStart -> CreateTilesProcedural`）；尚不确定是自定义 `NewRunData`/tutorial 禁用/seed=999 引起还是原版行为，后续做地图/联机前需确认。
+  - 控制服务是无认证的 loopback TCP，只适合开发/PoC；如果集成进 mod 引擎必须默认关闭或加 token/白名单，并确保只写隔离 profile。
   - 无 Steam 客户端时 `SteamAPI_Init() failed`，不影响离线流程。
 
 ### 3.2 自动化脚本
@@ -171,13 +173,16 @@
 - `scripts/stop-game.sh`：按路径只杀 `.local/game` 实例并 `wineserver -k` PoC prefix。
 - `scripts/probe-client.py`：发一条命令并打印响应。
 - `scripts/probe_lib.py`：`send()/cmd_json()/wait_for()` 封装。
-- `scripts/poc_smoke.py`：自动开始 run、等待 `SelectDice`、依次放骰、查 board、结束回合、记录状态（注意：旧版用 `GameObjectDice` 时发现未挂槽；现 probe 已改为 `PlaceDiceOnSlot`）。
-- 关键日志：`.local/logs/events-final.log` 记录了一次完整 `startrun -> map -> battle Intro..SelectDice -> DebugKill -> EnemyPhase.. -> EndTurn -> DefeatedAllEnemies -> WinBattle -> SelectReward`。
+- `scripts/poc_smoke.py [tag]`：自动开始 run、等待 `SelectDice`、放 `Attack` 与 `Boost` 到槽位并断言 `placed=true`/能量下降/board 占用、`finish`、等待 `turn_count` 递增、断言敌人掉血与回合推进；输出 `.local/logs/poc_smoke_<tag>.jsonl`，失败会抛异常退出非 0。runA/runB 均 PASS。
+- 关键日志：
+  - `.local/logs/events-runA.log`、`events-runB.log`：两次完整 run 的 Harmony 事件序列（`startrun -> OnEnterRunMap -> SaveActiveRun -> Battle Intro..SelectDice -> ...`）；
+  - `.local/logs/poc_smoke_runA.jsonl`、`poc_smoke_runB.jsonl`：两次自动化的完整状态/棋盘/放置/结算记录（含 enemy HP 8->5、turn 1->2、player 20->18，两次一致）；
+  - `.local/logs/events-final.log`：更早一次 DebugKill 流程（`SelectDice -> DebugKill -> EnemyPhaseAfterPlayer -> EndTurn -> DefeatedAllEnemies -> WinBattle -> SelectReward`）。
 
 ### 3.3 证据文件索引
 
 - 事件日志：`.local/logs/events-final.log`
-- 反编译关键类：`.local/decompiled/`（`SeedSystem.cs`、`RngSteps.cs`、`BattleSystem.cs`、`BattleBoard.cs`、`BoardSlot.cs`、`DiceManager.cs`、`GameManager.cs`、`SaveDataManager.cs`、`SaveData_SaveData.cs`、`CurrentRunData.cs`、`RunInfo.cs`、`CharacterSelection.cs`、`FinishTurnUI.cs`、`CharacterSelectorStartButtonController.cs` 等）
+- 反编译关键类：`.local/decompiled/`（`SeedSystem.cs`、`RngSteps.cs`、`BattleSystem.cs`、`BattleBoard.cs`、`BoardSlot.cs`、`DiceManager.cs`、`GameManager.cs`、`SaveDataManager.cs`、`SaveData.cs`、`CurrentRunData.cs`、`RunInfo.cs`、`CharacterSelection.cs`、`FinishTurnUI.cs`、`CharacterSelectorStartButtonController.cs` 等；`SaveData` 的嵌套类型都在 `SaveData.cs` 一个文件里）
 - 类型清单：`.local/notes/classes.txt`
 - 存档样本：`.local/prefix/pfx/drive_c/users/steamuser/AppData/LocalLow/ATICO/Die in the Dungeon/SaveData_RELEASE.bytes`
 - 游戏日志：`.local/game/MelonLoader/Latest.log`、prefix 下 `Player.log`
