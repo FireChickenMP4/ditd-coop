@@ -19,6 +19,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\DitdFramework\DitdFramework.csproj" Private="false" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Reference Include="0Harmony">
       <HintPath>$(MelonLoaderDir)/0Harmony.dll</HintPath>
       <Private>false</Private>

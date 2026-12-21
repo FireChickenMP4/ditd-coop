@@ -32,6 +32,34 @@ public class DitdFrameworkMod : MelonMod
         }
     }
 
+    public override void OnLateInitializeMelon()
+    {
+        if (PatchRegistry == null)
+        {
+            LoggerInstance.Warning("DITD Framework late init skipped: PatchRegistry is null");
+            return;
+        }
+
+        ProfileAndComplianceService.InstallPatches(PatchRegistry);
+        SeedOverrideService.InstallPatches(PatchRegistry);
+        GameEventHub.InstallPatches(PatchRegistry);
+
+        LoggerInstance.Msg($"DITD Framework patches installed: succeeded={PatchRegistry.SuccessCount} failed={PatchRegistry.FailureCount}");
+
+        try
+        {
+            if (string.Equals(Environment.GetEnvironmentVariable("DITD_COOP_ISOLATION"), "1", StringComparison.Ordinal))
+            {
+                ProfileAndComplianceService.EnableProfileIsolation("COOP", forceAllUnlocked: true, blockAchievementsAndLeaderboards: true);
+                LoggerInstance.Msg("DITD_COOP_ISOLATION=1 detected: profile isolation enabled");
+            }
+        }
+        catch (Exception ex)
+        {
+            LoggerInstance.Warning($"DITD Framework profile isolation init failed: {ex.Message}");
+        }
+    }
+
     public override void OnUpdate()
     {
         Dispatcher.Pump();

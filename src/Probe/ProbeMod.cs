@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
@@ -280,6 +281,9 @@ public class ProbeMod : MelonMod
                 new Thread(() => { Thread.Sleep(200); Application.Quit(); }) { IsBackground = true }.Start();
                 return "OK quitting";
             default:
+                // 透传其他 Mod 注册的控制命令，测试桥无需直接引用业务 Mod
+                if (DitdFramework.CommandBridgeRegistry.TryExecute(cmd, parts.Skip(1).ToArray(), out string bridged))
+                    return bridged;
                 return "ERR unknown command '" + cmd + "'";
         }
     }

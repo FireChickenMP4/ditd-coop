@@ -30,6 +30,23 @@ public static class EnvelopeCodec
         return envelope ?? throw new InvalidDataException("envelope payload is null");
     }
 
+    /// <summary>按信封统一 JSON 选项序列化业务消息体。</summary>
+    public static string EncodePayload<T>(T msg)
+    {
+        ArgumentNullException.ThrowIfNull(msg);
+        return JsonSerializer.Serialize(msg, JsonOptions);
+    }
+
+    /// <summary>反序列化业务消息体；空载荷或 JSON null 视为非法数据。</summary>
+    public static T DecodePayload<T>(string payloadJson)
+    {
+        if (string.IsNullOrWhiteSpace(payloadJson))
+            throw new InvalidDataException("payload json is empty");
+
+        T? result = JsonSerializer.Deserialize<T>(payloadJson, JsonOptions);
+        return result is null ? throw new InvalidDataException("payload json is null") : result;
+    }
+
     /// <summary>打包 4 字节大端长度前缀与消息体。</summary>
     public static byte[] PackFrame(byte[] payload)
     {
