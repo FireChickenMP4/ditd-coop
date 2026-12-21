@@ -40,6 +40,10 @@ public sealed class CoopSession
     private readonly Dictionary<int, TeammateStatusMessage> _teammates = new();
     private readonly Dictionary<(int BattleId, int TurnNumber, TurnBarrierPhase Phase), TurnBarrierReleaseMessage> _releasedMessages = new();
     private readonly HashSet<int> _downedPlayers = new();
+    private readonly CoopSupportManager _support = new();
+    private readonly HashSet<string> _processedGiftPlaceIds = new();
+    private readonly HashSet<string> _processedGiftRejectIds = new();
+    private readonly HashSet<string> _processedSupportRejectIds = new();
     private readonly HashSet<string> _processedDonationIds = new();
     private readonly HashSet<(int BattleId, int TurnNumber, string PhaseName, int DefenderId)> _seenEnemyPhaseGrants = new();
 
@@ -120,6 +124,17 @@ public sealed class CoopSession
             ? new List<int>(_lobbyState.AttackOrder)
             : GetLobbyPlayerIdsRaw();
     public IReadOnlyList<int> DownedPlayerIds => _downedPlayers.OrderBy(id => id).ToArray();
+    public IReadOnlyList<GiftDiceRecord> ActiveGifts =>
+        _support.GetActiveGifts(_currentBattleId, _currentTurnNumber);
+
+    public bool TryGetActiveGift(string giftId, out GiftDiceRecord? record)
+    {
+        if (_support.TryGetGift(giftId, out record) && record != null
+            && record.BattleId == _currentBattleId && record.TurnNumber == _currentTurnNumber)
+            return true;
+        record = null;
+        return false;
+    }
     public int ActiveEnemyPhaseDefenderId => _activeEnemyPhaseDefenderId;
     public string ActiveEnemyPhaseName => _activeEnemyPhaseName ?? string.Empty;
     public long LastResyncRequestUtcMs => _lastResyncRequestUtcMs;
@@ -147,6 +162,12 @@ public sealed class CoopSession
     public event Action<TeamDefeatedMessage>? TeamDefeated;
     public event Action<BattleVictoryReviveMessage>? BattleVictoryReviveReceived;
     public event Action<DonateHealthAppliedMessage>? DonateHealthAppliedReceived;
+    public event Action<GiftDicePlaceMessage>? GiftDicePlaceReceived;
+    public event Action<GiftDiceAckMessage>? GiftDiceAckReceived;
+    public event Action<GiftDiceRejectMessage>? GiftDiceRejectReceived;
+    public event Action<SupportPotionUseMessage>? SupportPotionReceived;
+    public event Action<SupportPotionAckMessage>? SupportPotionAckReceived;
+    public event Action<SupportPotionRejectMessage>? SupportPotionRejectReceived;
 
     public async Task StartAsync(CancellationToken ct = default)
     {
@@ -192,6 +213,10 @@ public sealed class CoopSession
         _connectingStartedUtcMs = 0;
         _lastResyncRequestUtcMs = 0;
         _downedPlayers.Clear();
+        _support.ClearBattleState();
+        _processedGiftPlaceIds.Clear();
+        _processedGiftRejectIds.Clear();
+        _processedSupportRejectIds.Clear();
         _processedDonationIds.Clear();
         _seenEnemyPhaseGrants.Clear();
         _enemyPhase.Reset();
@@ -305,6 +330,10 @@ public sealed class CoopSession
         _latestBarrierRelease = null;
         _pendingBarrier = null;
         _downedPlayers.Clear();
+        _support.ClearBattleState();
+        _processedGiftPlaceIds.Clear();
+        _processedGiftRejectIds.Clear();
+        _processedSupportRejectIds.Clear();
         _processedDonationIds.Clear();
         _seenEnemyPhaseGrants.Clear();
         _enemyPhase.Reset();
@@ -553,6 +582,135 @@ public sealed class CoopSession
         return donationId;
     }
 
+    /// <summary>发起跨玩家赠骰请求，返回本回合唯一 giftId 供幂等追踪。</summary>
+    public string SendGiftDice(
+        int toPlayerId,
+        string compressedDice,
+        int faceIndex,
+        string diceType,
+        int faceValue,
+        int energyCost,
+        int preferredSlotX = -1,
+        int preferredSlotY = -1,
+        string? giftId = null)
+    {
+        if (_state != CoopSessionState.InBattle)
+            throw new InvalidOperationException("gift dice is only allowed in battle");
+        if (toPlayerId <= 0 || toPlayerId == _localPlayerId.Value)
+            throw new ArgumentException("toPlayerId must be another player", nameof(toPlayerId));
+        if (string.IsNullOrWhiteSpace(compressedDice))
+            throw new ArgumentException("compressedDice is required", nameof(compressedDice));
+        if (energyCost < 0)
+            throw new ArgumentOutOfRangeException(nameof(energyCost), energyCost, "energyCost must be non-negative");
+
+        string id = string.IsNullOrWhiteSpace(giftId)
+            ? $"gift_{_localPlayerId.Value}_{_currentBattleId}_{_currentTurnNumber}_{Guid.NewGuid():N}"
+            : giftId.Trim();
+        var message = new GiftDicePlaceMessage(
+            id,
+            _currentBattleId,
+            _currentTurnNumber,
+            _localPlayerId.Value,
+            toPlayerId,
+            compressedDice,
+            faceIndex,
+            diceType ?? string.Empty,
+            faceValue,
+            energyCost,
+            preferredSlotX,
+            preferredSlotY);
+        if (IsHost)
+        {
+            HandleGiftDicePlaceOnHost(message);
+        }
+        else
+        {
+            SendEnvelope(MessageTypes.GiftDicePlace, EnvelopeCodec.EncodePayload(message));
+        }
+        return id;
+    }
+
+    /// <summary>接收方确认赠骰已放入指定棋盘格。</summary>
+    public void AckGiftDice(string giftId, int battleId, int turnNumber, int fromPlayerId, int actualSlotX, int actualSlotY)
+    {
+        var message = new GiftDiceAckMessage(
+            giftId,
+            battleId,
+            turnNumber,
+            fromPlayerId,
+            _localPlayerId.Value,
+            actualSlotX,
+            actualSlotY);
+        if (IsHost)
+        {
+            HandleGiftDiceAckOnHost(message);
+        }
+        else
+        {
+            SendEnvelope(MessageTypes.GiftDiceAck, EnvelopeCodec.EncodePayload(message));
+        }
+    }
+
+    /// <summary>接收方退回赠骰；Host 会幂等拒绝并自动取消发送方已标记的 Ready。</summary>
+    public void RejectGiftDice(string giftId, int battleId, int turnNumber, int fromPlayerId, string reason)
+    {
+        string normalizedReason = string.IsNullOrWhiteSpace(reason) ? "rejected_by_receiver" : reason.Trim();
+        var message = new GiftDiceRejectMessage(
+            giftId,
+            battleId,
+            turnNumber,
+            fromPlayerId,
+            _localPlayerId.Value,
+            normalizedReason);
+        if (IsHost)
+        {
+            HandleGiftDiceRejectOnHost(message);
+        }
+        else
+        {
+            SendEnvelope(MessageTypes.GiftDiceReject, EnvelopeCodec.EncodePayload(message));
+        }
+    }
+
+    /// <summary>发起跨玩家药水支援请求，返回本次唯一 supportId 供幂等追踪。</summary>
+    public string SendSupportPotion(
+        int toPlayerId,
+        string potionTitle,
+        IReadOnlyList<SupportEffectDto> effects,
+        string? supportId = null)
+    {
+        if (_state != CoopSessionState.InBattle)
+            throw new InvalidOperationException("support potion is only allowed in battle");
+        if (toPlayerId <= 0 || toPlayerId == _localPlayerId.Value)
+            throw new ArgumentException("toPlayerId must be another player", nameof(toPlayerId));
+        if (string.IsNullOrWhiteSpace(potionTitle) || potionTitle.Length > 128)
+            throw new ArgumentException("potionTitle is required and must be <= 128 chars", nameof(potionTitle));
+        if (!AreSupportEffectsValid(effects))
+            throw new ArgumentException("effects must be non-empty and contain valid kinds/amounts", nameof(effects));
+
+        string id = string.IsNullOrWhiteSpace(supportId)
+            ? $"support_{_localPlayerId.Value}_{_currentBattleId}_{_currentTurnNumber}_{Guid.NewGuid():N}"
+            : supportId.Trim();
+        var copiedEffects = new List<SupportEffectDto>(effects);
+        var message = new SupportPotionUseMessage(
+            id,
+            _currentBattleId,
+            _currentTurnNumber,
+            _localPlayerId.Value,
+            toPlayerId,
+            potionTitle.Trim(),
+            copiedEffects);
+        if (IsHost)
+        {
+            HandleSupportPotionOnHost(message);
+        }
+        else
+        {
+            SendEnvelope(MessageTypes.SupportPotionUse, EnvelopeCodec.EncodePayload(message));
+        }
+        return id;
+    }
+
     /// <summary>登记玩家当前血量与上限，供匀血与复活规则读取最新记录。</summary>
     public void RegisterPlayerHealth(int playerId, int currentHp, int maxHp)
     {
@@ -752,6 +910,46 @@ public sealed class CoopSession
                     EnvelopeCodec.DecodePayload<DonateHealthAppliedMessage>(envelope.PayloadJson));
                 break;
 
+            case MessageTypes.GiftDicePlace:
+            {
+                GiftDicePlaceMessage message = EnvelopeCodec.DecodePayload<GiftDicePlaceMessage>(envelope.PayloadJson);
+                if (IsHost) HandleGiftDicePlaceOnHost(message, envelope.SenderId);
+                else HandleGiftDicePlaceOnClient(message, envelope.SenderId);
+                break;
+            }
+
+            case MessageTypes.GiftDiceAck:
+            {
+                GiftDiceAckMessage message = EnvelopeCodec.DecodePayload<GiftDiceAckMessage>(envelope.PayloadJson);
+                if (IsHost) HandleGiftDiceAckOnHost(message, envelope.SenderId);
+                else HandleGiftDiceAckOnClient(message, envelope.SenderId);
+                break;
+            }
+
+            case MessageTypes.GiftDiceReject:
+            {
+                GiftDiceRejectMessage message = EnvelopeCodec.DecodePayload<GiftDiceRejectMessage>(envelope.PayloadJson);
+                if (IsHost) HandleGiftDiceRejectOnHost(message, envelope.SenderId);
+                else HandleGiftDiceRejectOnClient(message, envelope.SenderId);
+                break;
+            }
+
+            case MessageTypes.SupportPotionUse:
+            {
+                SupportPotionUseMessage message = EnvelopeCodec.DecodePayload<SupportPotionUseMessage>(envelope.PayloadJson);
+                if (IsHost) HandleSupportPotionOnHost(message, envelope.SenderId);
+                else HandleSupportPotionOnClient(message, envelope.SenderId);
+                break;
+            }
+
+            case MessageTypes.SupportPotionAck:
+                HandleSupportPotionAckOnClient(EnvelopeCodec.DecodePayload<SupportPotionAckMessage>(envelope.PayloadJson), envelope.SenderId);
+                break;
+
+            case MessageTypes.SupportPotionReject:
+                HandleSupportPotionRejectOnClient(EnvelopeCodec.DecodePayload<SupportPotionRejectMessage>(envelope.PayloadJson), envelope.SenderId);
+                break;
+
             default:
                 Log($"unknown message type: {envelope.MsgType}");
                 break;
@@ -902,6 +1100,10 @@ public sealed class CoopSession
         _latestBarrierRelease = null;
         _pendingBarrier = null;
         _downedPlayers.Clear();
+        _support.ClearBattleState();
+        _processedGiftPlaceIds.Clear();
+        _processedGiftRejectIds.Clear();
+        _processedSupportRejectIds.Clear();
         _processedDonationIds.Clear();
         _seenEnemyPhaseGrants.Clear();
         _enemyPhase.Reset();
@@ -1038,7 +1240,11 @@ public sealed class CoopSession
 
         EnemyStateDeltaMessage snapshot = _ledger.CreateSnapshot();
         _latestEnemySnapshot = snapshot;
-        if (phase == TurnBarrierPhase.EndTurn) _currentTurnNumber = nextTurnNumber;
+        if (phase == TurnBarrierPhase.EndTurn)
+        {
+            _currentTurnNumber = nextTurnNumber;
+            _support.ClearTurnGifts(battleId, turnNumber);
+        }
 
         var release = new TurnBarrierReleaseMessage(
             battleId,
@@ -1089,7 +1295,11 @@ public sealed class CoopSession
         }
 
         UpdateClientSnapshot(release);
-        if (release.Phase == TurnBarrierPhase.EndTurn) _currentTurnNumber = release.NextTurnNumber;
+        if (release.Phase == TurnBarrierPhase.EndTurn)
+        {
+            _currentTurnNumber = release.NextTurnNumber;
+            _support.ClearTurnGifts(release.BattleId, release.TurnNumber);
+        }
         ResetBarrierForNextPhase(release.BattleId, release.NextTurnNumber, release.Phase);
         RaiseTurnBarrierRelease(release);
         Log($"barrier release received battle={release.BattleId} turn={release.TurnNumber} phase={release.Phase} next={release.NextTurnNumber}");
@@ -1276,6 +1486,10 @@ public sealed class CoopSession
         _barrier.Reset(_currentBattleId, _currentTurnNumber, TurnBarrierPhase.SelectReady);
         // 断线后统一清理局内残留状态，避免倒地图、阶段协调器与队友缓存继续影响单人兜底逻辑。
         _downedPlayers.Clear();
+        _support.ClearBattleState();
+        _processedGiftPlaceIds.Clear();
+        _processedGiftRejectIds.Clear();
+        _processedSupportRejectIds.Clear();
         _seenEnemyPhaseGrants.Clear();
         _enemyPhase.Reset();
         _activeEnemyPhaseDefenderId = 0;
@@ -1735,6 +1949,471 @@ public sealed class CoopSession
             _teammates[message.ToPlayerId] = toStatus with { Hp = message.ToNewHp };
         DonateHealthAppliedReceived?.Invoke(message);
         Log($"donate health applied received id={message.DonationId} amount={message.AppliedAmount}");
+    }
+
+    private bool IsSelectReadyBarrierOpen(int battleId, int turnNumber)
+    {
+        return _state == CoopSessionState.InBattle
+            && battleId == _currentBattleId
+            && turnNumber == _currentTurnNumber
+            && _barrier.HasKey
+            && _barrier.BattleId == battleId
+            && _barrier.TurnNumber == turnNumber
+            && _barrier.CurrentPhase == TurnBarrierPhase.SelectReady
+            && !_barrier.IsReleased
+            && !IsBarrierReleased(battleId, turnNumber, TurnBarrierPhase.SelectReady);
+    }
+
+    private static bool AreSupportEffectsValid(IReadOnlyList<SupportEffectDto>? effects)
+    {
+        if (effects == null || effects.Count == 0 || effects.Count > 16) return false;
+        foreach (SupportEffectDto? effect in effects)
+        {
+            if (effect == null) return false;
+            if (!Enum.IsDefined(typeof(SupportEffectKind), effect.Kind)) return false;
+            if (effect.Amount < 0 || effect.Amount > 999) return false;
+            if (effect.Kind == SupportEffectKind.AddPlayerModifier
+                && (effect.ModifierType < 0 || effect.ModifierType > 99999)) return false;
+        }
+        return true;
+    }
+
+    private void HandleGiftDicePlaceOnHost(GiftDicePlaceMessage message, int? senderId = null)
+    {
+        if (!IsHost) return;
+        if (senderId.HasValue)
+        {
+            if (!IsExpectedPeerSender(senderId.Value))
+            {
+                Log($"ignore gift dice place from unexpected sender {senderId.Value}");
+                return;
+            }
+            // 以信封发送者作为赠骰发起方，防止载荷伪造他人编号
+            message = message with { FromPlayerId = senderId.Value };
+        }
+
+        List<int> lobbyIds = GetLobbyPlayerIdsRaw();
+        string? rejectReason = null;
+        if (!lobbyIds.Contains(message.FromPlayerId) || _downedPlayers.Contains(message.FromPlayerId))
+            rejectReason = "sender_invalid";
+        else if (message.ToPlayerId == message.FromPlayerId)
+            rejectReason = "invalid_gift";
+        else if (!lobbyIds.Contains(message.ToPlayerId))
+            rejectReason = "invalid_target";
+        else if (_downedPlayers.Contains(message.ToPlayerId))
+            rejectReason = "receiver_downed";
+        else if (string.IsNullOrWhiteSpace(message.GiftId)
+            || string.IsNullOrWhiteSpace(message.CompressedDice)
+            || message.EnergyCost < 0
+            || message.EnergyCost > 99)
+            rejectReason = "invalid_gift";
+        else if (!IsSelectReadyBarrierOpen(message.BattleId, message.TurnNumber))
+            rejectReason = "invalid_state";
+
+        if (rejectReason != null)
+        {
+            var reject = new GiftDiceRejectMessage(
+                message.GiftId,
+                message.BattleId,
+                message.TurnNumber,
+                message.FromPlayerId,
+                message.ToPlayerId,
+                rejectReason);
+            DispatchGiftRejectFromHost(reject);
+            Log($"reject gift dice place id={message.GiftId} reason={rejectReason}");
+            return;
+        }
+
+        if (_support.TryGetGift(message.GiftId, out _))
+        {
+            // 同一 GiftId 的重传必须幂等忽略，不能回 Reject，否则会让已落盘赠骰被二次退还
+            Log($"ignore duplicate gift dice place id={message.GiftId}");
+            return;
+        }
+
+        if (!_support.TryRegisterGiftPlace(message, out GiftDiceRecord? record) || record == null)
+        {
+            var reject = new GiftDiceRejectMessage(
+                message.GiftId,
+                message.BattleId,
+                message.TurnNumber,
+                message.FromPlayerId,
+                message.ToPlayerId,
+                "invalid_gift");
+            DispatchGiftRejectFromHost(reject);
+            Log($"reject invalid gift dice place id={message.GiftId}");
+            return;
+        }
+
+        if (message.ToPlayerId == _localPlayerId.Value)
+            GiftDicePlaceReceived?.Invoke(message);
+        else
+            SendEnvelope(MessageTypes.GiftDicePlace, EnvelopeCodec.EncodePayload(message));
+        Log($"gift dice placed id={message.GiftId} from={message.FromPlayerId} to={message.ToPlayerId}");
+    }
+
+    private void HandleGiftDiceAckOnHost(GiftDiceAckMessage ack, int? senderId = null)
+    {
+        if (!IsHost) return;
+        if (senderId.HasValue)
+        {
+            if (!IsExpectedPeerSender(senderId.Value))
+            {
+                Log($"ignore gift dice ack from unexpected sender {senderId.Value}");
+                return;
+            }
+            // Ack 由接收方发送，以信封发送者覆盖 ToPlayerId 防止伪造接收方
+            ack = ack with { ToPlayerId = senderId.Value };
+        }
+
+        if (!_support.TryGetGift(ack.GiftId, out GiftDiceRecord? record) || record == null)
+        {
+            Log($"ignore ack for unknown gift id={ack.GiftId}");
+            return;
+        }
+        if (record.ToPlayerId != ack.ToPlayerId)
+        {
+            Log($"ignore ack from wrong receiver gift={ack.GiftId} expected={record.ToPlayerId} actual={ack.ToPlayerId}");
+            return;
+        }
+        if (ack.BattleId != record.BattleId || ack.TurnNumber != record.TurnNumber)
+        {
+            Log($"ignore ack with wrong battle/turn gift={ack.GiftId} expected={record.BattleId}/{record.TurnNumber} actual={ack.BattleId}/{ack.TurnNumber}");
+            return;
+        }
+        if (!IsSelectReadyBarrierOpen(record.BattleId, record.TurnNumber))
+        {
+            Log($"ignore late ack outside SelectReady gift={ack.GiftId}");
+            return;
+        }
+        if (!_support.TryMarkGiftPlaced(ack, out GiftDiceRecord? updated) || updated == null)
+        {
+            Log($"ignore ack in non-pending state gift={ack.GiftId}");
+            return;
+        }
+
+        GiftDiceAckMessage normalized = ack with { FromPlayerId = record.FromPlayerId };
+        if (normalized.FromPlayerId == _localPlayerId.Value)
+            GiftDiceAckReceived?.Invoke(normalized);
+        else
+            SendEnvelope(MessageTypes.GiftDiceAck, EnvelopeCodec.EncodePayload(normalized));
+        Log($"gift dice acked id={normalized.GiftId} slot={normalized.ActualSlotX},{normalized.ActualSlotY}");
+    }
+
+    private void HandleGiftDiceRejectOnHost(GiftDiceRejectMessage reject, int? senderId = null)
+    {
+        if (!IsHost) return;
+        if (senderId.HasValue)
+        {
+            if (!IsExpectedPeerSender(senderId.Value))
+            {
+                Log($"ignore gift dice reject from unexpected sender {senderId.Value}");
+                return;
+            }
+            // Reject 由接收方发送，以信封发送者覆盖 ToPlayerId 防止伪造接收方
+            reject = reject with { ToPlayerId = senderId.Value };
+        }
+
+        if (!_support.TryGetGift(reject.GiftId, out GiftDiceRecord? record) || record == null)
+        {
+            Log($"ignore reject for unknown gift id={reject.GiftId}");
+            return;
+        }
+        if (record.ToPlayerId != reject.ToPlayerId)
+        {
+            Log($"ignore reject from wrong receiver gift={reject.GiftId} expected={record.ToPlayerId} actual={reject.ToPlayerId}");
+            return;
+        }
+        if (reject.BattleId != record.BattleId || reject.TurnNumber != record.TurnNumber)
+        {
+            Log($"ignore reject with wrong battle/turn gift={reject.GiftId} expected={record.BattleId}/{record.TurnNumber} actual={reject.BattleId}/{reject.TurnNumber}");
+            return;
+        }
+        // 结算开始后（SelectReady 已释放）不再接受退回，防止骰子已生效后又返还手牌与能量
+        if (!IsSelectReadyBarrierOpen(record.BattleId, record.TurnNumber))
+        {
+            Log($"ignore late reject outside SelectReady gift={reject.GiftId}");
+            return;
+        }
+        if (!_support.TryRejectGift(reject, out GiftDiceRecord? updated) || updated == null)
+        {
+            // 同一 GiftId 至多成功拒绝一次，避免重复 Reject 触发多次退还
+            Log($"ignore duplicate gift reject id={reject.GiftId}");
+            return;
+        }
+
+        string normalizedReason = string.IsNullOrWhiteSpace(reject.Reason) ? "rejected_by_receiver" : reject.Reason.Trim();
+        GiftDiceRejectMessage normalized = reject with { FromPlayerId = record.FromPlayerId, Reason = normalizedReason };
+        // 赠骰被退回后发送方不能保持 Ready，否则双方屏障会带着未处理完的手牌直接结算
+        if (_barrier.BattleId == normalized.BattleId
+            && _barrier.TurnNumber == normalized.TurnNumber
+            && _barrier.CurrentPhase == TurnBarrierPhase.SelectReady)
+        {
+            bool released = _barrier.SetPlayerReady(
+                normalized.BattleId,
+                normalized.TurnNumber,
+                TurnBarrierPhase.SelectReady,
+                new PlayerId(record.FromPlayerId),
+                ready: false,
+                GetActivePlayerIds());
+            if (released)
+                ReleaseCurrentBarrierOnHost();
+        }
+
+        DispatchGiftRejectFromHost(normalized);
+        Log($"gift dice rejected id={normalized.GiftId} reason={normalized.Reason}");
+    }
+
+    private void HandleSupportPotionOnHost(SupportPotionUseMessage message, int? senderId = null)
+    {
+        if (!IsHost) return;
+        if (senderId.HasValue)
+        {
+            if (!IsExpectedPeerSender(senderId.Value))
+            {
+                Log($"ignore support potion from unexpected sender {senderId.Value}");
+                return;
+            }
+            message = message with { FromPlayerId = senderId.Value };
+        }
+
+        List<int> lobbyIds = GetLobbyPlayerIdsRaw();
+        string? rejectReason = null;
+        if (string.IsNullOrWhiteSpace(message.SupportId))
+            rejectReason = "invalid_support";
+        else if (!lobbyIds.Contains(message.FromPlayerId) || _downedPlayers.Contains(message.FromPlayerId))
+            rejectReason = "sender_invalid";
+        else if (message.ToPlayerId == message.FromPlayerId)
+            rejectReason = "invalid_target";
+        else if (!lobbyIds.Contains(message.ToPlayerId))
+            rejectReason = "invalid_target";
+        else if (_downedPlayers.Contains(message.ToPlayerId))
+            rejectReason = "receiver_downed";
+        else if (!IsSelectReadyBarrierOpen(message.BattleId, message.TurnNumber))
+            rejectReason = "invalid_state";
+        else if (string.IsNullOrWhiteSpace(message.PotionTitle) || message.PotionTitle.Length > 128)
+            rejectReason = "invalid_potion";
+        else if (!AreSupportEffectsValid(message.Effects))
+            rejectReason = "invalid_effects";
+
+        if (rejectReason != null)
+        {
+            var reject = new SupportPotionRejectMessage(
+                message.SupportId ?? string.Empty,
+                message.BattleId,
+                message.TurnNumber,
+                message.FromPlayerId,
+                message.ToPlayerId,
+                rejectReason);
+            DispatchSupportRejectFromHost(reject);
+            Log($"reject support potion id={message.SupportId} reason={rejectReason}");
+            return;
+        }
+
+        if (!_support.TryRecordSupportPotion(message.SupportId))
+        {
+            Log($"ignore duplicate or invalid support potion id={message.SupportId}");
+            return;
+        }
+
+        var ack = new SupportPotionAckMessage(
+            message.SupportId,
+            message.BattleId,
+            message.TurnNumber,
+            message.FromPlayerId,
+            message.ToPlayerId);
+        DispatchSupportAckFromHost(ack);
+
+        if (message.ToPlayerId == _localPlayerId.Value)
+            SupportPotionReceived?.Invoke(message);
+        else
+            SendEnvelope(MessageTypes.SupportPotionUse, EnvelopeCodec.EncodePayload(message));
+        Log($"support potion applied id={message.SupportId} from={message.FromPlayerId} to={message.ToPlayerId}");
+    }
+
+    private void DispatchGiftRejectFromHost(GiftDiceRejectMessage reject)
+    {
+        if (!_processedGiftRejectIds.Add(reject.GiftId))
+        {
+            Log($"ignore duplicate gift reject dispatch id={reject.GiftId}");
+            return;
+        }
+        if (reject.FromPlayerId == _localPlayerId.Value)
+        {
+            GiftDiceRejectReceived?.Invoke(reject);
+            return;
+        }
+        SendEnvelope(MessageTypes.GiftDiceReject, EnvelopeCodec.EncodePayload(reject));
+    }
+
+    private void DispatchSupportAckFromHost(SupportPotionAckMessage ack)
+    {
+        if (ack.FromPlayerId == _localPlayerId.Value)
+        {
+            SupportPotionAckReceived?.Invoke(ack);
+            return;
+        }
+        SendEnvelope(MessageTypes.SupportPotionAck, EnvelopeCodec.EncodePayload(ack));
+    }
+
+    private void DispatchSupportRejectFromHost(SupportPotionRejectMessage reject)
+    {
+        string key = string.IsNullOrEmpty(reject.SupportId)
+            ? $"empty:{reject.BattleId}:{reject.TurnNumber}:{reject.FromPlayerId}:{reject.Reason}"
+            : reject.SupportId;
+        if (!_processedSupportRejectIds.Add(key))
+        {
+            Log($"ignore duplicate support reject dispatch id={reject.SupportId}");
+            return;
+        }
+        if (reject.FromPlayerId == _localPlayerId.Value)
+        {
+            SupportPotionRejectReceived?.Invoke(reject);
+            return;
+        }
+        SendEnvelope(MessageTypes.SupportPotionReject, EnvelopeCodec.EncodePayload(reject));
+    }
+
+    private void HandleGiftDicePlaceOnClient(GiftDicePlaceMessage message, int? senderId = null)
+    {
+        if (IsHost) return;
+        if (senderId.HasValue)
+        {
+            if (!IsExpectedPeerSender(senderId.Value))
+            {
+                Log($"ignore gift dice place from unexpected sender {senderId.Value}");
+                return;
+            }
+            message = message with { FromPlayerId = senderId.Value };
+        }
+        if (message.BattleId != _currentBattleId || message.TurnNumber != _currentTurnNumber || message.ToPlayerId != _localPlayerId.Value)
+        {
+            Log($"ignore stale gift dice place battle={message.BattleId} turn={message.TurnNumber} to={message.ToPlayerId}");
+            return;
+        }
+        if (!_processedGiftPlaceIds.Add(message.GiftId))
+        {
+            Log($"ignore duplicate gift dice place id={message.GiftId}");
+            return;
+        }
+        GiftDicePlaceReceived?.Invoke(message);
+        Log($"gift dice place received id={message.GiftId} from={message.FromPlayerId}");
+    }
+
+    private void HandleGiftDiceAckOnClient(GiftDiceAckMessage message, int? senderId = null)
+    {
+        if (IsHost) return;
+        if (senderId.HasValue)
+        {
+            if (!IsExpectedPeerSender(senderId.Value))
+            {
+                Log($"ignore gift dice ack from unexpected sender {senderId.Value}");
+                return;
+            }
+            message = message with { ToPlayerId = senderId.Value };
+        }
+        if (message.BattleId != _currentBattleId || message.TurnNumber != _currentTurnNumber || message.FromPlayerId != _localPlayerId.Value)
+        {
+            Log($"ignore stale gift dice ack battle={message.BattleId} turn={message.TurnNumber} from={message.FromPlayerId}");
+            return;
+        }
+        GiftDiceAckReceived?.Invoke(message);
+        Log($"gift dice ack received id={message.GiftId} slot={message.ActualSlotX},{message.ActualSlotY}");
+    }
+
+    private void HandleGiftDiceRejectOnClient(GiftDiceRejectMessage message, int? senderId = null)
+    {
+        if (IsHost) return;
+        if (senderId.HasValue)
+        {
+            if (!IsExpectedPeerSender(senderId.Value))
+            {
+                Log($"ignore gift dice reject from unexpected sender {senderId.Value}");
+                return;
+            }
+            message = message with { ToPlayerId = senderId.Value };
+        }
+        if (message.BattleId != _currentBattleId || message.TurnNumber != _currentTurnNumber || message.FromPlayerId != _localPlayerId.Value)
+        {
+            Log($"ignore stale gift dice reject battle={message.BattleId} turn={message.TurnNumber} from={message.FromPlayerId}");
+            return;
+        }
+        if (!_processedGiftRejectIds.Add(message.GiftId))
+        {
+            // 客户端也要防重复退回通知，避免一次赠骰触发多次能量返还
+            Log($"ignore duplicate gift reject id={message.GiftId}");
+            return;
+        }
+        GiftDiceRejectReceived?.Invoke(message);
+        Log($"gift dice reject received id={message.GiftId} reason={message.Reason}");
+    }
+
+    private void HandleSupportPotionOnClient(SupportPotionUseMessage message, int? senderId = null)
+    {
+        if (IsHost) return;
+        if (senderId.HasValue)
+        {
+            if (!IsExpectedPeerSender(senderId.Value))
+            {
+                Log($"ignore support potion from unexpected sender {senderId.Value}");
+                return;
+            }
+            message = message with { FromPlayerId = senderId.Value };
+        }
+        if (message.BattleId != _currentBattleId || message.TurnNumber != _currentTurnNumber || message.ToPlayerId != _localPlayerId.Value)
+        {
+            Log($"ignore stale support potion battle={message.BattleId} turn={message.TurnNumber} to={message.ToPlayerId}");
+            return;
+        }
+        if (!_support.TryRecordSupportPotion(message.SupportId))
+        {
+            Log($"ignore duplicate support potion id={message.SupportId}");
+            return;
+        }
+        SupportPotionReceived?.Invoke(message);
+        Log($"support potion received id={message.SupportId} title={message.PotionTitle}");
+    }
+
+    private void HandleSupportPotionAckOnClient(SupportPotionAckMessage message, int? senderId = null)
+    {
+        if (IsHost) return;
+        if (senderId.HasValue && !IsExpectedPeerSender(senderId.Value))
+        {
+            Log($"ignore support potion ack from unexpected sender {senderId.Value}");
+            return;
+        }
+        if (message.BattleId != _currentBattleId || message.TurnNumber != _currentTurnNumber || message.FromPlayerId != _localPlayerId.Value)
+        {
+            Log($"ignore stale support potion ack battle={message.BattleId} turn={message.TurnNumber} from={message.FromPlayerId}");
+            return;
+        }
+        SupportPotionAckReceived?.Invoke(message);
+        Log($"support potion ack received id={message.SupportId}");
+    }
+
+    private void HandleSupportPotionRejectOnClient(SupportPotionRejectMessage message, int? senderId = null)
+    {
+        if (IsHost) return;
+        if (senderId.HasValue && !IsExpectedPeerSender(senderId.Value))
+        {
+            Log($"ignore support potion reject from unexpected sender {senderId.Value}");
+            return;
+        }
+        if (message.BattleId != _currentBattleId || message.TurnNumber != _currentTurnNumber || message.FromPlayerId != _localPlayerId.Value)
+        {
+            Log($"ignore stale support potion reject battle={message.BattleId} turn={message.TurnNumber} from={message.FromPlayerId}");
+            return;
+        }
+        string key = string.IsNullOrEmpty(message.SupportId)
+            ? $"empty:{message.BattleId}:{message.TurnNumber}:{message.FromPlayerId}:{message.Reason}"
+            : message.SupportId;
+        if (!_processedSupportRejectIds.Add(key))
+        {
+            Log($"ignore duplicate support potion reject id={message.SupportId}");
+            return;
+        }
+        SupportPotionRejectReceived?.Invoke(message);
+        Log($"support potion reject received id={message.SupportId} reason={message.Reason}");
     }
 
     private List<int> GetLobbyPlayerIdsRaw()

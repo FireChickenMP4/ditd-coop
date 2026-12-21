@@ -26,4 +26,10 @@ public static class MessageTypes
     public const string BattleVictoryRevive = "BattleVictoryRevive";
     public const string DonateHealthIntent = "DonateHealthIntent";
     public const string DonateHealthApplied = "DonateHealthApplied";
+    public const string GiftDicePlace = "GiftDicePlace";
+    public const string GiftDiceAck = "GiftDiceAck";
+    public const string GiftDiceReject = "GiftDiceReject";
+    public const string SupportPotionUse = "SupportPotionUse";
+    public const string SupportPotionAck = "SupportPotionAck";
+    public const string SupportPotionReject = "SupportPotionReject";
 }

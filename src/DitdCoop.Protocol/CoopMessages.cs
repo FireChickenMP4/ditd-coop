@@ -152,3 +152,73 @@ public sealed record DonateHealthAppliedMessage(
     int AppliedAmount,
     int FromNewHp,
     int ToNewHp);
+
+public sealed record GiftDicePlaceMessage(
+    string GiftId,
+    int BattleId,
+    int TurnNumber,
+    int FromPlayerId,
+    int ToPlayerId,
+    string CompressedDice,
+    int FaceIndex,
+    string DiceType,
+    int FaceValue,
+    int EnergyCost,
+    int PreferredSlotX = -1,
+    int PreferredSlotY = -1);
+
+public sealed record GiftDiceAckMessage(
+    string GiftId,
+    int BattleId,
+    int TurnNumber,
+    int FromPlayerId,
+    int ToPlayerId,
+    int ActualSlotX,
+    int ActualSlotY);
+
+public sealed record GiftDiceRejectMessage(
+    string GiftId,
+    int BattleId,
+    int TurnNumber,
+    int FromPlayerId,
+    int ToPlayerId,
+    string Reason);
+
+public enum SupportEffectKind
+{
+    Block = 0,
+    Heal = 1,
+    HealFull = 2,
+    Energy = 3,
+    DrawDice = 4,
+    AddPlayerModifier = 5,
+}
+
+public sealed record SupportEffectDto(
+    SupportEffectKind Kind,
+    int Amount,
+    int ModifierType = 0);
+
+public sealed record SupportPotionUseMessage(
+    string SupportId,
+    int BattleId,
+    int TurnNumber,
+    int FromPlayerId,
+    int ToPlayerId,
+    string PotionTitle,
+    List<SupportEffectDto> Effects);
+
+public sealed record SupportPotionAckMessage(
+    string SupportId,
+    int BattleId,
+    int TurnNumber,
+    int FromPlayerId,
+    int ToPlayerId);
+
+public sealed record SupportPotionRejectMessage(
+    string SupportId,
+    int BattleId,
+    int TurnNumber,
+    int FromPlayerId,
+    int ToPlayerId,
+    string Reason);

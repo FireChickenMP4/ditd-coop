@@ -1,8 +1,29 @@
-# DITD PoC
+# DITD Mods
 
-Concept-validation workspace for Die in the Dungeon modding / co-op research.
+Die in the Dungeon (Windows x64 IL2CPP `120.0f2`) 的 MelonLoader mod 引擎与双人合作联机项目（非官方、MIT）。
 
-- **Handoff document (Chinese, for Neon): [`HANDOFF.md`](HANDOFF.md)**
-- `src/Probe/` — MelonLoader probe mod (TCP control server + Harmony patches)
-- `scripts/` — Proton launch/stop scripts and probe client / smoke test
-- `.local/` — local-only artifacts (game copy, Proton prefix, .NET SDK, decompiled classes, logs); excluded via `.git/info/exclude`
+- **架构与排期**：[`docs/TECHNICAL_PLAN.md`](docs/TECHNICAL_PLAN.md)
+- **联机玩法/UX 调研**：[`docs/COOP_UX_RESEARCH.md`](docs/COOP_UX_RESEARCH.md)
+- **PoC 交接（早期调研/验证记录）**：[`HANDOFF.md`](HANDOFF.md)
+
+## 工程结构
+
+- `src/DitdFramework/` — 轻量 mod 引擎底座：安全 Patch 注册、事件总线、SafeGameApi、存档/解锁隔离与合规拦截、DevBridge
+- `src/DitdCoop.Protocol/` — 纯 .NET 协议层（消息 DTO、帧编解码、版本常量）
+- `src/DitdCoop.Core/` — 纯 .NET 规则层（CoopSession 状态机、EnemyLedger、回合屏障、倒地/复活/匀血、赠骰/药水支援规则；无 Unity 依赖）
+- `src/DitdCoop.Transport.Lan/` — LAN TCP 传输（长度帧 + 心跳/自动重连）
+- `src/DitdCoop.GameAdapter/` — MelonLoader/Harmony 游戏适配、联机 HUD（IMGUI）
+- `src/Probe/` — 早期 PoC 探针 mod（DevBridge 控制服务）
+- `tests/DitdCoop.Tests/` — 零 NuGet 依赖的自定义测试运行器（纯逻辑 + 内存双端仿真）
+- `scripts/` — Proton 双实例启动/停止脚本与 E2E 验证脚本
+
+## 构建与测试
+
+```bash
+export DOTNET_ROOT="$PWD/.local/tools/dotnet"
+export PATH="$DOTNET_ROOT:$PATH"
+dotnet build DitdMods.sln -c Release
+dotnet run --project tests/DitdCoop.Tests/DitdCoop.Tests.csproj -c Release --no-build
+```
+
+本地游戏副本、Proton prefix、反编译产物与日志都在 `.local/`（已 git ignore，不入库）。
