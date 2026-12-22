@@ -594,9 +594,13 @@ def main():
                              stage_budget(SYNC_TIMEOUT))
         require(int(viewer_ui.get("teammate_board_player_id", 0)) == 1,
                 f"teammate board viewer wrong player: {viewer_ui}")
+        face_ratio = float(viewer_ui.get("teammate_board_face_ratio", 0.0))
+        require(face_ratio >= 0.35,
+                f"teammate board cloned dice face ratio too small: {face_ratio} ui={viewer_ui}")
         log(True, f"teammate board viewer verified: player=P{viewer_ui.get('teammate_board_player_id')} "
                   f"slots={viewer_ui.get('teammate_board_slot_count')} dice={viewer_ui.get('teammate_board_dice_count')} "
-                  f"hand={viewer_ui.get('teammate_board_hand_count')} mode={viewer_ui.get('teammate_board_visual_mode')}")
+                  f"hand={viewer_ui.get('teammate_board_hand_count')} mode={viewer_ui.get('teammate_board_visual_mode')} "
+                  f"face_ratio={face_ratio:.3f}")
         viewer_off = cmd_json("coop_toggle_teammate_board off", port=ports["client"])
         require(viewer_off.get("ok") is True and viewer_off.get("teammate_board_open") is False,
                 f"close teammate board failed: {viewer_off}")

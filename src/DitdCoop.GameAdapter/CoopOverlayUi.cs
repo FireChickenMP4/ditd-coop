@@ -18,6 +18,8 @@ namespace DitdCoop.GameAdapter;
 public sealed class CoopOverlayUi
 {
     private const float BarWidth = 480f;
+    private const float BarHeight = 28f;
+    private const float BarRightMargin = 120f;
     private const float PanelWidth = 420f;
     private const float PanelHeight = 600f;
     private static readonly string[] SelectableCharacters = { "Cinder", "Lisver", "Nera", "Mango" };
@@ -33,6 +35,7 @@ public sealed class CoopOverlayUi
     private string _lastResult = string.Empty;
     private long _lastErrorLogMs;
     private Vector2 _panelScroll;
+    private GUIStyle? _statusLabelStyle;
 
     public CoopOverlayUi(CoopRuntimeController controller)
     {
@@ -51,7 +54,8 @@ public sealed class CoopOverlayUi
                 evt.Use();
             }
 
-            DrawStatusBar();
+            if (ShouldShowStatusBar())
+                DrawStatusBar();
             if (!_controller.NativeHudActive)
             {
                 DrawTeammateHud();
@@ -77,16 +81,39 @@ public sealed class CoopOverlayUi
         _controller.SetOverlayExpanded(expanded);
     }
 
+    private bool ShouldShowStatusBar()
+    {
+        if (_expanded) return true;
+        CoopSession? session = _controller.Session;
+        if (session == null || session.State == CoopSessionState.Disconnected) return true;
+        if (!_controller.NativeHudActive) return true;
+        if (!session.RemoteConnected) return true;
+        if (session.DisconnectedPlayerIds.Count > 0) return true;
+        return false;
+    }
+
     private void DrawStatusBar()
     {
-        float x = Math.Max(8f, Screen.width - BarWidth - 8f);
-        var rect = new Rect(x, 8f, BarWidth, 24f);
+        float rightMargin = Math.Max(BarRightMargin, Screen.height * BarRightMargin / 720f);
+        float x = Math.Max(8f, Screen.width - BarWidth - rightMargin);
+        var rect = new Rect(x, 6f, BarWidth, BarHeight);
         GUI.Box(rect, string.Empty);
         float buttonWidth = 104f;
-        GUI.Label(new Rect(rect.x + 8f, rect.y + 4f, rect.width - buttonWidth - 16f, rect.height - 8f), BuildStatusLine());
+        if (_statusLabelStyle == null)
+        {
+            _statusLabelStyle = new GUIStyle(GUI.skin.label)
+            {
+                alignment = TextAnchor.MiddleLeft,
+                wordWrap = false,
+                clipping = TextClipping.Clip,
+                fontSize = 12,
+                padding = new RectOffset(0, 0, 0, 0),
+            };
+        }
+        GUI.Label(new Rect(rect.x + 8f, rect.y + 3f, rect.width - buttonWidth - 16f, 22f), BuildStatusLine(), _statusLabelStyle);
         string hotkey = _controller.OverlayToggleKey.ToString();
         string buttonText = _expanded ? $"[Hide {hotkey}]" : $"[Co-op {hotkey}]";
-        if (GUI.Button(new Rect(rect.x + rect.width - buttonWidth - 4f, rect.y + 2f, buttonWidth, 20f), buttonText))
+        if (GUI.Button(new Rect(rect.x + rect.width - buttonWidth - 4f, rect.y + 3f, buttonWidth, 22f), buttonText))
             SetExpanded(!_expanded);
     }
 

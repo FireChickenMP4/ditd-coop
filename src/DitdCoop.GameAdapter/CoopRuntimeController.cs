@@ -1255,6 +1255,7 @@ public sealed class CoopRuntimeController
             ["teammate_board_dice_count"] = viewer.DiceCount,
             ["teammate_board_hand_count"] = viewer.HandCount,
             ["teammate_board_visual_mode"] = viewer.VisualMode,
+            ["teammate_board_face_ratio"] = Math.Round(viewer.FaceRatio, 3),
         });
     }
 
@@ -1486,6 +1487,7 @@ public sealed class CoopRuntimeController
             ["teammate_board_sprite_source"] = _nativeHud?.BoardViewer.SpriteResolution ?? "none",
             ["teammate_board_native_dice_count"] = _nativeHud?.BoardViewer.NativeDiceCount ?? 0,
             ["teammate_board_fallback_dice_count"] = _nativeHud?.BoardViewer.FallbackDiceCount ?? 0,
+            ["teammate_board_face_ratio"] = Math.Round(_nativeHud?.BoardViewer.FaceRatio ?? 0f, 3),
             ["scene_name"] = SafeGameApi.GetActiveSceneName(),
         });
     }

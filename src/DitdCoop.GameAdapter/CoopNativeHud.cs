@@ -29,8 +29,10 @@ public sealed class CoopNativeHud : System.IDisposable
     private const float PartyCardWidth = 210f;
     private const float PartyCardHeight = 62f;
     private const float PartyCardGap = 5f;
-    private const float NameplateWidth = 132f;
+    private const float NameplateWidth = 160f;
     private const float NameplateHeight = 22f;
+    private const float NameplateSwapWidth = 36f;
+    private const float NameplateBoardWidth = 44f;
     private const float HotZoneWidth = 142f;
     private const float HotZoneHeight = 176f;
     private const float TopStatusY = -84f;
@@ -1011,18 +1013,11 @@ public sealed class CoopNativeHud : System.IDisposable
             if (footRt != null)
                 footRt.anchoredPosition = new Vector2(footX, footY);
 
-            // 名牌右侧紧凑 [棋盘]/[Board] 按钮（仅战斗显示）
+            // [棋盘]/[Board] 与 [换]/[Swap] 同处名牌底座内，仅战斗显示
             if (widget.BoardButtonRoot != null)
             {
-                RectTransform boardRt = widget.BoardButtonRoot.GetComponent<RectTransform>();
                 bool showBoardBtn = session.State == CoopSessionState.InBattle;
                 widget.BoardButtonRoot.SetActive(showBoardBtn);
-                if (showBoardBtn && boardRt != null)
-                {
-                    float bx = Mathf.Clamp(footX + NameplateWidth / 2f + 22f, 22f, Screen.width / scale - 22f);
-                    float by = Mathf.Clamp(footY - NameplateHeight / 2f, 12f, Screen.height / scale - 12f);
-                    boardRt.anchoredPosition = new Vector2(bx, by);
-                }
                 if (widget.BoardButtonText != null)
                     widget.BoardButtonText.text = CoopHudStrings.BoardButton(_resolvedLang);
             }
@@ -1298,7 +1293,7 @@ public sealed class CoopNativeHud : System.IDisposable
         ApplyOutline(headBlockText, new Color32(14, 20, 30, 245), 0.2f);
         headBlockText.gameObject.SetActive(false);
 
-        // 脚下极简名牌（固定 132x22，背景拉伸但父容器固定宽度）
+        // 脚下统一暖深棕金边名牌（160x22：姓名 + [换] + [棋盘] 同一底座）
         var footRoot = new GameObject($"CoopNameplate_P{playerId}");
         footRoot.transform.SetParent(_worldLayer.transform, false);
         RectTransform footRt = EnsureRect(footRoot);
@@ -1319,11 +1314,12 @@ public sealed class CoopNativeHud : System.IDisposable
         CreateImage("LeftBorder", footRoot.transform, new Vector2(0, 0), new Vector2(0, 1), new Vector2(0f, 0.5f), Vector2.zero, new Vector2(1f, 0f), goldBorder, false);
         CreateImage("RightBorder", footRoot.transform, new Vector2(1, 0), new Vector2(1, 1), new Vector2(1f, 0.5f), Vector2.zero, new Vector2(1f, 0f), goldBorder, false);
 
-        TMP_Text nameText = CreateText("Name", footRoot.transform, new Vector2(0f, 0f), new Vector2(1f, 1f), new Vector2(0f, 0.5f), new Vector2(0f, 0f), new Vector2(-34f, 0f), 10f, new Color(0.98f, 0.93f, 0.82f, 1f), TextAlignmentOptions.MidlineLeft);
+        float nameRightInset = 2f + NameplateBoardWidth + 2f + NameplateSwapWidth + 2f;
+        TMP_Text nameText = CreateText("Name", footRoot.transform, new Vector2(0f, 0f), new Vector2(1f, 1f), new Vector2(0f, 0.5f), new Vector2(0f, 0f), new Vector2(-nameRightInset, 0f), 9.5f, new Color(0.98f, 0.93f, 0.82f, 1f), TextAlignmentOptions.MidlineLeft);
         nameText.rectTransform.anchorMin = Vector2.zero;
         nameText.rectTransform.anchorMax = Vector2.one;
         nameText.rectTransform.offsetMin = new Vector2(4f, 0f);
-        nameText.rectTransform.offsetMax = new Vector2(-32f, 0f);
+        nameText.rectTransform.offsetMax = new Vector2(-nameRightInset, 0f);
 
         var swapGo = new GameObject("SwapButton");
         swapGo.transform.SetParent(footRoot.transform, false);
@@ -1331,10 +1327,10 @@ public sealed class CoopNativeHud : System.IDisposable
         swapRt.anchorMin = new Vector2(1f, 0.5f);
         swapRt.anchorMax = new Vector2(1f, 0.5f);
         swapRt.pivot = new Vector2(1f, 0.5f);
-        swapRt.anchoredPosition = new Vector2(-2f, 0f);
-        swapRt.sizeDelta = new Vector2(30f, 17f);
+        swapRt.anchoredPosition = new Vector2(-(2f + NameplateBoardWidth + 2f), 0f);
+        swapRt.sizeDelta = new Vector2(NameplateSwapWidth, 17f);
         Image swapImg = swapGo.AddComponent<Image>();
-        swapImg.color = new Color(0.26f, 0.2f, 0.14f, 0.95f);
+        swapImg.color = new Color(0.24f, 0.18f, 0.12f, 0.95f);
         swapImg.raycastTarget = true;
         Button swapButton = swapGo.AddComponent<Button>();
         swapButton.targetGraphic = swapImg;
@@ -1378,15 +1374,15 @@ public sealed class CoopNativeHud : System.IDisposable
         downedGo.SetActive(false);
 
         var boardBtnGo = new GameObject($"CoopBoardBtn_P{playerId}");
-        boardBtnGo.transform.SetParent(_worldLayer.transform, false);
+        boardBtnGo.transform.SetParent(footRoot.transform, false);
         RectTransform boardBtnRt = EnsureRect(boardBtnGo);
-        boardBtnRt.anchorMin = new Vector2(0f, 0f);
-        boardBtnRt.anchorMax = new Vector2(0f, 0f);
-        boardBtnRt.pivot = new Vector2(0.5f, 0.5f);
-        boardBtnRt.anchoredPosition = Vector2.zero;
-        boardBtnRt.sizeDelta = new Vector2(42f, 18f);
+        boardBtnRt.anchorMin = new Vector2(1f, 0.5f);
+        boardBtnRt.anchorMax = new Vector2(1f, 0.5f);
+        boardBtnRt.pivot = new Vector2(1f, 0.5f);
+        boardBtnRt.anchoredPosition = new Vector2(-2f, 0f);
+        boardBtnRt.sizeDelta = new Vector2(NameplateBoardWidth, 17f);
         Image boardBtnImg = boardBtnGo.AddComponent<Image>();
-        boardBtnImg.color = new Color(0.16f, 0.12f, 0.09f, 0.9f);
+        boardBtnImg.color = new Color(0.24f, 0.18f, 0.12f, 0.95f);
         boardBtnImg.raycastTarget = true;
         Button boardBtn = boardBtnGo.AddComponent<Button>();
         boardBtn.targetGraphic = boardBtnImg;
@@ -1421,9 +1417,9 @@ public sealed class CoopNativeHud : System.IDisposable
     private void DestroyWorldWidget(WorldWidget widget)
     {
         try { if (widget.HeadRoot != null) UnityEngine.Object.Destroy(widget.HeadRoot); } catch { }
+        // BoardButtonRoot 已作为名牌子物体随 Root 一并销毁
         try { if (widget.Root != null) UnityEngine.Object.Destroy(widget.Root); } catch { }
         try { if (widget.DownedBadge != null) UnityEngine.Object.Destroy(widget.DownedBadge); } catch { }
-        try { if (widget.BoardButtonRoot != null) UnityEngine.Object.Destroy(widget.BoardButtonRoot); } catch { }
     }
 
     private void OnSwapClicked(int playerId)

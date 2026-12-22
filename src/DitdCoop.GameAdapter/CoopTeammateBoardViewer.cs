@@ -21,7 +21,7 @@ public sealed class CoopTeammateBoardViewer : System.IDisposable
 {
     private const float FallbackRootWidth = 380f;
     private const float FallbackRootHeight = 340f;
-    private const float HandAreaWidth = 330f;
+    private const float HandAreaWidth = 360f;
     private const float HandAreaHeight = 52f;
 
     private readonly CoopRuntimeController _controller;
@@ -59,6 +59,10 @@ public sealed class CoopTeammateBoardViewer : System.IDisposable
     private int _handCount;
     private bool _lastGiftSelectable;
     private long _lastBoardStatusEventMs;
+    private float _viewerFaceRatio;
+    private float _sourceFaceBodyRatio;
+    private float _appliedRefPpu = -1f;
+    private bool _diceScaleDiagLogged;
 
     public CoopTeammateBoardViewer(CoopRuntimeController controller, Func<TMP_FontAsset?> fontProvider)
     {
@@ -75,6 +79,7 @@ public sealed class CoopTeammateBoardViewer : System.IDisposable
     public string SpriteResolution => _spriteResolution;
     public int NativeDiceCount => _nativeDiceCount;
     public int FallbackDiceCount => _fallbackDiceCount;
+    public float FaceRatio => _viewerFaceRatio;
 
     public bool ToggleForPlayer(int playerId)
     {
@@ -96,6 +101,18 @@ public sealed class CoopTeammateBoardViewer : System.IDisposable
         return _open;
     }
 
+    private void ResetViewerStats()
+    {
+        _viewerFaceRatio = 0f;
+        _slotCount = 0;
+        _diceCount = 0;
+        _handCount = 0;
+        _nativeDiceCount = 0;
+        _fallbackDiceCount = 0;
+        _visualMode = "fallback_tile";
+        _renderKey = string.Empty;
+    }
+
     public void Close()
     {
         if (!_open)
@@ -104,6 +121,7 @@ public sealed class CoopTeammateBoardViewer : System.IDisposable
             return;
         }
         _open = false;
+        ResetViewerStats();
         try { if (_root != null) _root.gameObject.SetActive(false); } catch { }
         RestoreLocalBoardVisuals();
         CoopDiagnosticsProbe.Record("ui", "teammate_board_toggle", new { open = false, player_id = _playerId });
@@ -317,16 +335,45 @@ public sealed class CoopTeammateBoardViewer : System.IDisposable
             headerRt.anchorMin = new Vector2(0.5f, 1f);
             headerRt.anchorMax = new Vector2(0.5f, 1f);
             headerRt.pivot = new Vector2(0.5f, 1f);
-            headerRt.anchoredPosition = new Vector2(0f, -88f);
-            headerRt.sizeDelta = new Vector2(520f, 24f);
+            headerRt.anchoredPosition = new Vector2(0f, -86f);
+            headerRt.sizeDelta = new Vector2(560f, 28f);
 
-            _titleText = CreateText("Title", headerGo.transform, new Vector2(0f, 0.5f), new Vector2(0f, 0.5f), new Vector2(0f, 0.5f), new Vector2(0f, 0f), 12f, new Color(0.99f, 0.9f, 0.64f, 1f), TextAlignmentOptions.MidlineLeft);
-            _titleText.rectTransform.sizeDelta = new Vector2(390f, 22f);
-            ApplyOutline(_titleText, new Color32(24, 16, 12, 245), 0.22f);
+            Color viewerLabelBg = new Color(0.14f, 0.10f, 0.07f, 0.82f);
+            Color viewerLabelGold = new Color(0.62f, 0.46f, 0.19f, 0.92f);
 
-            _energyText = CreateText("Energy", headerGo.transform, new Vector2(1f, 0.5f), new Vector2(1f, 0.5f), new Vector2(1f, 0.5f), new Vector2(-78f, 0f), 12f, new Color(0.68f, 0.94f, 1f, 1f), TextAlignmentOptions.MidlineRight);
-            _energyText.rectTransform.sizeDelta = new Vector2(60f, 22f);
-            ApplyOutline(_energyText, new Color32(24, 16, 12, 245), 0.22f);
+            var titleBgGo = new GameObject("TitleBg");
+            titleBgGo.transform.SetParent(headerGo.transform, false);
+            RectTransform titleBgRt = EnsureRect(titleBgGo);
+            titleBgRt.anchorMin = new Vector2(0f, 0.5f);
+            titleBgRt.anchorMax = new Vector2(0f, 0.5f);
+            titleBgRt.pivot = new Vector2(0f, 0.5f);
+            titleBgRt.anchoredPosition = Vector2.zero;
+            titleBgRt.sizeDelta = new Vector2(360f, 24f);
+            Image titleBg = titleBgGo.AddComponent<Image>();
+            titleBg.color = viewerLabelBg;
+            titleBg.raycastTarget = false;
+            AddBorder(titleBgGo.transform, viewerLabelGold, 1f);
+            _titleText = CreateText("Title", titleBgGo.transform, Vector2.zero, Vector2.one, new Vector2(0.5f, 0.5f), Vector2.zero, 12f, new Color(0.99f, 0.91f, 0.67f, 1f), TextAlignmentOptions.MidlineLeft);
+            _titleText.rectTransform.offsetMin = new Vector2(8f, 0f);
+            _titleText.rectTransform.offsetMax = new Vector2(-8f, 0f);
+            ApplyOutline(_titleText, new Color32(18, 12, 8, 250), 0.28f);
+
+            var energyBgGo = new GameObject("EnergyBg");
+            energyBgGo.transform.SetParent(headerGo.transform, false);
+            RectTransform energyBgRt = EnsureRect(energyBgGo);
+            energyBgRt.anchorMin = new Vector2(1f, 0.5f);
+            energyBgRt.anchorMax = new Vector2(1f, 0.5f);
+            energyBgRt.pivot = new Vector2(1f, 0.5f);
+            energyBgRt.anchoredPosition = new Vector2(-82f, 0f);
+            energyBgRt.sizeDelta = new Vector2(48f, 24f);
+            Image energyBg = energyBgGo.AddComponent<Image>();
+            energyBg.color = viewerLabelBg;
+            energyBg.raycastTarget = false;
+            AddBorder(energyBgGo.transform, viewerLabelGold, 1f);
+            _energyText = CreateText("Energy", energyBgGo.transform, Vector2.zero, Vector2.one, new Vector2(0.5f, 0.5f), Vector2.zero, 12f, new Color(0.72f, 0.96f, 1f, 1f), TextAlignmentOptions.Center);
+            _energyText.rectTransform.offsetMin = new Vector2(2f, 0f);
+            _energyText.rectTransform.offsetMax = new Vector2(-2f, 0f);
+            ApplyOutline(_energyText, new Color32(18, 12, 8, 250), 0.28f);
 
             var backGo = new GameObject("BackButton");
             backGo.transform.SetParent(headerGo.transform, false);
@@ -335,17 +382,18 @@ public sealed class CoopTeammateBoardViewer : System.IDisposable
             backRt.anchorMax = new Vector2(1f, 0.5f);
             backRt.pivot = new Vector2(1f, 0.5f);
             backRt.anchoredPosition = new Vector2(0f, 0f);
-            backRt.sizeDelta = new Vector2(74f, 22f);
+            backRt.sizeDelta = new Vector2(76f, 24f);
             Image backImg = backGo.AddComponent<Image>();
-            backImg.color = new Color(0.15f, 0.11f, 0.08f, 0.35f);
+            backImg.color = new Color(0.14f, 0.10f, 0.07f, 0.86f);
             backImg.raycastTarget = true;
+            AddBorder(backGo.transform, viewerLabelGold, 1f);
             Button backButton = backGo.AddComponent<Button>();
             backButton.targetGraphic = backImg;
             backButton.onClick.AddListener((UnityEngine.Events.UnityAction)(() => Close()));
-            _backText = CreateText("BackText", backGo.transform, Vector2.zero, Vector2.one, new Vector2(0.5f, 0.5f), Vector2.zero, 10f, new Color(0.96f, 0.88f, 0.68f, 1f), TextAlignmentOptions.Center);
+            _backText = CreateText("BackText", backGo.transform, Vector2.zero, Vector2.one, new Vector2(0.5f, 0.5f), Vector2.zero, 10.5f, new Color(0.99f, 0.91f, 0.69f, 1f), TextAlignmentOptions.Center);
             _backText.rectTransform.offsetMin = Vector2.zero;
             _backText.rectTransform.offsetMax = Vector2.zero;
-            ApplyOutline(_backText, new Color32(24, 16, 12, 245), 0.2f);
+            ApplyOutline(_backText, new Color32(18, 12, 8, 250), 0.28f);
 
             var handGo = new GameObject("TeammateHand");
             handGo.transform.SetParent(_canvasGo.transform, false);
@@ -355,13 +403,26 @@ public sealed class CoopTeammateBoardViewer : System.IDisposable
             _handArea.pivot = new Vector2(1f, 1f);
             _handArea.anchoredPosition = new Vector2(-18f, -142f);
             _handArea.sizeDelta = new Vector2(HandAreaWidth, HandAreaHeight);
-            _handLabel = CreateText("HandLabel", handGo.transform, new Vector2(0f, 0.5f), new Vector2(0f, 0.5f), new Vector2(0f, 0.5f), new Vector2(4f, 0f), 10f, new Color(0.99f, 0.92f, 0.76f, 1f), TextAlignmentOptions.MidlineLeft);
-            _handLabel.rectTransform.sizeDelta = new Vector2(64f, 18f);
-            ApplyOutline(_handLabel, new Color32(18, 12, 10, 240), 0.22f);
+            var handLabelBgGo = new GameObject("HandLabelBg");
+            handLabelBgGo.transform.SetParent(handGo.transform, false);
+            RectTransform handLabelBgRt = EnsureRect(handLabelBgGo);
+            handLabelBgRt.anchorMin = new Vector2(0f, 0.5f);
+            handLabelBgRt.anchorMax = new Vector2(0f, 0.5f);
+            handLabelBgRt.pivot = new Vector2(0f, 0.5f);
+            handLabelBgRt.anchoredPosition = new Vector2(2f, 0f);
+            handLabelBgRt.sizeDelta = new Vector2(84f, 20f);
+            Image handLabelBg = handLabelBgGo.AddComponent<Image>();
+            handLabelBg.color = viewerLabelBg;
+            handLabelBg.raycastTarget = false;
+            AddBorder(handLabelBgGo.transform, viewerLabelGold, 1f);
+            _handLabel = CreateText("HandLabel", handLabelBgGo.transform, Vector2.zero, Vector2.one, new Vector2(0.5f, 0.5f), Vector2.zero, 11f, new Color(0.99f, 0.93f, 0.77f, 1f), TextAlignmentOptions.MidlineLeft);
+            _handLabel.rectTransform.offsetMin = new Vector2(6f, 0f);
+            _handLabel.rectTransform.offsetMax = new Vector2(-6f, 0f);
+            ApplyOutline(_handLabel, new Color32(18, 12, 8, 250), 0.28f);
 
-            _emptyHint = CreateText("Hint", headerGo.transform, new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f), new Vector2(0f, -22f), 10f, new Color(0.6f, 0.96f, 1f, 1f), TextAlignmentOptions.Center);
+            _emptyHint = CreateText("Hint", headerGo.transform, new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f), new Vector2(0f, -22f), 10.5f, new Color(0.7f, 0.98f, 1f, 1f), TextAlignmentOptions.Center);
             _emptyHint.rectTransform.sizeDelta = new Vector2(520f, 18f);
-            ApplyOutline(_emptyHint, new Color32(18, 12, 10, 240), 0.22f);
+            ApplyOutline(_emptyHint, new Color32(18, 12, 10, 245), 0.26f);
             _emptyHint.gameObject.SetActive(false);
 
             _root.gameObject.SetActive(false);
@@ -477,6 +538,9 @@ public sealed class CoopTeammateBoardViewer : System.IDisposable
 
         BattleBoard? localBoard = SafeGameApi.FindBattleBoard();
         GameObject? localVisualSource = FindLocalVisualDiceSourceGo();
+        _viewerFaceRatio = float.MaxValue;
+        _sourceFaceBodyRatio = 0f;
+        SyncViewerScalerFromSource(localVisualSource);
         bool haveTemplate = TryGetLocalSlotTemplate(localBoard, out GameObject? templateGo, out float slotScreenW, out float slotScreenH, out string templateSpriteName);
         if (slotScreenW < 4f) slotScreenW = 54f;
         if (slotScreenH < 4f) slotScreenH = 54f;
@@ -662,8 +726,8 @@ public sealed class CoopTeammateBoardViewer : System.IDisposable
         }
 
         // 队友手牌：原生骰子悬浮在右上角，避免遮盖本地手牌托盘。
-        float spacing = hand.Count <= 0 ? 46f : Mathf.Min(46f, 248f / Math.Max(1, hand.Count));
-        float startX = 68f + spacing * 0.5f;
+        float spacing = hand.Count <= 0 ? 46f : Mathf.Min(46f, 250f / Math.Max(1, hand.Count));
+        float startX = 88f + spacing * 0.5f;
         for (int i = 0; i < hand.Count; i++)
         {
             HandDiceSyncDto h = hand[i];
@@ -715,6 +779,8 @@ public sealed class CoopTeammateBoardViewer : System.IDisposable
             }
         }
 
+        if (_viewerFaceRatio == float.MaxValue || _viewerFaceRatio <= 0f)
+            _viewerFaceRatio = 0f;
         bool expectsDice = _diceCount > 0 || hand.Count > 0;
         _visualMode = (!expectsDice && anyNativeSlot)
             || (anyNativeSlot && _nativeDiceCount > 0 && _fallbackDiceCount == 0)
@@ -729,6 +795,8 @@ public sealed class CoopTeammateBoardViewer : System.IDisposable
             visual_mode = _visualMode,
             sprite_source = _spriteResolution,
             board_visual = status?.BoardVisualName ?? string.Empty,
+            face_ratio = Math.Round(_viewerFaceRatio, 3),
+            source_face_ratio = Math.Round(_sourceFaceBodyRatio, 3),
         });
     }
 
@@ -1265,7 +1333,273 @@ public sealed class CoopTeammateBoardViewer : System.IDisposable
         return null;
     }
 
-    private static GameObject? TryBuildNativeDice(GameObject sourceVisualGo, Transform parent, string compressed, int faceIndex, int faceValue, bool isOnBoard, float targetPx)
+    private static CanvasScaler? FindSourceCanvasScaler(Canvas? sourceCanvas)
+    {
+        try
+        {
+            if (sourceCanvas == null || sourceCanvas.Pointer == IntPtr.Zero) return null;
+            // 优先沿嵌套 Canvas 父链查找真正挂载的 CanvasScaler，避免只取到嵌套 Canvas 本身。
+            Transform? cur = sourceCanvas.transform;
+            for (int depth = 0; depth < 16 && cur != null && cur.Pointer != IntPtr.Zero; depth++)
+            {
+                CanvasScaler? sc = cur.GetComponent<CanvasScaler>();
+                if (sc != null && sc.Pointer != IntPtr.Zero) return sc;
+                cur = cur.parent;
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    private void SyncViewerScalerFromSource(GameObject? sourceVisualGo)
+    {
+        try
+        {
+            if (sourceVisualGo == null || sourceVisualGo.Pointer == IntPtr.Zero) return;
+            Canvas? sourceCanvas = sourceVisualGo.GetComponentInParent<Canvas>();
+            float srcPpu = 100f;
+            string sourceName = "none";
+            bool scalerHit = false;
+            if (sourceCanvas != null && sourceCanvas.Pointer != IntPtr.Zero)
+            {
+                try { sourceName = sourceCanvas.name ?? "canvas"; } catch { }
+                CanvasScaler? srcScaler = FindSourceCanvasScaler(sourceCanvas);
+                if (srcScaler != null)
+                {
+                    scalerHit = true;
+                    try { srcPpu = srcScaler.referencePixelsPerUnit; } catch { srcPpu = 100f; }
+                }
+            }
+            if (srcPpu <= 0.01f) srcPpu = 100f;
+            CanvasScaler? viewerScaler = _canvasGo != null ? _canvasGo.GetComponent<CanvasScaler>() : null;
+            if (viewerScaler != null && Mathf.Abs(_appliedRefPpu - srcPpu) > 0.001f)
+            {
+                viewerScaler.referencePixelsPerUnit = srcPpu;
+                _appliedRefPpu = srcPpu;
+            }
+            VisualDice? srcVd = FindFirstComponent<VisualDice>(sourceVisualGo);
+            DiceFaceMetrics src = MeasureDiceFaceMetrics(srcVd);
+            float srcFaceH = src.TextDigitH > 0.5f ? src.TextDigitH : (src.ContainerH > 0.5f ? src.ContainerH : src.ImageDigitH);
+            _sourceFaceBodyRatio = src.BodyH > 0.5f ? srcFaceH / src.BodyH : 0f;
+            if (!_diceScaleDiagLogged)
+            {
+                _diceScaleDiagLogged = true;
+                MelonLogger.Msg($"[CoopBoardViewer] dice scale sync srcRefPpu={srcPpu} scalerHit={(scalerHit ? 1 : 0)} srcCanvas={sourceName} " +
+                                $"bodyH={src.BodyH:F1} faceH={srcFaceH:F1} ratio={_sourceFaceBodyRatio:F3} detail=[{src.Describe()}]");
+                CoopDiagnosticsProbe.Record("ui", "teammate_board_dice_scale", new
+                {
+                    src_ref_ppu = Math.Round(srcPpu, 3),
+                    src_scaler_hit = scalerHit,
+                    src_canvas = sourceName,
+                    src_body_h = Math.Round(src.BodyH, 2),
+                    src_face_h = Math.Round(srcFaceH, 2),
+                    src_face_ratio = Math.Round(_sourceFaceBodyRatio, 3),
+                });
+            }
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopBoardViewer] SyncViewerScalerFromSource failed: {ex.Message}");
+        }
+    }
+
+    private struct DiceFaceMetrics
+    {
+        public float BodyH;
+        public float ContainerH;
+        public float ImageSelfH;
+        public float TextH;
+        public float TmpH;
+        public bool ImgActive;
+        public bool TxtActive;
+
+        public float TextDigitH => TxtActive ? Mathf.Max(TextH, TmpH) : 0f;
+        public float ImageDigitH => ImgActive ? ImageSelfH : 0f;
+
+        public string Describe()
+        {
+            return $"body={BodyH:F1} container={ContainerH:F1} imgSelf={ImageSelfH:F1}(a={(ImgActive ? 1 : 0)}) " +
+                   $"txt={TextH:F1}(a={(TxtActive ? 1 : 0)}) tmp={TmpH:F1}";
+        }
+    }
+
+    private static float MeasureDicePartHeight(RectTransform? rt)
+    {
+        if (rt == null || rt.Pointer == IntPtr.Zero) return 0f;
+        if (!MeasureScreenRect(rt, out float minX, out float minY, out float maxX, out float maxY)) return 0f;
+        _ = minX; _ = maxX;
+        return Mathf.Max(0f, maxY - minY);
+    }
+
+    private static DiceFaceMetrics MeasureDiceFaceMetrics(VisualDice? vd)
+    {
+        var m = new DiceFaceMetrics();
+        try
+        {
+            if (vd == null || vd.Pointer == IntPtr.Zero) return m;
+            RectTransform? bodyRt = null;
+            try
+            {
+                Image body = vd.diceBodyImage;
+                if (body != null && body.Pointer != IntPtr.Zero && body.transform != null)
+                    bodyRt = body.transform.TryCast<RectTransform>();
+            }
+            catch { }
+            m.BodyH = MeasureDicePartHeight(bodyRt);
+
+            try
+            {
+                RectTransform? containerRt = vd.diceFaceImageRT;
+                m.ContainerH = MeasureDicePartHeight(containerRt);
+            }
+            catch { }
+
+            RectTransform? imageSelfRt = null;
+            try
+            {
+                Image faceImg = vd.diceFaceImage;
+                if (faceImg != null && faceImg.Pointer != IntPtr.Zero && faceImg.transform != null)
+                {
+                    imageSelfRt = faceImg.transform.TryCast<RectTransform>();
+                    m.ImgActive = faceImg.gameObject != null && faceImg.gameObject.activeInHierarchy;
+                }
+            }
+            catch { }
+            m.ImageSelfH = MeasureDicePartHeight(imageSelfRt);
+
+            try
+            {
+                CustomText faceText = vd.diceFaceText;
+                if (faceText != null && faceText.Pointer != IntPtr.Zero)
+                {
+                    RectTransform? trt = faceText.rectTransform;
+                    if (trt == null || trt.Pointer == IntPtr.Zero)
+                    {
+                        GameObject? tgo = faceText.gameObject;
+                        if (tgo != null && tgo.Pointer != IntPtr.Zero) trt = tgo.transform.TryCast<RectTransform>();
+                    }
+                    if (trt != null && trt.Pointer != IntPtr.Zero)
+                    {
+                        m.TxtActive = trt.gameObject != null && trt.gameObject.activeInHierarchy;
+                        m.TextH = MeasureDicePartHeight(trt);
+                    }
+                    GameObject? ctGo = faceText.gameObject;
+                    if (ctGo != null && ctGo.Pointer != IntPtr.Zero)
+                    {
+                        TMP_Text[] tmps = ctGo.GetComponentsInChildren<TMP_Text>(true);
+                        if (tmps != null)
+                        {
+                            for (int i = 0; i < tmps.Length; i++)
+                            {
+                                TMP_Text t = tmps[i];
+                                if (t == null || t.Pointer == IntPtr.Zero) continue;
+                                RectTransform? trt2 = t.transform != null ? t.transform.TryCast<RectTransform>() : null;
+                                m.TmpH = Mathf.Max(m.TmpH, MeasureDicePartHeight(trt2));
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+        catch { }
+        return m;
+    }
+
+    private void CalibrateDiceFaceScale(VisualDice? cloneVd, GameObject? sourceVisualGo)
+    {
+        try
+        {
+            if (cloneVd == null || cloneVd.Pointer == IntPtr.Zero) return;
+            VisualDice? sourceVd = sourceVisualGo != null ? FindFirstComponent<VisualDice>(sourceVisualGo) : null;
+            if (sourceVd == null) return;
+            DiceFaceMetrics src = MeasureDiceFaceMetrics(sourceVd);
+            if (src.BodyH < 0.5f) return;
+
+            float srcImgRatio = src.ImageDigitH / src.BodyH;
+            float srcTextRatio = src.TextDigitH / src.BodyH;
+            DiceFaceMetrics before = MeasureDiceFaceMetrics(cloneVd);
+            float scaleApplied = 1f;
+            string steps = string.Empty;
+
+            if (src.ImageDigitH > 0.5f && src.ImgActive && srcImgRatio >= 0.05f && srcImgRatio <= 1.2f)
+            {
+                float cloneRatio = before.BodyH > 0.5f ? before.ImageDigitH / before.BodyH : 0f;
+                if (cloneRatio > 0.002f && cloneRatio < srcImgRatio * 0.9f)
+                {
+                    float factor = Mathf.Clamp(srcImgRatio / cloneRatio, 1.02f, 5f);
+                    try
+                    {
+                        Image faceImg = cloneVd.diceFaceImage;
+                        RectTransform? rt = faceImg != null && faceImg.Pointer != IntPtr.Zero && faceImg.transform != null
+                            ? faceImg.transform.TryCast<RectTransform>()
+                            : null;
+                        RectTransform? rootRt = cloneVd.transform != null ? cloneVd.transform.TryCast<RectTransform>() : null;
+                        if (rt != null && rt.Pointer != IntPtr.Zero && (rootRt == null || rt != rootRt))
+                        {
+                            rt.localScale = rt.localScale * factor;
+                            steps += $"img*{factor:F2} ";
+                            scaleApplied *= factor;
+                            before = MeasureDiceFaceMetrics(cloneVd);
+                        }
+                    }
+                    catch { }
+                }
+            }
+
+            if (src.TextDigitH > 0.5f && src.TxtActive && srcTextRatio >= 0.05f && srcTextRatio <= 1.2f)
+            {
+                float cloneRatio = before.BodyH > 0.5f ? before.TextDigitH / before.BodyH : 0f;
+                if (cloneRatio > 0.002f && cloneRatio < srcTextRatio * 0.9f)
+                {
+                    float factor = Mathf.Clamp(srcTextRatio / cloneRatio, 1.02f, 5f);
+                    try
+                    {
+                        CustomText ft = cloneVd.diceFaceText;
+                        RectTransform? rt = ft != null && ft.Pointer != IntPtr.Zero ? ft.rectTransform : null;
+                        RectTransform? rootRt = cloneVd.transform != null ? cloneVd.transform.TryCast<RectTransform>() : null;
+                        if (rt != null && rt.Pointer != IntPtr.Zero && (rootRt == null || rt != rootRt))
+                        {
+                            rt.localScale = rt.localScale * factor;
+                            steps += $"txt*{factor:F2} ";
+                            scaleApplied *= factor;
+                        }
+                    }
+                    catch { }
+                }
+            }
+
+            DiceFaceMetrics after = MeasureDiceFaceMetrics(cloneVd);
+            float finalRatio = 0f;
+            if (after.BodyH > 0.5f)
+            {
+                // 与源 VisualDice 的激活分支保持一致，避免克隆残留分支导致统计值偏离实际骰面。
+                if (src.TxtActive && after.TxtActive && after.TextDigitH > 0.5f)
+                    finalRatio = after.TextDigitH / after.BodyH;
+                else if (src.ImgActive && after.ImgActive && after.ImageDigitH > 0.5f)
+                    finalRatio = after.ImageDigitH / after.BodyH;
+                else if (after.TxtActive && after.TextDigitH > 0.5f)
+                    finalRatio = after.TextDigitH / after.BodyH;
+                else if (after.ImgActive && after.ImageDigitH > 0.5f)
+                    finalRatio = after.ImageDigitH / after.BodyH;
+                else if (after.ContainerH > 0.5f)
+                    finalRatio = after.ContainerH / after.BodyH;
+            }
+            if (scaleApplied > 1.001f)
+            {
+                MelonLogger.Msg($"[CoopBoardViewer] dice face calibrated srcRatio(img={srcImgRatio:F3},txt={srcTextRatio:F3}) " +
+                                $"steps={steps.Trim()} before=[{before.Describe()}] after=[{after.Describe()}] ratio={finalRatio:F3}");
+            }
+            if (finalRatio > 0.001f)
+                _viewerFaceRatio = Mathf.Min(_viewerFaceRatio, finalRatio);
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopBoardViewer] CalibrateDiceFaceScale failed: {ex.Message}");
+        }
+    }
+
+    private GameObject? TryBuildNativeDice(GameObject sourceVisualGo, Transform parent, string compressed, int faceIndex, int faceValue, bool isOnBoard, float targetPx)
     {
         if (sourceVisualGo == null || sourceVisualGo.Pointer == IntPtr.Zero) return null;
         if (string.IsNullOrWhiteSpace(compressed)) return null;
@@ -1365,6 +1699,7 @@ public sealed class CoopTeammateBoardViewer : System.IDisposable
                     vd.RefreshFaceValue(active.faces, false);
             }
             catch { }
+            CalibrateDiceFaceScale(vd, sourceVisualGo);
             NormalizeDiceVisualSize(clone, wrapper, targetPx, canvasScale);
             try { UnityEngine.Object.DestroyImmediate(stage); stage = null; } catch { }
             return wrapper;
