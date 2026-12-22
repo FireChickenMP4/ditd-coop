@@ -42,4 +42,11 @@ export WINEDLLOVERRIDES="winhttp=n,b"
 export DITD_INSTANCE_TAG="$TAG"
 export DITD_BRIDGE_PORT="${DITD_BRIDGE_PORT:-17890}"
 
-exec "$PROTON" run "$GAME_DIR/Die in the Dungeon.exe" --melonloader.hideconsole "$@" > "$LOG_FILE" 2>&1
+# 已生成 Il2CppAssemblies 时跳过 MelonLoader RemoteAPI 联网检查，避免启动在 Contacting RemoteAPI 处阻塞；
+# 需要强制重新联网生成时可传入 DITD_ML_ONLINE=1。
+ML_ARGS=(--melonloader.hideconsole)
+if [[ "${DITD_ML_ONLINE:-0}" != "1" && -f "$GAME_DIR/MelonLoader/Il2CppAssemblies/Assembly-CSharp.dll" ]]; then
+    ML_ARGS+=(--melonloader.agfoffline)
+fi
+
+exec "$PROTON" run "$GAME_DIR/Die in the Dungeon.exe" "${ML_ARGS[@]}" "$@" > "$LOG_FILE" 2>&1
