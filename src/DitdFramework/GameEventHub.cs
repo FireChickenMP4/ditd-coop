@@ -5,6 +5,7 @@ using HarmonyLib;
 using Il2Cpp;
 using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using MelonLoader;
+using UnityEngine;
 using UnityEngine.EventSystems;
 
 namespace DitdFramework;
@@ -281,6 +282,89 @@ public sealed class BoardDicePlacingEventArgs : EventArgs
     public bool IsApplyingRemote { get; }
 }
 
+public sealed class MapTileClickEventArgs : EventArgs
+{
+    public MapTileClickEventArgs(VisualMapTile tile, int x, int y, string tileType)
+    {
+        Tile = tile;
+        X = x;
+        Y = y;
+        TileType = tileType;
+        IsApplyingRemote = SyncGuard.IsApplyingRemote;
+    }
+
+    public VisualMapTile Tile { get; }
+    public int X { get; }
+    public int Y { get; }
+    public string TileType { get; }
+    public bool Cancel { get; set; }
+    public bool IsApplyingRemote { get; }
+}
+
+public sealed class MapTileLandedEventArgs : EventArgs
+{
+    public MapTileLandedEventArgs(ActiveMapTile tile, int x, int y, string tileType, bool isBoss, bool isElite)
+    {
+        Tile = tile;
+        X = x;
+        Y = y;
+        TileType = tileType;
+        IsBoss = isBoss;
+        IsElite = isElite;
+        IsApplyingRemote = SyncGuard.IsApplyingRemote;
+    }
+
+    public ActiveMapTile Tile { get; }
+    public int X { get; }
+    public int Y { get; }
+    public string TileType { get; }
+    public bool IsBoss { get; }
+    public bool IsElite { get; }
+    public bool IsApplyingRemote { get; }
+}
+
+public sealed class NodeFinishingEventArgs : EventArgs
+{
+    public NodeFinishingEventArgs(string nodeType, string tileType, int coordX, int coordY)
+    {
+        NodeType = nodeType;
+        TileType = tileType;
+        CoordX = coordX;
+        CoordY = coordY;
+        IsApplyingRemote = SyncGuard.IsApplyingRemote;
+    }
+
+    public string NodeType { get; }
+    public string TileType { get; }
+    public int CoordX { get; }
+    public int CoordY { get; }
+    public bool Cancel { get; set; }
+    public bool IsApplyingRemote { get; }
+}
+
+public sealed class MapAreaFinishingEventArgs : EventArgs
+{
+    public MapAreaFinishingEventArgs()
+    {
+        IsApplyingRemote = SyncGuard.IsApplyingRemote;
+    }
+
+    public bool Cancel { get; set; }
+    public bool IsApplyingRemote { get; }
+}
+
+public sealed class GameStateEnteredEventArgs : EventArgs
+{
+    public GameStateEnteredEventArgs(GameManager.GameState state)
+    {
+        State = state;
+        IsApplyingRemote = SyncGuard.IsApplyingRemote;
+    }
+
+    public GameManager.GameState State { get; }
+    public bool IsApplyingRemote { get; }
+}
+
 /// <summary>
 /// 面向所有 Mod 的强类型游戏事件总线：只暴露安全参数与取消/修改开关，
 /// 任一订阅者抛异常仅记录日志，不拖垮游戏主循环或其他 Mod。
@@ -306,6 +390,16 @@ public static class GameEventHub
     public static event EventHandler<BoardDiceSelectEventArgs>? BoardDiceSelecting;
     public static event EventHandler<BoardSlotCanPlaceEventArgs>? BoardSlotCanPlaceChecking;
     public static event EventHandler<BoardDicePlacingEventArgs>? BoardDicePlacing;
+    public static event EventHandler<MapTileClickEventArgs>? MapTileClicking;
+    public static event EventHandler<MapTileClickEventArgs>? MapTileClicked;
+    public static event EventHandler<MapTileLandedEventArgs>? MapTileLanded;
+    public static event EventHandler<MapAreaFinishingEventArgs>? MapAreaFinishing;
+    public static event EventHandler<NodeFinishingEventArgs>? BattleRewardFinishing;
+    public static event EventHandler<NodeFinishingEventArgs>? ShopFinishing;
+    public static event EventHandler<NodeFinishingEventArgs>? EventFinishing;
+    public static event EventHandler<NodeFinishingEventArgs>? LootFinishing;
+    public static event EventHandler<NodeFinishingEventArgs>? TileActionFinishing;
+    public static event EventHandler<GameStateEnteredEventArgs>? GameStateEntered;
 
     public static void InstallPatches(SafePatchRegistry registry)
     {
@@ -374,6 +468,43 @@ public static class GameEventHub
         TryInstall(registry, "Event.BattleBoard.PlaceDiceOnBoard", typeof(BattleBoard), "PlaceDiceOnBoard",
             new[] { typeof(BoardSlot), typeof(GameObjectDice), typeof(Entity), typeof(BattleBoard.PlaceDiceContext) },
             prefix: nameof(BoardDicePlacingPrefix));
+
+        // Phase 3: 地图选路、节点离场、区域切换与整局状态观测（全部挂在 void 入口，避免拦截协程）
+        TryInstall(registry, "Event.Map.ClickOnMapTile", typeof(Map), "ClickOnMapTile",
+            new[] { typeof(VisualMapTile) }, prefix: nameof(MapTileClickPrefix), postfix: nameof(MapTileClickPostfix));
+
+        TryInstall(registry, "Event.Map.LandOnTile", typeof(Map), "LandOnTile",
+            new[] { typeof(ActiveMapTile) }, postfix: nameof(MapTileLandedPostfix));
+
+        TryInstall(registry, "Event.Map.FinishArea", typeof(Map), "FinishArea",
+            Array.Empty<Type>(), prefix: nameof(MapAreaFinishingPrefix));
+
+        TryInstall(registry, "Event.BattleSystem.EndRewardSelection", typeof(BattleSystem), "EndRewardSelection",
+            Array.Empty<Type>(), prefix: nameof(BattleRewardFinishingPrefix));
+
+        TryInstall(registry, "Event.GameManager.FinishShop", typeof(GameManager), "FinishShop",
+            Array.Empty<Type>(), prefix: nameof(ShopFinishingPrefix));
+
+        TryInstall(registry, "Event.GameManager.FinishEvent", typeof(GameManager), "FinishEvent",
+            Array.Empty<Type>(), prefix: nameof(EventFinishingPrefix));
+
+        TryInstall(registry, "Event.GameManager.FinishLoot", typeof(GameManager), "FinishLoot",
+            Array.Empty<Type>(), prefix: nameof(LootFinishingPrefix));
+
+        TryInstall(registry, "Event.Map.FinishTileAction", typeof(Map), "FinishTileAction",
+            Array.Empty<Type>(), prefix: nameof(TileActionFinishingPrefix));
+
+        TryInstall(registry, "Event.GameManager.OnEnterRunMap", typeof(GameManager), "OnEnterRunMap",
+            Array.Empty<Type>(), postfix: nameof(OnEnterRunMapPostfix));
+
+        TryInstall(registry, "Event.GameManager.OnEnterMapAreaFinish", typeof(GameManager), "OnEnterMapAreaFinish",
+            Array.Empty<Type>(), postfix: nameof(OnEnterMapAreaFinishPostfix));
+
+        TryInstall(registry, "Event.GameManager.OnEnterGameWin", typeof(GameManager), "OnEnterGameWin",
+            Array.Empty<Type>(), postfix: nameof(OnEnterGameWinPostfix));
+
+        TryInstall(registry, "Event.GameManager.OnEnterGameOver", typeof(GameManager), "OnEnterGameOver",
+            Array.Empty<Type>(), postfix: nameof(OnEnterGameOverPostfix));
     }
 
     private static void TryInstall(SafePatchRegistry registry, string id, Type targetType, string methodName, Type[]? paramTypes,
@@ -797,6 +928,218 @@ public static class GameEventHub
         {
             MelonLogger.Warning($"[GameEventHub] BoardDicePlacing raise failed: {ex.Message}");
             return true;
+        }
+    }
+
+    private static bool MapTileClickPrefix(VisualMapTile clickedTile)
+    {
+        try
+        {
+            if (clickedTile == null) return true;
+            ExtractVisualTileInfo(clickedTile, out int x, out int y, out string tileType);
+            var args = new MapTileClickEventArgs(clickedTile, x, y, tileType);
+            Raise(MapTileClicking, clickedTile, args, nameof(MapTileClicking));
+            return !args.Cancel;
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[GameEventHub] MapTileClicking raise failed: {ex.Message}");
+            return true;
+        }
+    }
+
+    private static void MapTileClickPostfix(VisualMapTile clickedTile)
+    {
+        try
+        {
+            if (clickedTile == null) return;
+            ExtractVisualTileInfo(clickedTile, out int x, out int y, out string tileType);
+            Raise(MapTileClicked, clickedTile, new MapTileClickEventArgs(clickedTile, x, y, tileType), nameof(MapTileClicked));
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[GameEventHub] MapTileClicked raise failed: {ex.Message}");
+        }
+    }
+
+    private static void MapTileLandedPostfix(ActiveMapTile activeMapTile)
+    {
+        try
+        {
+            if (activeMapTile == null) return;
+            ExtractActiveTileInfo(activeMapTile, out int x, out int y, out string tileType, out bool isBoss, out bool isElite);
+            Raise(MapTileLanded, activeMapTile, new MapTileLandedEventArgs(activeMapTile, x, y, tileType, isBoss, isElite), nameof(MapTileLanded));
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[GameEventHub] MapTileLanded raise failed: {ex.Message}");
+        }
+    }
+
+    private static bool MapAreaFinishingPrefix()
+    {
+        try
+        {
+            var args = new MapAreaFinishingEventArgs();
+            Raise(MapAreaFinishing, null!, args, nameof(MapAreaFinishing));
+            return !args.Cancel;
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[GameEventHub] MapAreaFinishing raise failed: {ex.Message}");
+            return true;
+        }
+    }
+
+    private static bool BattleRewardFinishingPrefix()
+    {
+        return RaiseNodeFinishing(BattleRewardFinishing, "BattleReward", nameof(BattleRewardFinishing));
+    }
+
+    private static bool ShopFinishingPrefix()
+    {
+        return RaiseNodeFinishing(ShopFinishing, "Shop", nameof(ShopFinishing));
+    }
+
+    private static bool EventFinishingPrefix()
+    {
+        return RaiseNodeFinishing(EventFinishing, "Event", nameof(EventFinishing));
+    }
+
+    private static bool LootFinishingPrefix()
+    {
+        return RaiseNodeFinishing(LootFinishing, "Loot", nameof(LootFinishing));
+    }
+
+    private static bool TileActionFinishingPrefix()
+    {
+        return RaiseNodeFinishing(TileActionFinishing, "TileAction", nameof(TileActionFinishing));
+    }
+
+    private static bool RaiseNodeFinishing(EventHandler<NodeFinishingEventArgs>? handler, string nodeType, string eventName)
+    {
+        try
+        {
+            int x = 0;
+            int y = 0;
+            string tileType = string.Empty;
+            try
+            {
+                Map? map = Map.Instance;
+                if (map != null && map.Pointer != IntPtr.Zero)
+                {
+                    VisualMapTile? tile = map.CurrentPlayerTile;
+                    if (tile != null)
+                    {
+                        ActiveMapTile? active = tile.activeTile;
+                        if (active != null)
+                            ExtractActiveTileInfo(active, out x, out y, out tileType, out _, out _);
+                    }
+                }
+            }
+            catch
+            {
+                // 当前地图尚未初始化时保留空坐标，由适配层按当前地图状态兜底
+            }
+
+            var args = new NodeFinishingEventArgs(nodeType, tileType, x, y);
+            Raise(handler, null!, args, eventName);
+            return !args.Cancel;
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[GameEventHub] {eventName} raise failed: {ex.Message}");
+            return true;
+        }
+    }
+
+    private static void OnEnterRunMapPostfix()
+    {
+        Raise(GameStateEntered, null!, new GameStateEnteredEventArgs(GameManager.GameState.Map), nameof(GameStateEntered));
+    }
+
+    private static void OnEnterMapAreaFinishPostfix()
+    {
+        Raise(GameStateEntered, null!, new GameStateEnteredEventArgs(GameManager.GameState.MapAreaFinish), nameof(GameStateEntered));
+    }
+
+    private static void OnEnterGameWinPostfix()
+    {
+        Raise(GameStateEntered, null!, new GameStateEnteredEventArgs(GameManager.GameState.GameWin), nameof(GameStateEntered));
+    }
+
+    private static void OnEnterGameOverPostfix()
+    {
+        Raise(GameStateEntered, null!, new GameStateEnteredEventArgs(GameManager.GameState.GameOver), nameof(GameStateEntered));
+    }
+
+    private static void ExtractVisualTileInfo(VisualMapTile visualTile, out int x, out int y, out string tileType)
+    {
+        x = 0;
+        y = 0;
+        tileType = "Unknown";
+        try
+        {
+            ActiveMapTile? active = visualTile.activeTile;
+            if (active != null)
+            {
+                ExtractActiveTileInfo(active, out x, out y, out tileType, out _, out _);
+                return;
+            }
+        }
+        catch
+        {
+            // 退回读取 VisualMapTile 自身可访问信息
+        }
+    }
+
+    private static void ExtractActiveTileInfo(
+        ActiveMapTile activeTile,
+        out int x,
+        out int y,
+        out string tileType,
+        out bool isBoss,
+        out bool isElite)
+    {
+        x = 0;
+        y = 0;
+        tileType = "Unknown";
+        isBoss = false;
+        isElite = false;
+        try
+        {
+            Vector2Int coord = activeTile.CoordVector;
+            x = coord.x;
+            y = coord.y;
+        }
+        catch
+        {
+            // 坐标读取失败保留 0,0
+        }
+        try
+        {
+            tileType = activeTile.TileType.ToString();
+        }
+        catch
+        {
+            try { tileType = activeTile.tileType.ToString(); } catch { tileType = "Unknown"; }
+        }
+        try
+        {
+            isElite = activeTile.TileType == MapBaseTileData.Type.EliteBattle;
+        }
+        catch
+        {
+            isElite = string.Equals(tileType, "EliteBattle", StringComparison.OrdinalIgnoreCase);
+        }
+        try
+        {
+            if (activeTile.IsBattleBoss(out _) || activeTile.IsEliteBattleBoss(out _))
+                isBoss = true;
+        }
+        catch
+        {
+            // 非战斗格或接口不可用时保留 false
         }
     }
 

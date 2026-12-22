@@ -45,6 +45,39 @@ public sealed record LocalPotionSummary(
     bool CanTargetTeammate,
     string RejectReason);
 
+public sealed record MapTileSummary(
+    int X,
+    int Y,
+    string TileType,
+    bool IsBoss,
+    bool IsElite,
+    bool IsRequired,
+    List<(int X, int Y)>? NextCoords = null);
+
+public sealed record MapStatusSnapshot(
+    string GameState,
+    string MapState,
+    int AreaIndex,
+    string AreaTitle,
+    int CurrentX,
+    int CurrentY,
+    string CurrentTileType,
+    bool WaitingToChooseNextPath,
+    List<MapTileSummary> NextSelectableTiles,
+    List<MapTileSummary> AllTiles,
+    Dictionary<string, int> TileCounts);
+
+public sealed record RunProgressInfo(
+    string GameState,
+    string MapState,
+    int AreaIndex,
+    string AreaTitle,
+    string Character,
+    int BattlesWon,
+    int Gold,
+    int Hp,
+    int MaxHp);
+
 /// <summary>
 /// 面向所有 Mod 的安全游戏读写封装：统一做空值与异常保护，
 /// 规避 IL2CPP 协程/引用参数与直接读取 ref 属性的踩坑路径。
@@ -680,6 +713,27 @@ public static class SafeGameApi
         }
     }
 
+    /// <summary>将已死亡敌人从 BattleInfo 活跃列表移除并释放敌方站位，避免下一场战斗无空位生成敌人。</summary>
+    public static bool RemoveEnemyFromBattle(BattleSystem? bs, Enemy? enemy)
+    {
+        if (bs == null || enemy == null) return false;
+        try
+        {
+            using (SyncGuard.ApplyingRemote())
+            {
+                BattleInfo? info = bs.battleInfo;
+                if (info == null) return false;
+                info.RemoveEnemyFromBattle(enemy);
+                return true;
+            }
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[SafeGameApi] RemoveEnemyFromBattle failed: {ex.Message}");
+            return false;
+        }
+    }
+
     public static bool KillEnemyAuthoritatively(Enemy? enemy)
     {
         if (enemy == null) return false;
@@ -700,6 +754,18 @@ public static class SafeGameApi
         }
     }
 
+    public static PlayerSkinData.Name GetDefaultSkinForCharacter(Player.CharacterName character)
+    {
+        return character switch
+        {
+            Player.CharacterName.Cinder => PlayerSkinData.Name.CinderDefault,
+            Player.CharacterName.Lisver => PlayerSkinData.Name.LisverDefault,
+            Player.CharacterName.Nera => PlayerSkinData.Name.NeraDefault,
+            Player.CharacterName.Mango => PlayerSkinData.Name.MangoDefault,
+            _ => PlayerSkinData.Name.CinderDefault,
+        };
+    }
+
     public static bool StartRunProgrammatically(Player.CharacterName character, Difficulty.Level difficulty, bool skipTransition = true)
     {
         try
@@ -709,7 +775,7 @@ public static class SafeGameApi
             var relics = new Il2CppCollections.List<RelicData.Title>();
             var newRunData = new RunInfo.NewRunData(
                 character,
-                PlayerSkinData.Name.CinderDefault,
+                GetDefaultSkinForCharacter(character),
                 Companion.Name.None,
                 relics,
                 difficulty,
@@ -722,6 +788,632 @@ public static class SafeGameApi
             MelonLogger.Warning($"[SafeGameApi] StartRunProgrammatically failed: {ex.Message}");
             return false;
         }
+    }
+
+    // ---------------------------------------------------------------------
+    // Phase 3: 地图查询、正常节点收尾与 Run 进度读取（全部主线程安全访问）
+    // ---------------------------------------------------------------------
+
+    public static Map? FindMap()
+    {
+        try
+        {
+            Map? instance = Map.Instance;
+            if (instance != null && instance.Pointer != IntPtr.Zero && instance.gameObject != null)
+                return instance;
+            Map? found = UnityEngine.Object.FindObjectOfType<Map>();
+            if (found != null && found.Pointer != IntPtr.Zero && found.gameObject != null)
+                return found;
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[SafeGameApi] FindMap failed: {ex.Message}");
+        }
+        return null;
+    }
+
+    public static MapStatusSnapshot ReadMapStatus()
+    {
+        string gameState = string.Empty;
+        try
+        {
+            GameManager? gm = GameManager.Instance;
+            if (gm != null) gameState = gm.GetCurrentGameState().ToString();
+        }
+        catch { }
+
+        Map? map = FindMap();
+        string mapState = "None";
+        if (map != null)
+        {
+            try { mapState = map.CurrentMapState.ToString(); }
+            catch { mapState = "Unknown"; }
+        }
+
+        (int areaIndex, string areaTitle) = ReadAreaInfo(map);
+        bool waitingToChooseNextPath = false;
+        if (map != null)
+        {
+            try { waitingToChooseNextPath = map.WaitingToChooseNextPath; } catch { }
+        }
+        int currentX = 0;
+        int currentY = 0;
+        string currentTileType = string.Empty;
+        if (map != null)
+        {
+            try
+            {
+                VisualMapTile? current = map.CurrentPlayerTile;
+                ActiveMapTile? active = current?.activeTile;
+                if (active != null)
+                {
+                    Vector2Int coord = active.CoordVector;
+                    currentX = coord.x;
+                    currentY = coord.y;
+                    try { currentTileType = active.TileType.ToString(); } catch { }
+                }
+            }
+            catch { }
+        }
+
+        var nextTiles = new List<MapTileSummary>();
+        var seen = new HashSet<(int X, int Y)>();
+        if (map != null)
+        {
+            try
+            {
+                Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppReferenceArray<VisualMapTile>? targets = map.CurrentMoveTargetTiles();
+                if (targets != null)
+                {
+                    for (int i = 0; i < targets.Length; i++)
+                    {
+                        AppendMapTileSummary(nextTiles, seen, targets[i]);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                MelonLogger.Warning($"[SafeGameApi] CurrentMoveTargetTiles failed: {ex.Message}");
+            }
+
+            if (nextTiles.Count == 0)
+            {
+                try
+                {
+                    Il2CppCollections.List<VisualMapTile>? all = map.allVisualTiles;
+                    if (all != null)
+                    {
+                        for (int i = 0; i < all.Count; i++)
+                        {
+                            VisualMapTile? visual = all[i];
+                            if (visual == null) continue;
+                            bool isTarget = false;
+                            try { isTarget = map.IsThisTileCurrentMoveTarget(visual); } catch { }
+                            if (isTarget) AppendMapTileSummary(nextTiles, seen, visual);
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    MelonLogger.Warning($"[SafeGameApi] scan move targets failed: {ex.Message}");
+                }
+            }
+        }
+
+        var tileCounts = new Dictionary<string, int>();
+        var allTiles = new List<MapTileSummary>();
+        var seenAll = new HashSet<(int X, int Y)>();
+        if (map != null)
+        {
+            try
+            {
+                Il2CppCollections.List<VisualMapTile>? all = map.allVisualTiles;
+                if (all != null)
+                {
+                    for (int i = 0; i < all.Count; i++)
+                    {
+                        VisualMapTile? visual = all[i];
+                        ActiveMapTile? active = visual?.activeTile;
+                        if (active == null) continue;
+                        string type;
+                        try { type = active.TileType.ToString(); } catch { type = "Unknown"; }
+                        tileCounts[type] = tileCounts.TryGetValue(type, out int count) ? count + 1 : 1;
+                        AppendMapTileSummary(allTiles, seenAll, visual);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                MelonLogger.Warning($"[SafeGameApi] count map tile types failed: {ex.Message}");
+            }
+        }
+
+        return new MapStatusSnapshot(
+            gameState,
+            mapState,
+            areaIndex,
+            areaTitle,
+            currentX,
+            currentY,
+            currentTileType,
+            waitingToChooseNextPath,
+            nextTiles,
+            allTiles,
+            tileCounts);
+    }
+
+    public static bool TryClickMapTileByCoord(int x, int y, out string tileType, out string error)
+    {
+        tileType = "Unknown";
+        error = string.Empty;
+        try
+        {
+            Map? map = FindMap();
+            if (map == null) { error = "map_missing"; return false; }
+
+            string mapState = map.CurrentMapState.ToString();
+            bool selectableState = string.Equals(mapState, "SelectTile", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(mapState, "MovePlayer", StringComparison.OrdinalIgnoreCase)
+                || map.WaitingToChooseNextPath;
+            if (!selectableState)
+            {
+                error = $"map_not_select_tile:{mapState}";
+                return false;
+            }
+
+            VisualMapTile? target = null;
+            Il2CppCollections.List<VisualMapTile>? all = map.allVisualTiles;
+            if (all != null)
+            {
+                for (int i = 0; i < all.Count; i++)
+                {
+                    VisualMapTile? visual = all[i];
+                    ActiveMapTile? active = visual?.activeTile;
+                    if (active == null) continue;
+                    try
+                    {
+                        Vector2Int coord = active.CoordVector;
+                        if (coord.x == x && coord.y == y)
+                        {
+                            target = visual;
+                            try { tileType = active.TileType.ToString(); } catch { }
+                            break;
+                        }
+                    }
+                    catch { }
+                }
+            }
+            if (target == null) { error = "tile_not_found"; return false; }
+
+            bool selectable = false;
+            try { selectable = map.IsThisTileCurrentMoveTarget(target); } catch { selectable = false; }
+            if (!selectable)
+            {
+                try { selectable = target.isClickable; } catch { selectable = false; }
+            }
+            if (!selectable) { error = "tile_not_selectable"; return false; }
+
+            map.ClickOnMapTile(target);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = $"click_map_tile_exception:{ex.Message}";
+            MelonLogger.Warning($"[SafeGameApi] TryClickMapTileByCoord failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    public static bool TryFinishCurrentBattleReward(out string error)
+    {
+        error = string.Empty;
+        try
+        {
+            BattleSystem? bs = FindBattleSystem();
+            if (bs == null) { error = "battle_system_missing"; return false; }
+            BattleSystem.TurnState state = bs.CurrentTurnState;
+            // 仅在 SelectReward 奖励选择态推进；DefeatedAllEnemies/WinBattle 阶段原生流程尚未展开，
+            // 提前调用 RewardsUI.EndRewards 会打断战斗收尾并引发异常重开。
+            if (state == BattleSystem.TurnState.SelectReward)
+            {
+                // 优先驱动原生奖励选择/骰子选择器，让游戏正常触发 BattleSystem.EndRewardSelection 屏障点
+                DiceSelector? diceSelector = UnityEngine.Object.FindObjectOfType<DiceSelector>();
+                if (diceSelector != null && diceSelector.Pointer != IntPtr.Zero && diceSelector.gameObject != null
+                    && diceSelector.gameObject.activeInHierarchy)
+                {
+                    bool canPress = false;
+                    try { canPress = diceSelector.CanPressDice; } catch { }
+                    Il2CppCollections.List<ObtainableDice>? obtainable = null;
+                    try { obtainable = diceSelector.currentObtainableDices; } catch { }
+                    if (canPress && obtainable != null && obtainable.Count > 0)
+                    {
+                        ObtainableDice? first = obtainable[0];
+                        if (first != null && first.Pointer != IntPtr.Zero)
+                        {
+                            diceSelector.PressObtainableDice(first);
+                            return true;
+                        }
+                    }
+                    bool isShown = false;
+                    try { isShown = diceSelector.isShown; } catch { }
+                    if (isShown)
+                    {
+                        diceSelector.Complete(true);
+                        return true;
+                    }
+                }
+
+                RewardsUI? rewards = UnityEngine.Object.FindObjectOfType<RewardsUI>();
+                if (rewards != null && rewards.Pointer != IntPtr.Zero && rewards.gameObject != null)
+                {
+                    rewards.EndRewards();
+                    return true;
+                }
+                bs.EndRewardSelection();
+                return true;
+            }
+            error = $"not_in_battle_reward_state:{state}";
+            return false;
+        }
+        catch (Exception ex)
+        {
+            error = $"finish_battle_reward_exception:{ex.Message}";
+            MelonLogger.Warning($"[SafeGameApi] TryFinishCurrentBattleReward failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    public static bool ReplayNodeFinish(string nodeType, out string error)
+    {
+        error = string.Empty;
+        try
+        {
+            switch (nodeType)
+            {
+                case "BattleReward":
+                {
+                    BattleSystem? bs = FindBattleSystem();
+                    if (bs == null) { error = "battle_system_missing"; return false; }
+                    bs.EndRewardSelection();
+                    return true;
+                }
+                case "Shop":
+                {
+                    GameManager? gm = GameManager.Instance;
+                    if (gm == null) { error = "game_manager_missing"; return false; }
+                    gm.FinishShop();
+                    return true;
+                }
+                case "Event":
+                {
+                    GameManager? gm = GameManager.Instance;
+                    if (gm == null) { error = "game_manager_missing"; return false; }
+                    gm.FinishEvent();
+                    return true;
+                }
+                case "Loot":
+                case "Improve":
+                case "Discard":
+                case "Rest":
+                case "Alchemy":
+                case "Dungeon":
+                {
+                    GameManager? gm = GameManager.Instance;
+                    if (gm == null) { error = "game_manager_missing"; return false; }
+                    gm.FinishLoot();
+                    return true;
+                }
+                case "TileAction":
+                {
+                    Map? map = FindMap();
+                    if (map == null) { error = "map_missing"; return false; }
+                    map.FinishTileAction();
+                    return true;
+                }
+                case "AreaFinish":
+                {
+                    Map? map = FindMap();
+                    if (map == null) { error = "map_missing"; return false; }
+                    map.FinishArea();
+                    return true;
+                }
+                default:
+                    error = $"unknown_node_type:{nodeType}";
+                    return false;
+            }
+        }
+        catch (Exception ex)
+        {
+            error = $"replay_node_finish_exception:{ex.Message}";
+            MelonLogger.Warning($"[SafeGameApi] ReplayNodeFinish({nodeType}) failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    public static bool TryFinishCurrentShop(out string error)
+    {
+        error = string.Empty;
+        try
+        {
+            // 直接走 GameManager.FinishShop 原生收尾入口，与 Shop 节点屏障及 ReplayNodeFinish 保持同一路径
+            GameManager? gm = GameManager.Instance;
+            if (gm != null)
+            {
+                gm.FinishShop();
+                return true;
+            }
+            ShopController? shop = UnityEngine.Object.FindObjectOfType<ShopController>();
+            if (shop != null && shop.Pointer != IntPtr.Zero && shop.gameObject != null)
+            {
+                shop.EndsShop();
+                return true;
+            }
+            error = "shop_controller_missing";
+            return false;
+        }
+        catch (Exception ex)
+        {
+            error = $"finish_shop_exception:{ex.Message}";
+            MelonLogger.Warning($"[SafeGameApi] TryFinishCurrentShop failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    public static bool TryFinishCurrentEvent(int optionIndex, out string error)
+    {
+        return TryFinishCurrentEvent(optionIndex, out error, out _);
+    }
+
+    public static bool TryFinishCurrentEvent(int optionIndex, out string error, out bool continuing)
+    {
+        error = string.Empty;
+        continuing = false;
+        try
+        {
+            EventsUI? ui = UnityEngine.Object.FindObjectOfType<EventsUI>();
+            if (ui != null && ui.Pointer != IntPtr.Zero && ui.gameObject != null && ui.IsOpen)
+            {
+                Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppReferenceArray<EventOptionUI>? options = ui.ActiveEventOptions;
+                if (options != null && options.Length > 0)
+                {
+                    int index = optionIndex >= 0 && optionIndex < options.Length ? optionIndex : 0;
+                    EventOptionUI? option = options[index];
+                    if (option != null && option.Pointer != IntPtr.Zero)
+                    {
+                        // 需要投骰交互的事件（如 Bridge 事件）无法由单次按钮点击推进，
+                        // 直接走原生 FinishEvent 入口以便命中 Coop 节点屏障并保持双端一致。
+                        bool shouldRoll = false;
+                        try { shouldRoll = option.ShouldRollDice; } catch { shouldRoll = false; }
+                        if (shouldRoll)
+                        {
+                            GameManager? gmEvent = GameManager.Instance;
+                            if (gmEvent != null)
+                            {
+                                gmEvent.FinishEvent();
+                                continuing = true;
+                                return true;
+                            }
+                        }
+                        // 已进入结果页时优先点继续，进入下一步事件文本或收尾
+                        bool pressedContinue = false;
+                        try { pressedContinue = option.PressedContinue; } catch { }
+                        if (pressedContinue)
+                        {
+                            option.OnClickContinueButtonEvent();
+                            continuing = true;
+                            return true;
+                        }
+                        option.OnClickEvent();
+                        continuing = true;
+                        return true;
+                    }
+                }
+            }
+
+            EventController? controller = UnityEngine.Object.FindObjectOfType<EventController>();
+            if (controller != null && controller.Pointer != IntPtr.Zero)
+            {
+                controller.FinishEvent();
+                return true;
+            }
+
+            GameManager? gm = GameManager.Instance;
+            if (gm != null)
+            {
+                gm.FinishEvent();
+                return true;
+            }
+
+            error = "event_ui_missing";
+            return false;
+        }
+        catch (Exception ex)
+        {
+            error = $"finish_event_exception:{ex.Message}";
+            MelonLogger.Warning($"[SafeGameApi] TryFinishCurrentEvent failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    public static bool TryFinishCurrentArea(out string error)
+    {
+        error = string.Empty;
+        try
+        {
+            Map? map = FindMap();
+            if (map == null) { error = "map_missing"; return false; }
+            map.FinishArea();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = $"finish_area_exception:{ex.Message}";
+            MelonLogger.Warning($"[SafeGameApi] TryFinishCurrentArea failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    public static bool TryFinishCurrentLoot(out string error)
+    {
+        error = string.Empty;
+        try
+        {
+            RewardsUI? rewards = UnityEngine.Object.FindObjectOfType<RewardsUI>();
+            if (rewards != null && rewards.Pointer != IntPtr.Zero && rewards.gameObject != null)
+            {
+                bool canSkip = false;
+                try { canSkip = rewards.canSkipRewards || rewards.canPressSkipButton; } catch { }
+                if (canSkip)
+                {
+                    rewards.EditorOnPressSkip();
+                    return true;
+                }
+                rewards.EndRewards();
+                return true;
+            }
+
+            GameManager? gm = GameManager.Instance;
+            if (gm != null)
+            {
+                if (gm.GetCurrentGameState() == GameManager.GameState.LootFloor)
+                {
+                    gm.FinishLoot();
+                    return true;
+                }
+                Map? map = FindMap();
+                if (map != null)
+                {
+                    map.FinishTileAction();
+                    return true;
+                }
+            }
+            error = "loot_ui_missing";
+            return false;
+        }
+        catch (Exception ex)
+        {
+            error = $"finish_loot_exception:{ex.Message}";
+            MelonLogger.Warning($"[SafeGameApi] TryFinishCurrentLoot failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    public static RunProgressInfo ReadRunProgress()
+    {
+        string gameState = string.Empty;
+        try
+        {
+            GameManager? gm = GameManager.Instance;
+            if (gm != null) gameState = gm.GetCurrentGameState().ToString();
+        }
+        catch { }
+
+        Map? map = FindMap();
+        string mapState = "None";
+        if (map != null)
+        {
+            try { mapState = map.CurrentMapState.ToString(); }
+            catch { mapState = "Unknown"; }
+        }
+        (int areaIndex, string areaTitle) = ReadAreaInfo(map);
+
+        string character = string.Empty;
+        int battlesWon = 0;
+        int gold = 0;
+        try
+        {
+            CurrentRunData? run = RunInfo.CurrentRun;
+            if (run != null)
+            {
+                try { character = run.playerName.ToString(); } catch { }
+                try { gold = run.currencyAmount; } catch { }
+                try { battlesWon = run.Stats != null ? run.Stats.BattlesWon : 0; } catch { }
+            }
+        }
+        catch { }
+
+        (int hp, int maxHp, int _) = GetPlayerHealth(FindBattleSystem());
+        return new RunProgressInfo(gameState, mapState, areaIndex, areaTitle, character, battlesWon, gold, hp, maxHp);
+    }
+
+    private static (int Index, string Title) ReadAreaInfo(Map? map)
+    {
+        int areaIndex = 0;
+        string areaTitle = string.Empty;
+        try
+        {
+            RunInfo.MapAreas? areas = RunInfo.CurrentRun?.Areas;
+            if (areas != null)
+            {
+                // 优先使用 Position 枚举值（Area1=1、Area2=2），避免列表下标 0 与展示区域号错位
+                try { areaIndex = (int)areas.CurrentAreaPosition; }
+                catch { areaIndex = 0; }
+                if (areaIndex <= 0)
+                {
+                    try { areaIndex = areas.CurrentAreaPositionIndex; }
+                    catch { areaIndex = 0; }
+                }
+                try
+                {
+                    MapAreaData? current = areas.CurrentMapArea;
+                    if (current != null) areaTitle = current.title.ToString();
+                }
+                catch { }
+            }
+        }
+        catch { }
+        if (string.IsNullOrEmpty(areaTitle) && map != null)
+        {
+            try
+            {
+                MapAreaData? area = map.CurrentAreaData;
+                if (area != null) areaTitle = area.title.ToString();
+            }
+            catch { }
+        }
+        if (string.IsNullOrEmpty(areaTitle)) areaTitle = "Unknown";
+        return (areaIndex, areaTitle);
+    }
+
+    private static void AppendMapTileSummary(
+        List<MapTileSummary> result,
+        HashSet<(int X, int Y)> seen,
+        VisualMapTile? visual)
+    {
+        if (visual == null) return;
+        ActiveMapTile? active = visual.activeTile;
+        if (active == null) return;
+        try
+        {
+            Vector2Int coord = active.CoordVector;
+            if (!seen.Add((coord.x, coord.y))) return;
+            string type = "Unknown";
+            try { type = active.TileType.ToString(); } catch { }
+            bool isBoss = false;
+            try { isBoss = active.IsBattleBoss(out _) || active.IsEliteBattleBoss(out _); } catch { }
+            bool isElite = false;
+            try { isElite = active.TileType == MapBaseTileData.Type.EliteBattle; }
+            catch { isElite = string.Equals(type, "EliteBattle", StringComparison.OrdinalIgnoreCase); }
+            bool isRequired = false;
+            try { isRequired = active.IsRequired; } catch { }
+            List<(int X, int Y)>? nextCoords = null;
+            try
+            {
+                Il2CppCollections.List<Vector2Int>? rawNext = active.NextTilesCoords;
+                if (rawNext != null)
+                {
+                    nextCoords = new List<(int X, int Y)>();
+                    for (int i = 0; i < rawNext.Count; i++)
+                    {
+                        Vector2Int nc = rawNext[i];
+                        nextCoords.Add((nc.x, nc.y));
+                    }
+                }
+            }
+            catch { }
+            result.Add(new MapTileSummary(coord.x, coord.y, type, isBoss, isElite, isRequired, nextCoords));
+        }
+        catch { }
     }
 
     public static int GetAvailableCharacterCount()

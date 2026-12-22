@@ -25,10 +25,15 @@ public sealed class CoopRuntimeController
     private ITransport? _transport;
     private CoopSession? _session;
     private CoopBattleAdapter? _battleAdapter;
+    private CoopRunAdapter? _runAdapter;
     private string _role = "offline";
     private int _boundPort;
     private string? _lastError;
     private long _lastStatusPushMs;
+
+    public UnityEngine.KeyCode OverlayToggleKey { get; set; } = UnityEngine.KeyCode.F9;
+    public bool OverlayExpanded { get; private set; }
+    public void SetOverlayExpanded(bool expanded) => OverlayExpanded = expanded;
 
     public CoopRuntimeController()
     {
@@ -53,17 +58,25 @@ public sealed class CoopRuntimeController
         CommandBridgeRegistry.Register("coop_give_potion", args => SafeCommand(() => GivePotionCommand(args)));
         CommandBridgeRegistry.Register("coop_test_compliance", _ => SafeCommand(TestComplianceCommand));
         CommandBridgeRegistry.Register("coop_trigger_save", _ => SafeCommand(TriggerSaveCommand));
+        CommandBridgeRegistry.Register("coop_select_char", args => SafeCommand(() => SelectCharCommand(args)));
+        CommandBridgeRegistry.Register("coop_map_status", _ => SafeCommand(MapStatusCommand));
+        CommandBridgeRegistry.Register("coop_map_move", args => SafeCommand(() => MapMoveCommand(args)));
+        CommandBridgeRegistry.Register("coop_node_finish", args => SafeCommand(() => NodeFinishCommand(args)));
+        CommandBridgeRegistry.Register("coop_run_status", _ => SafeCommand(RunStatusCommand));
     }
 
     public CoopSession? Session => _session;
     public CoopBattleAdapter? BattleAdapter => _battleAdapter;
+    public CoopRunAdapter? RunAdapter => _runAdapter;
 
     public void OnUpdate()
     {
         try
         {
             _session?.Tick();
+            _runAdapter?.ProcessDeferredActions();
             _battleAdapter?.ProcessDeferredActions();
+            _runAdapter?.Update();
             _battleAdapter?.UpdateWatchdog();
             TryPushLocalStatusThrottled();
         }
@@ -118,17 +131,20 @@ public sealed class CoopRuntimeController
         LanTcpTransport? transport = null;
         CoopSession? session = null;
         CoopBattleAdapter? adapter = null;
+        CoopRunAdapter? runAdapter = null;
         try
         {
             transport = LanTcpTransport.CreateHost(IPAddress.Any, port);
             session = new CoopSession(transport, isHost: true, localPlayerName: "Host");
             adapter = new CoopBattleAdapter(session);
+            runAdapter = new CoopRunAdapter(session, adapter);
             session.LogMessage += OnSessionLog;
             session.StartAsync().GetAwaiter().GetResult();
         }
         catch
         {
             if (session != null) session.LogMessage -= OnSessionLog;
+            runAdapter?.Dispose();
             adapter?.Dispose();
             if (session != null)
             {
@@ -141,6 +157,7 @@ public sealed class CoopRuntimeController
         _transport = transport;
         _session = session;
         _battleAdapter = adapter;
+        _runAdapter = runAdapter;
         _role = "host";
         _boundPort = transport.BoundPort;
         _lastError = null;
@@ -171,11 +188,13 @@ public sealed class CoopRuntimeController
         LanTcpTransport transport = LanTcpTransport.CreateClient(targetHost, port);
         var session = new CoopSession(transport, isHost: false, localPlayerName: "Client");
         var adapter = new CoopBattleAdapter(session);
+        var runAdapter = new CoopRunAdapter(session, adapter);
         session.LogMessage += OnSessionLog;
 
         _transport = transport;
         _session = session;
         _battleAdapter = adapter;
+        _runAdapter = runAdapter;
         _role = "client";
         _boundPort = 0;
         _lastError = null;
@@ -331,7 +350,28 @@ public sealed class CoopRuntimeController
 
     public void ForceUnlockLocalBarriers(string reason)
     {
+        _runAdapter?.ForceUnlockLocalBarriers(reason);
         _battleAdapter?.ForceUnlockLocalBarriers(reason);
+    }
+
+    public bool SelectCharacter(string characterName)
+    {
+        CoopSession? session = _session;
+        if (session == null) return false;
+        return session.UpdateLocalLobbyProfile(characterName, null, null);
+    }
+
+    public bool SetLobbyDifficulty(string difficulty)
+    {
+        CoopSession? session = _session;
+        if (session == null || !session.IsHost) return false;
+        return session.UpdateLocalLobbyProfile(null, null, difficulty);
+    }
+
+    public void BackToLobby()
+    {
+        _runAdapter?.ProcessDeferredActions();
+        _session?.RequestResync("back_to_lobby");
     }
 
     public string GetStatusJson()
@@ -487,6 +527,7 @@ public sealed class CoopRuntimeController
             ["local_player_block"] = localDowned ? 0 : localBlock,
         };
 
+        AppendRunStatusFields(payload, session, adapter);
         AppendSupportAndDiagnosticStatus(payload, adapter, session);
         return Json(payload);
     }
@@ -610,6 +651,283 @@ public sealed class CoopRuntimeController
         payload["unlocked_characters"] = unlockedCharacters;
         payload["unlockables_verified"] = string.Equals(forceModeNow, "ForceAllUnlockedAndSeen", StringComparison.Ordinal)
             || unlockedCharacters >= 4;
+    }
+
+    private void AppendRunStatusFields(
+        Dictionary<string, object?> payload,
+        CoopSession? session,
+        CoopBattleAdapter? adapter)
+    {
+        try
+        {
+            MapStatusSnapshot mapStatus = SafeGameApi.ReadMapStatus();
+            RunProgressInfo progress = SafeGameApi.ReadRunProgress();
+            payload["game_state"] = progress.GameState ?? string.Empty;
+            payload["map_state"] = progress.MapState ?? string.Empty;
+            payload["area_index"] = progress.AreaIndex;
+            payload["area_title"] = progress.AreaTitle ?? string.Empty;
+            payload["current_coord"] = new[] { mapStatus.CurrentX, mapStatus.CurrentY };
+            payload["current_tile_type"] = mapStatus.CurrentTileType ?? string.Empty;
+            payload["battles_won"] = progress.BattlesWon;
+            payload["gold"] = progress.Gold;
+            payload["character"] = progress.Character ?? string.Empty;
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopRuntime] read map/run progress failed: {ex.Message}");
+            payload["game_state"] = string.Empty;
+            payload["map_state"] = string.Empty;
+            payload["area_index"] = 0;
+            payload["area_title"] = string.Empty;
+            payload["current_coord"] = new[] { 0, 0 };
+            payload["current_tile_type"] = string.Empty;
+            payload["battles_won"] = 0;
+        }
+
+        CoopRunAdapter? runAdapter = _runAdapter;
+        payload["overlay_hotkey"] = OverlayToggleKey.ToString();
+        payload["overlay_expanded"] = OverlayExpanded;
+        payload["local_character"] = session?.LocalCharacter ?? string.Empty;
+        payload["lobby_players"] = session != null ? BuildLobbyPlayers(session) : new List<Dictionary<string, object?>>();
+        payload["node_barrier_waiting"] = runAdapter?.NodeBarrierWaiting ?? session?.IsNodeBarrierWaiting ?? false;
+        payload["node_barrier_type"] = runAdapter?.NodeBarrierType ?? session?.CurrentNodeBarrierType ?? string.Empty;
+        payload["node_barrier_seq"] = runAdapter?.NodeBarrierSeq ?? 0;
+        payload["node_barrier_coord"] = new[] { runAdapter?.NodeBarrierCoordX ?? 0, runAdapter?.NodeBarrierCoordY ?? 0 };
+        payload["node_ready_players"] = runAdapter?.NodeReadyPlayers?.ToList() ?? new List<int>();
+        payload["node_waiting_players"] = runAdapter?.NodeWaitingPlayers?.ToList() ?? new List<int>();
+        payload["battles_won"] = Math.Max(payload.TryGetValue("battles_won", out object? bw) && bw is int bwi ? bwi : 0, runAdapter?.BattlesWon ?? 0);
+        payload["run_finished"] = runAdapter?.RunFinished ?? false;
+        payload["last_run_summary"] = runAdapter?.LastRunSummary
+            ?? (session?.LastRunSummary != null
+                ? $"{(session.LastRunSummary.Victory ? "Victory" : "Defeat")}: {session.LastRunSummary.Reason} | Area {session.LastRunSummary.AreaIndex} | Battles {session.LastRunSummary.BattlesWon}"
+                : string.Empty);
+        payload["status_notice"] = runAdapter?.StatusNotice ?? string.Empty;
+        MapMoveMessage? move = session?.LatestMapMove;
+        payload["last_map_move"] = move == null ? null : new Dictionary<string, object?>
+        {
+            ["move_seq"] = move.MoveSeq,
+            ["area_index"] = move.AreaIndex,
+            ["target_x"] = move.TargetX,
+            ["target_y"] = move.TargetY,
+            ["tile_type"] = move.TileType,
+        };
+    }
+
+    private string SelectCharCommand(string[] args)
+    {
+        CoopSession? session = _session;
+        if (session == null) return ErrorJson("no active session");
+        if (args == null || args.Length < 1 || string.IsNullOrWhiteSpace(args[0]))
+            return ErrorJson("usage: coop_select_char <Cinder|Lisver|Nera|Mango>");
+        bool ok = session.UpdateLocalLobbyProfile(args[0], null, null);
+        if (!ok) return ErrorJson(session.LastError ?? "character update rejected");
+        if (session.IsHost) _lastError = null;
+        return Json(new Dictionary<string, object?>
+        {
+            ["ok"] = true,
+            ["local_character"] = session.LocalCharacter,
+            ["lobby_players"] = BuildLobbyPlayers(session),
+        });
+    }
+
+    private string MapStatusCommand()
+    {
+        MapStatusSnapshot status = SafeGameApi.ReadMapStatus();
+        return Json(new Dictionary<string, object?>
+        {
+            ["ok"] = true,
+            ["game_state"] = status.GameState,
+            ["map_state"] = status.MapState,
+            ["area_index"] = status.AreaIndex,
+            ["area_title"] = status.AreaTitle,
+            ["current_coord"] = new[] { status.CurrentX, status.CurrentY },
+            ["current_tile_type"] = status.CurrentTileType,
+            ["waiting_to_choose_next_path"] = status.WaitingToChooseNextPath,
+            ["next_selectable_tiles"] = status.NextSelectableTiles.Select(t => new Dictionary<string, object?>
+            {
+                ["x"] = t.X,
+                ["y"] = t.Y,
+                ["tile_type"] = t.TileType,
+                ["is_boss"] = t.IsBoss,
+                ["is_elite"] = t.IsElite,
+                ["is_required"] = t.IsRequired,
+                ["next_coords"] = (t.NextCoords ?? new List<(int X, int Y)>())
+                    .Select(c => new[] { c.X, c.Y }).ToList(),
+            }).ToList(),
+            ["all_tiles"] = status.AllTiles.Select(t => new Dictionary<string, object?>
+            {
+                ["x"] = t.X,
+                ["y"] = t.Y,
+                ["tile_type"] = t.TileType,
+                ["is_boss"] = t.IsBoss,
+                ["is_elite"] = t.IsElite,
+                ["is_required"] = t.IsRequired,
+                ["next_coords"] = (t.NextCoords ?? new List<(int X, int Y)>())
+                    .Select(c => new[] { c.X, c.Y }).ToList(),
+            }).ToList(),
+            ["tile_counts"] = status.TileCounts,
+        });
+    }
+
+    private string MapMoveCommand(string[] args)
+    {
+        CoopSession? session = _session;
+        if (session == null) return ErrorJson("no active session");
+        if (!session.IsHost) return ErrorJson("only host can move map");
+        if (session.State != CoopSessionState.InRun) return ErrorJson("run not active");
+        if (args == null || args.Length < 2)
+            return ErrorJson("usage: coop_map_move <x> <y>");
+        if (!int.TryParse(args[0], out int x) || !int.TryParse(args[1], out int y))
+            return ErrorJson("x and y must be integers");
+        if (!SafeGameApi.TryClickMapTileByCoord(x, y, out string tileType, out string error))
+            return ErrorJson($"map_move_failed: {error}");
+
+        MapMoveMessage? latest = session.LatestMapMove;
+        return Json(new Dictionary<string, object?>
+        {
+            ["ok"] = true,
+            ["x"] = x,
+            ["y"] = y,
+            ["tile_type"] = tileType,
+            ["move_seq"] = latest?.MoveSeq ?? session.MapMoveSeq,
+            ["area_index"] = latest?.AreaIndex ?? session.CurrentAreaIndex,
+        });
+    }
+
+    private string NodeFinishCommand(string[] args)
+    {
+        CoopSession? session = _session;
+        if (session == null) return ErrorJson("no active session");
+        int optionIndex = 0;
+        if (args != null && args.Length >= 1 && int.TryParse(args[0], out int parsed) && parsed >= 0)
+            optionIndex = parsed;
+
+        bool ok = false;
+        bool continuing = false;
+        string error = string.Empty;
+        string action = string.Empty;
+
+        RunProgressInfo progress = SafeGameApi.ReadRunProgress();
+        BattleSystem? bs = SafeGameApi.FindBattleSystem();
+        BattleSystem.TurnState battleState = BattleSystem.TurnState.None;
+        if (bs != null)
+        {
+            try { battleState = bs.CurrentTurnState; } catch { }
+        }
+
+        // BattleSystem 结束战斗后 turn_state 会停留在 ContinueAfterWin，进入非战斗楼层时
+        // 不能按残留战斗状态路由，否则会在 Event/Shop/Loot 层误调 RewardsUI.EndRewards 触发旧 BattleReward 屏障。
+        bool isBattleReward = progress.GameState != "EventFloor"
+            && progress.GameState != "ShopFloor"
+            && progress.GameState != "LootFloor"
+            && battleState == BattleSystem.TurnState.SelectReward;
+
+        if (progress.GameState == "ShopFloor")
+        {
+            action = "shop";
+            ok = SafeGameApi.TryFinishCurrentShop(out error);
+        }
+        else if (progress.GameState == "EventFloor")
+        {
+            action = "event";
+            ok = SafeGameApi.TryFinishCurrentEvent(optionIndex, out error, out continuing);
+        }
+        else if (progress.GameState == "LootFloor")
+        {
+            action = "loot";
+            ok = SafeGameApi.TryFinishCurrentLoot(out error);
+        }
+        else if (progress.GameState == "MapAreaFinish")
+        {
+            action = "area_finish";
+            ok = SafeGameApi.TryFinishCurrentArea(out error);
+        }
+        else if (isBattleReward)
+        {
+            action = "battle_reward";
+            ok = SafeGameApi.TryFinishCurrentBattleReward(out error);
+        }
+        else if (progress.GameState == "BattleFloor")
+        {
+            return ErrorJson($"battle_reward_not_ready:{battleState}");
+        }
+        else
+        {
+            // 某些节点场景已结束但 State 尚未切换时按当前地图节点类型走通用收尾
+            action = "generic";
+            if (SafeGameApi.TryFinishCurrentBattleReward(out error)) ok = true;
+            else if (SafeGameApi.TryFinishCurrentShop(out error)) ok = true;
+            else if (SafeGameApi.TryFinishCurrentLoot(out error)) ok = true;
+            else ok = SafeGameApi.TryFinishCurrentEvent(optionIndex, out error, out continuing);
+        }
+
+        if (!ok) return ErrorJson($"node_finish_failed: {error}");
+
+        MapStatusSnapshot mapStatus = SafeGameApi.ReadMapStatus();
+        CoopRunAdapter? runAdapter = _runAdapter;
+        return Json(new Dictionary<string, object?>
+        {
+            ["ok"] = true,
+            ["action"] = action,
+            ["continuing"] = continuing,
+            ["node_barrier_waiting"] = runAdapter?.NodeBarrierWaiting ?? session.IsNodeBarrierWaiting,
+            ["node_barrier_type"] = runAdapter?.NodeBarrierType ?? session.CurrentNodeBarrierType,
+            ["node_barrier_seq"] = runAdapter?.NodeBarrierSeq ?? 0,
+            ["coord"] = new[] { mapStatus.CurrentX, mapStatus.CurrentY },
+            ["game_state"] = mapStatus.GameState,
+            ["map_state"] = mapStatus.MapState,
+        });
+    }
+
+    private string RunStatusCommand()
+    {
+        CoopSession? session = _session;
+        CoopRunAdapter? runAdapter = _runAdapter;
+        RunProgressInfo progress = SafeGameApi.ReadRunProgress();
+        MapStatusSnapshot mapStatus = SafeGameApi.ReadMapStatus();
+        return Json(new Dictionary<string, object?>
+        {
+            ["ok"] = true,
+            ["state"] = session?.State.ToString() ?? "Disconnected",
+            ["role"] = _role,
+            ["local_character"] = session?.LocalCharacter ?? string.Empty,
+            ["game_state"] = progress.GameState,
+            ["map_state"] = progress.MapState,
+            ["area_index"] = progress.AreaIndex,
+            ["area_title"] = progress.AreaTitle,
+            ["current_coord"] = new[] { mapStatus.CurrentX, mapStatus.CurrentY },
+            ["current_tile_type"] = mapStatus.CurrentTileType,
+            ["battles_won"] = Math.Max(progress.BattlesWon, runAdapter?.BattlesWon ?? 0),
+            ["gold"] = progress.Gold,
+            ["hp"] = progress.Hp,
+            ["max_hp"] = progress.MaxHp,
+            ["character"] = progress.Character,
+            ["node_barrier_waiting"] = runAdapter?.NodeBarrierWaiting ?? false,
+            ["node_barrier_type"] = runAdapter?.NodeBarrierType ?? string.Empty,
+            ["node_barrier_seq"] = runAdapter?.NodeBarrierSeq ?? 0,
+            ["run_finished"] = runAdapter?.RunFinished ?? false,
+            ["last_run_summary"] = runAdapter?.LastRunSummary ?? string.Empty,
+            ["status_notice"] = runAdapter?.StatusNotice ?? string.Empty,
+            ["lobby_players"] = session != null ? BuildLobbyPlayers(session) : new List<Dictionary<string, object?>>(),
+        });
+    }
+
+    private static List<Dictionary<string, object?>> BuildLobbyPlayers(CoopSession session)
+    {
+        var result = new List<Dictionary<string, object?>>();
+        LobbyStateMessage? lobby = session.LobbyState;
+        if (lobby?.Players == null) return result;
+        foreach (LobbyPlayerInfo player in lobby.Players)
+        {
+            result.Add(new Dictionary<string, object?>
+            {
+                ["player_id"] = player.PlayerId,
+                ["name"] = player.Name,
+                ["character"] = player.CharacterName,
+                ["ready"] = player.Ready,
+            });
+        }
+        return result;
     }
 
     private string HostCommand(string[] args)
@@ -1095,9 +1413,11 @@ public sealed class CoopRuntimeController
     {
         CoopSession? session = _session;
         CoopBattleAdapter? adapter = _battleAdapter;
+        CoopRunAdapter? runAdapter = _runAdapter;
 
         _session = null;
         _battleAdapter = null;
+        _runAdapter = null;
         _transport = null;
         _role = "offline";
         _boundPort = 0;
@@ -1106,6 +1426,15 @@ public sealed class CoopRuntimeController
         if (session != null)
         {
             session.LogMessage -= OnSessionLog;
+        }
+
+        try
+        {
+            runAdapter?.Dispose();
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopRuntime] dispose run adapter failed: {ex.Message}");
         }
 
         try

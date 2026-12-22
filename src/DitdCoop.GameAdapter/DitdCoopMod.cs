@@ -1,8 +1,9 @@
 using System;
 using DitdCoop.Protocol;
 using MelonLoader;
+using UnityEngine;
 
-[assembly: MelonInfo(typeof(DitdCoop.GameAdapter.DitdCoopMod), "DITD Co-op", "0.1.0", "DITD Mod Contributors")]
+[assembly: MelonInfo(typeof(DitdCoop.GameAdapter.DitdCoopMod), "DITD Co-op", "0.3.0", "DITD Mod Contributors")]
 [assembly: MelonGame("ATICO", "Die in the Dungeon")]
 
 namespace DitdCoop.GameAdapter;
@@ -22,13 +23,47 @@ public class DitdCoopMod : MelonMod
 
         try
         {
-            _controller = new CoopRuntimeController();
+            KeyCode toggleKey = ResolveOverlayToggleKey();
+            _controller = new CoopRuntimeController { OverlayToggleKey = toggleKey };
             _overlay = new CoopOverlayUi(_controller);
+            LoggerInstance.Msg($"DITD Co-op overlay toggle key: {toggleKey}");
         }
         catch (Exception ex)
         {
             LoggerInstance.Error($"DITD Co-op init failed: {ex}");
         }
+    }
+
+    /// <summary>解析面板热键：环境变量 DITD_COOP_TOGGLE_KEY 优先，其次 MelonPreferences，默认 F9 避开原生 F8 反馈键。</summary>
+    private KeyCode ResolveOverlayToggleKey()
+    {
+        KeyCode fallback = KeyCode.F9;
+        string raw = "F9";
+        try
+        {
+            MelonPreferences.CreateCategory("DitdCoop", "DITD Co-op");
+            MelonPreferences_Entry<string> entry = MelonPreferences.CreateEntry(
+                "DitdCoop",
+                "OverlayToggleKey",
+                "F9",
+                "Overlay toggle hotkey");
+            if (entry != null && !string.IsNullOrWhiteSpace(entry.Value))
+                raw = entry.Value;
+        }
+        catch (Exception ex)
+        {
+            LoggerInstance.Warning($"DITD Co-op read MelonPreferences failed: {ex.Message}");
+        }
+
+        string? envOverride = Environment.GetEnvironmentVariable("DITD_COOP_TOGGLE_KEY");
+        if (!string.IsNullOrWhiteSpace(envOverride))
+            raw = envOverride.Trim();
+
+        if (Enum.TryParse(raw, true, out KeyCode parsed) && Enum.IsDefined(typeof(KeyCode), parsed))
+            return parsed;
+
+        LoggerInstance.Warning($"DITD Co-op invalid overlay toggle key '{raw}', falling back to F9");
+        return fallback;
     }
 
     public override void OnUpdate()

@@ -12,14 +12,16 @@ using UnityEngine;
 namespace DitdCoop.GameAdapter;
 
 /// <summary>
-/// 极简 IMGUI 联机面板：默认右上角显示一行状态条，F8 展开后可建房/加入/开局/Ready/停止、
-/// 调整受击顺序与战后 1:1 无损匀血。所有绘制与交互都包裹异常保护，避免 UI 异常影响游戏渲染。
+/// 极简 IMGUI 联机面板：默认右上角常驻状态条 + 紧凑队友 HUD 卡片，F9 或点击状态条按钮展开主面板。
+/// 所有绘制与交互都包裹异常保护，避免 UI 异常影响游戏渲染。
 /// </summary>
 public sealed class CoopOverlayUi
 {
     private const float BarWidth = 720f;
-    private const float PanelWidth = 400f;
+    private const float PanelWidth = 420f;
     private const float PanelHeight = 600f;
+    private static readonly string[] SelectableCharacters = { "Cinder", "Lisver", "Nera", "Mango" };
+    private static readonly string[] DifficultyOptions = { "D0", "D1", "D2", "D3" };
 
     private readonly CoopRuntimeController _controller;
     private bool _expanded;
@@ -39,13 +41,16 @@ public sealed class CoopOverlayUi
         try
         {
             Event? evt = Event.current;
-            if (evt != null && evt.type == EventType.KeyDown && evt.keyCode == KeyCode.F8)
+            KeyCode toggleKey = _controller.OverlayToggleKey;
+            if (evt != null && evt.type == EventType.KeyDown && evt.keyCode == toggleKey)
             {
-                _expanded = !_expanded;
+                SetExpanded(!_expanded);
                 evt.Use();
             }
 
             DrawStatusBar();
+            DrawTeammateHud();
+            DrawBlockerNotice();
             if (_expanded)
                 DrawPanel();
         }
@@ -60,12 +65,23 @@ public sealed class CoopOverlayUi
         }
     }
 
+    private void SetExpanded(bool expanded)
+    {
+        _expanded = expanded;
+        _controller.SetOverlayExpanded(expanded);
+    }
+
     private void DrawStatusBar()
     {
         float x = Math.Max(8f, Screen.width - BarWidth - 8f);
         var rect = new Rect(x, 8f, BarWidth, 24f);
         GUI.Box(rect, string.Empty);
-        GUI.Label(new Rect(rect.x + 8f, rect.y + 4f, rect.width - 16f, rect.height - 8f), BuildStatusLine());
+        float buttonWidth = 104f;
+        GUI.Label(new Rect(rect.x + 8f, rect.y + 4f, rect.width - buttonWidth - 16f, rect.height - 8f), BuildStatusLine());
+        string hotkey = _controller.OverlayToggleKey.ToString();
+        string buttonText = _expanded ? $"[Hide {hotkey}]" : $"[Co-op {hotkey}]";
+        if (GUI.Button(new Rect(rect.x + rect.width - buttonWidth - 4f, rect.y + 2f, buttonWidth, 20f), buttonText))
+            SetExpanded(!_expanded);
     }
 
     private string BuildStatusLine()
@@ -77,50 +93,119 @@ public sealed class CoopOverlayUi
         string role = session.IsHost ? "Host" : "Client";
         string connected = session.RemoteConnected ? "Connected" : "Waiting";
         string seed = session.SessionSeed.ToString();
-        bool ready = _controller.BattleAdapter?.LocalReady ?? false;
+        int area = session.CurrentAreaIndex > 0 ? session.CurrentAreaIndex : 1;
 
         var sb = new StringBuilder();
         sb.Append(role).Append(" | ").Append(connected)
           .Append(" | Seed ").Append(seed)
-          .Append(" | Ready ").Append(ready ? "Y" : "N");
+          .Append(" | Area ").Append(area);
 
-        IReadOnlyList<int> attackOrder = session.AttackOrder;
-        if (attackOrder != null && attackOrder.Count > 0)
-            sb.Append(" | Order: ").Append(FormatAttackOrder(attackOrder));
-
-        int activeDefender = session.ActiveEnemyPhaseDefenderId;
-        if (activeDefender > 0)
-            sb.Append(" | Def: P").Append(activeDefender);
+        string notice = _controller.RunAdapter?.StatusNotice ?? string.Empty;
+        if (!string.IsNullOrEmpty(notice))
+            sb.Append(" | ").Append(notice);
 
         if (_controller.BattleAdapter?.IsLocalDowned == true)
             sb.Append(" [DOWNED]");
+        return sb.ToString();
+    }
 
+    private void DrawTeammateHud()
+    {
+        CoopSession? session = _controller.Session;
+        if (session == null || session.State == CoopSessionState.Disconnected)
+            return;
+
+        float x = Math.Max(8f, Screen.width - BarWidth - 8f);
+        string blocker = _controller.RunAdapter?.StatusNotice ?? string.Empty;
+        float y = 36f + (string.IsNullOrEmpty(blocker) ? 0f : 28f);
+        float width = 360f;
+        LobbyStateMessage? lobby = session.LobbyState;
         IReadOnlyDictionary<int, TeammateStatusMessage> teammates = session.Teammates;
-        if (teammates.Count > 0)
+        CoopRunAdapter? run = _controller.RunAdapter;
+        CoopBattleAdapter? battle = _controller.BattleAdapter;
+
+        var rows = new List<(int Id, string Name, string Character, TeammateStatusMessage? Status)>();
+        if (lobby?.Players != null)
         {
-            sb.Append(" |");
-            foreach (TeammateStatusMessage status in teammates.Values.OrderBy(t => t.PlayerId))
+            foreach (LobbyPlayerInfo p in lobby.Players)
             {
-                sb.Append(" P").Append(status.PlayerId)
-                  .Append(' ').Append(status.Hp).Append('/').Append(status.MaxHp)
-                  .Append(" B").Append(status.Block);
-                if (status.IsDowned)
-                    sb.Append("[DOWNED]");
+                teammates.TryGetValue(p.PlayerId, out TeammateStatusMessage? st);
+                rows.Add((p.PlayerId, p.Name, p.CharacterName, st));
             }
         }
+        else
+        {
+            foreach (TeammateStatusMessage st in teammates.Values.OrderBy(t => t.PlayerId))
+                rows.Add((st.PlayerId, $"P{st.PlayerId}", "?", st));
+        }
+        if (rows.Count == 0) return;
 
-        string notice = _controller.BattleAdapter?.PeerDisconnectedNotice ?? string.Empty;
-        if (!string.IsNullOrEmpty(notice))
-            sb.Append(" | ").Append(notice);
-        return sb.ToString();
+        float rowHeight = 22f;
+        var boxRect = new Rect(x, y, width, rows.Count * rowHeight + 6f);
+        GUI.Box(boxRect, string.Empty);
+        int localId = session.LocalPlayerId.Value;
+        for (int i = 0; i < rows.Count; i++)
+        {
+            var row = rows[i];
+            TeammateStatusMessage? st = row.Status;
+            string hp = st != null ? $"{st.Hp}/{st.MaxHp}" : "-/-";
+            string blk = st != null ? st.Block.ToString() : "-";
+            string energy = st != null ? st.Energy.ToString() : "-";
+            string hand = st != null ? $"{st.HandCount}/{st.BoardCount}" : "-/-";
+            string badge = BuildTeammateBadge(session, run, battle, row.Id, localId, st);
+            string line = $"P{row.Id} ({row.Character}) {row.Name} | HP {hp} Blk {blk} E {energy} H/B {hand}";
+            if (!string.IsNullOrEmpty(badge))
+                line += " | " + badge;
+            GUI.Label(new Rect(x + 6f, y + 3f + i * rowHeight, width - 12f, rowHeight - 2f), line);
+        }
+    }
+
+    private static string BuildTeammateBadge(
+        CoopSession session,
+        CoopRunAdapter? run,
+        CoopBattleAdapter? battle,
+        int playerId,
+        int localId,
+        TeammateStatusMessage? status)
+    {
+        bool downed = status?.IsDowned == true || (playerId == localId && battle?.IsLocalDowned == true);
+        if (downed && session.State == CoopSessionState.InBattle) return "DOWNED";
+        if (run != null && run.NodeBarrierWaiting)
+        {
+            if (run.NodeWaitingPlayers.Contains(playerId))
+                return "WAITING " + run.NodeBarrierType;
+            if (run.NodeReadyPlayers.Contains(playerId))
+                return "READY";
+        }
+        if (run != null && !session.IsHost && run.StatusNotice.StartsWith("Waiting for Host", StringComparison.OrdinalIgnoreCase)
+            && playerId == 1)
+            return "HOST PICKING MAP";
+        if (playerId == localId && battle?.LocalReady == true) return "READY";
+        if (status?.IsReady == true) return "READY";
+        return string.Empty;
+    }
+
+    private void DrawBlockerNotice()
+    {
+        string notice = _controller.RunAdapter?.StatusNotice ?? string.Empty;
+        if (string.IsNullOrEmpty(notice)) return;
+        float width = Math.Min(620f, Screen.width - 32f);
+        float x = Math.Max(8f, (Screen.width - width) / 2f);
+        var rect = new Rect(x, 38f, width, 24f);
+        GUI.Box(rect, string.Empty);
+        GUI.Label(new Rect(rect.x + 8f, rect.y + 3f, rect.width - 16f, rect.height - 6f), notice);
     }
 
     private void DrawPanel()
     {
         float x = Math.Max(8f, Screen.width - PanelWidth - 8f);
-        var area = new Rect(x, 38f, PanelWidth, PanelHeight);
+        float maxHeight = Math.Max(260f, Screen.height - 48f);
+        float panelHeight = Math.Min(PanelHeight, maxHeight);
+        var area = new Rect(x, 38f, PanelWidth, panelHeight);
         GUILayout.BeginArea(area, GUI.skin.box);
         _panelScroll = GUILayout.BeginScrollView(_panelScroll);
+
+        DrawLobbySection();
 
         GUILayout.BeginHorizontal();
         GUILayout.Label("IP", GUILayout.Width(28f));
@@ -153,6 +238,7 @@ public sealed class CoopOverlayUi
             });
         GUILayout.EndHorizontal();
 
+        DrawRunProgressSection();
         DrawAttackOrderSection();
         DrawDonationSection();
         DrawSupportSection();
@@ -166,11 +252,11 @@ public sealed class CoopOverlayUi
                 _controller.ForceResync();
                 return "force resync sent";
             });
-        if (GUILayout.Button("[Force Unlock Turn]"))
+        if (GUILayout.Button("[Force Unlock]"))
             _lastResult = RunSafely(() =>
             {
-                if (_controller.BattleAdapter == null)
-                    return "ERR no active battle adapter";
+                if (_controller.BattleAdapter == null && _controller.RunAdapter == null)
+                    return "ERR no active adapter";
                 _controller.ForceUnlockLocalBarriers("ui");
                 return "local barriers unlocked";
             });
@@ -185,6 +271,95 @@ public sealed class CoopOverlayUi
 
         GUILayout.EndScrollView();
         GUILayout.EndArea();
+    }
+
+    private void DrawLobbySection()
+    {
+        CoopSession? session = _controller.Session;
+        GUILayout.Label("--- Lobby ---");
+        if (session == null || session.State == CoopSessionState.Disconnected)
+        {
+            GUILayout.Label("Offline");
+            return;
+        }
+
+        string current = session.LocalCharacter;
+        GUILayout.BeginHorizontal();
+        foreach (string name in SelectableCharacters)
+        {
+            string label = string.Equals(current, name, StringComparison.OrdinalIgnoreCase) ? $"*{name}" : name;
+            bool prev = GUI.enabled;
+            GUI.enabled = prev && session.State == CoopSessionState.Lobby;
+            if (GUILayout.Button(label))
+            {
+                _lastResult = RunSafely(() =>
+                {
+                    bool ok = _controller.SelectCharacter(name);
+                    return ok ? $"selected {name}" : $"ERR select {name} rejected";
+                });
+            }
+            GUI.enabled = prev;
+        }
+        GUILayout.EndHorizontal();
+
+        if (session.IsHost)
+        {
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("Difficulty:", GUILayout.Width(72f));
+            string curDiff = session.LobbyState?.Difficulty ?? "D1";
+            foreach (string diff in DifficultyOptions)
+            {
+                string label = string.Equals(curDiff, diff, StringComparison.OrdinalIgnoreCase) ? $"*{diff}" : diff;
+                bool prev = GUI.enabled;
+                GUI.enabled = prev && session.State == CoopSessionState.Lobby;
+                if (GUILayout.Button(label, GUILayout.Width(48f)))
+                {
+                    _lastResult = RunSafely(() =>
+                    {
+                        bool ok = _controller.SetLobbyDifficulty(diff);
+                        return ok ? $"difficulty={diff}" : "ERR difficulty update failed";
+                    });
+                }
+                GUI.enabled = prev;
+            }
+            GUILayout.EndHorizontal();
+        }
+
+        LobbyStateMessage? lobby = session.LobbyState;
+        if (lobby?.Players != null)
+        {
+            foreach (LobbyPlayerInfo p in lobby.Players)
+            {
+                string hostTag = p.PlayerId == 1 ? " Host" : " Client";
+                GUILayout.Label($"P{p.PlayerId}{hostTag} [{p.CharacterName}] {p.Name}{(p.Ready ? " *" : string.Empty)}");
+            }
+        }
+    }
+
+    private void DrawRunProgressSection()
+    {
+        CoopSession? session = _controller.Session;
+        if (session == null || session.State == CoopSessionState.Disconnected)
+            return;
+        CoopRunAdapter? run = _controller.RunAdapter;
+        RunProgressInfo progress = SafeGameApi.ReadRunProgress();
+        MapStatusSnapshot mapStatus = SafeGameApi.ReadMapStatus();
+        GUILayout.Label("--- Run Progress ---");
+        GUILayout.Label($"Area {progress.AreaIndex} {progress.AreaTitle} | State {progress.GameState}/{progress.MapState} | Coord ({mapStatus.CurrentX},{mapStatus.CurrentY})");
+        GUILayout.Label($"Battles won: {Math.Max(progress.BattlesWon, run?.BattlesWon ?? 0)} | Gold {progress.Gold} | Node wait: {(run?.NodeBarrierWaiting == true ? run.NodeBarrierType : "-")}");
+        string notice = run?.StatusNotice ?? string.Empty;
+        if (!string.IsNullOrEmpty(notice))
+            GUILayout.Label(notice);
+        if (run?.RunFinished == true || session.State == CoopSessionState.Lobby && !string.IsNullOrEmpty(run?.LastRunSummary))
+        {
+            GUILayout.Label(run?.LastRunSummary ?? string.Empty);
+            if (GUILayout.Button("[Back to Lobby]"))
+                _lastResult = RunSafely(() =>
+                {
+                    _controller.BackToLobby();
+                    return "ready for next lobby run";
+                });
+        }
     }
 
     private void DrawSupportSection()
@@ -360,13 +535,21 @@ public sealed class CoopOverlayUi
             int targetMaxHp = status?.MaxHp ?? 0;
             bool fullHp = targetMaxHp > 0 && targetHp >= targetMaxHp;
             bool canDonate = localHp > 1 && targetMaxHp > 0 && !fullHp;
+            int evenAmount = 0;
+            if (canDonate)
+            {
+                evenAmount = Math.Max(0, (localHp - targetHp) / 2);
+                evenAmount = Math.Min(evenAmount, localHp - 1);
+                evenAmount = Math.Min(evenAmount, Math.Max(0, targetMaxHp - targetHp));
+                if (evenAmount <= 0) canDonate = false;
+            }
 
             GUILayout.BeginHorizontal();
-            GUILayout.Label($"P{targetId} {targetHp}/{targetMaxHp}", GUILayout.Width(120f));
+            GUILayout.Label($"P{targetId} {targetHp}/{targetMaxHp}", GUILayout.Width(100f));
 
             bool previousEnabled = GUI.enabled;
-            GUI.enabled = previousEnabled && canDonate;
-            if (GUILayout.Button("[+1 HP]", GUILayout.Width(74f)))
+            GUI.enabled = previousEnabled && localHp > 1 && targetMaxHp > 0 && !fullHp;
+            if (GUILayout.Button("[+1 HP]", GUILayout.Width(64f)))
             {
                 _lastResult = RunSafely(() =>
                 {
@@ -374,12 +557,21 @@ public sealed class CoopOverlayUi
                     return $"donate +1 to P{targetId}: {id}";
                 });
             }
-            if (GUILayout.Button("[+3 HP]", GUILayout.Width(74f)))
+            if (GUILayout.Button("[+3 HP]", GUILayout.Width(64f)))
             {
                 _lastResult = RunSafely(() =>
                 {
                     string id = _controller.RequestDonateHealth(targetId, 3);
                     return $"donate +3 to P{targetId}: {id}";
+                });
+            }
+            GUI.enabled = previousEnabled && canDonate;
+            if (GUILayout.Button($"[Even{evenAmount}]", GUILayout.Width(76f)))
+            {
+                _lastResult = RunSafely(() =>
+                {
+                    string id = _controller.RequestDonateHealth(targetId, evenAmount);
+                    return $"donate even {evenAmount} to P{targetId}: {id}";
                 });
             }
             GUI.enabled = previousEnabled;
@@ -394,17 +586,20 @@ public sealed class CoopOverlayUi
             return "Offline";
 
         CoopBattleAdapter? adapter = _controller.BattleAdapter;
+        CoopRunAdapter? run = _controller.RunAdapter;
         (int localHp, int localMaxHp, int localBlock) = _controller.GetLocalHealthSnapshot();
         IReadOnlyList<int> attackOrder = session.AttackOrder;
         IReadOnlyList<EnemyStateDto>? snapshotEnemies = session.LatestEnemySnapshot?.Enemies;
         string stateHash = session.LatestEnemySnapshot?.StateHash ?? string.Empty;
         string localHash = adapter?.LocalStateHash ?? string.Empty;
         long revision = session.LatestEnemySnapshot?.Revision ?? 0;
+        MapStatusSnapshot mapStatus = SafeGameApi.ReadMapStatus();
 
         var sb = new StringBuilder();
         sb.Append("State: ").Append(session.State)
           .Append(" | Role: ").Append(session.IsHost ? "Host" : "Client")
           .Append(" | P").Append(session.LocalPlayerId.Value)
+          .Append(" | Char ").Append(session.LocalCharacter)
           .Append(" | Seed ").Append(session.SessionSeed).AppendLine();
         sb.Append("Battle: ").Append(session.CurrentBattleId)
           .Append(" | Turn: ").Append(session.CurrentTurnNumber)
@@ -414,11 +609,13 @@ public sealed class CoopOverlayUi
           .Append(" B").Append(localBlock)
           .Append(" | Downed: ").Append(adapter?.IsLocalDowned ?? false)
           .Append(" | Donate: ").Append(adapter?.IsPostBattleDonationAllowed ?? false).AppendLine();
+        sb.Append("Room: ").Append(mapStatus.GameState).Append('/').Append(mapStatus.MapState)
+          .Append(" | Area ").Append(mapStatus.AreaIndex).Append(' ').Append(mapStatus.AreaTitle)
+          .Append(" | Coord (").Append(mapStatus.CurrentX).Append(',').Append(mapStatus.CurrentY).Append(')')
+          .Append(" | NodeWait: ").Append(run?.NodeBarrierWaiting == true ? run.NodeBarrierType : "-").AppendLine();
         sb.Append("Order: ").Append(attackOrder.Count > 0 ? FormatAttackOrder(attackOrder) : "-")
           .Append(" | Defender: P").Append(session.ActiveEnemyPhaseDefenderId)
           .Append(" | Phase: ").Append(string.IsNullOrEmpty(session.ActiveEnemyPhaseName) ? "-" : session.ActiveEnemyPhaseName).AppendLine();
-        sb.Append("Phase wait: ").Append(adapter?.WaitingEnemyPhaseName ?? "-")
-          .Append(" | Phase exec: ").Append(adapter?.ExecutingEnemyPhaseName ?? "-").AppendLine();
         sb.Append("Enemies: ").Append(snapshotEnemies?.Count ?? 0)
           .Append(" | Rev: ").Append(revision)
           .Append(" | Hash: ").Append(ShortHash(stateHash))

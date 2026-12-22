@@ -57,7 +57,7 @@
 | **敌人受击与顺序** | **全员受击 + 可调受击顺序**：<br>- 所有存活玩家都会承受敌人攻击；<br>- 玩家可在大厅或 `SelectDice` 阶段调整受击顺序队列（如 `[P1 -> P2]`），在 `EnemyPhaseBeforePlayer` / `EnemyPhaseAfterPlayer` 按序逐一放行结算；<br>- 前排受击时若反伤（Thorns）击杀敌人或触发状态变更，立即同步给 Host 与后排，已死敌人后排自动跳过；<br>- 架构预留 **`IEnemyTargetPolicy`** 接口，后续可扩展“动态怪物 AI 选目标 + 意图实时刷新”博弈模式 |
 | **倒地、复活与匀血** | - 战斗中任意玩家 HP 归 0 -> 拦截 `EnterLoseBattle`，进入 `Downed` 态（跳过摆骰自动 Ready，不触发失败）；**仅全员倒地才 `GameOver`**；<br>- 战斗胜利后，所有倒地者**白送 1 HP 免费复活（绝不扣存活者血量）**；<br>- 战后奖励/离场界面提供可选 **1:1 无损匀血操作条**（如 `[-1] [-5] [均分]`），仅允许存活方自愿匀血且强制保留自身至少 1 HP；不操作则直接按 1 HP 复活继续 |
 
-### 3.2 特色合作交互（Phase 2.5 已落地，协议 0.2.0）
+### 3.2 特色合作交互（Phase 2.5/3 已落地，协议 0.3.0）
 
 | 机制 | 规则与实现设计 |
 |---|---|
@@ -125,15 +125,16 @@ flowchart TB
    - V1 默认实现：`AllPlayersOrderedPolicy`（全员按 `attackOrder` 顺序依次承受攻击）；
    - 后续扩展：`DynamicAiTargetPolicy`（结合敌人行为/仇恨/血量动态选目标，并实时更新意图提示与玩家博弈）。
 
-### 4.3 协议消息总表（`DitdCoop.Protocol`，当前协议版本 `0.2.0`）
+### 4.3 协议消息总表（`DitdCoop.Protocol`，当前协议版本 `0.3.0`）
 
 帧格式：`[4-byte BigEndian Length][UTF-8 JSON Envelope]`，含 `msgType`, `seq`, `ack`, `senderId`, `timestampMs`, `payload`。
 
 | 类别 | 消息类型 | 方向 | 核心字段 |
 |---|---|---|---|
 | 握手与保活 | `Hello` / `HelloAck` / `Ping` / `Pong` | C<->H | `protocolVersion`, `gameVersion`, `frameworkVersion`, `coopVersion`, `playerName`, `assignedPlayerId`, `rejectReason` |
-| 大厅与设置 | `LobbyState` / `LobbyUpdate` | C<->H | `players[]`（id/name/character/skin/ready）、`difficulty`、`attackOrder[]`、`targetPolicyId`、`maxPlayers` |
-| 旅途与地图 | `RunStart` / `MapMove` / `NodeBarrier` | H<->C | `sessionSeed`, `targetCoord(x,y)`, `tileType`, `nodeId`, `nodeType`, `ready`, `release` |
+| 大厅与设置 | `LobbyState` / `LobbyUpdate` | C<->H | `players[]`（id/name/character/skin/ready）、`difficulty`、`attackOrder[]`、`targetPolicyId`、`maxPlayers`；`LobbyUpdate` 支持 `name` / `characterName`（白名单 Cinder/Lisver/Nera/Mango）/ `ready` / `difficulty`（仅 Host 生效） |
+| 旅途与地图 | `RunStart` / `MapMove` / `NodeBarrier` / `NodeBarrierRelease` / `AreaTransition` | H<->C | `sessionSeed`、`moveSeq`、`areaIndex`、`targetCoord(x,y)`、`tileType`、`nodeSeq`、`nodeType`、`ready`、`released`、`fromAreaIndex`、`toAreaIndex`、`areaTitle` |
+| 整局结算 | `RunFinished` | H->C | `victory`、`reason`、`areaIndex`、`battlesWon`；Host 广播后状态切回 `Lobby` 并生成 `LastRunSummary` 供 HUD 展示 |
 | 战斗同步 | `BattleInit` / `CombatEffectIntent` / `EnemyStateDelta` | H<->C | `battleId`, `enemies[](idx, name, maxHp, hp, block, modifiers, alive)`, `effectKind`, `amount`, `ignoreBlock`, `revision` |
 | 回合与顺序 | `TurnBarrier` / `AttackOrderUpdate` / `EnemyPhaseTurnGrant` | H<->C | `turn`, `phase(Ready/EndTurn)`, `attackOrder[]`, `activeDefenderId`, `stateHash`, `release` |
 | 合作支援 | `GiftDicePlace` / `GiftDiceAck` / `GiftDiceReject` / `SupportPotionUse` / `SupportPotionAck` / `SupportPotionReject` | C<->H<->C | `giftId`/`supportId`, `battleId`, `turnNumber`, `fromPlayerId`, `toPlayerId`, `compressedDice`, `faceIndex`, `diceType`, `faceValue`, `energyCost`, `properties[]`, `preferredSlot(x,y)`, `actualSlot(x,y)`, `rejectReason`, `potionTitle`, `effects[](kind, amount, modifierType)`；仅 `SelectDice`（`SelectReady` 屏障未释放）阶段有效 |
@@ -144,7 +145,7 @@ flowchart TB
 
 ## 5. 关键 Harmony Hook 清单与 IL2CPP 避坑指南
 
-### 5.1 核心 Hook 清单（29 个挂载点）
+### 5.1 核心 Hook 清单（41 个挂载点）
 
 | 模块 | 目标类与方法 | Hook 类型 | 用途 | 风险 |
 |---|---|---|---|---|
@@ -152,7 +153,7 @@ flowchart TB
 | **成就与榜单屏蔽** | `AchievementTracker.AddCompleteTitle`、`SteamLeaderboard` / `SteamStats` 上传入口 | Prefix | 联机态阻断写入原版成就、Steam 统计与排行榜（合规红线） | 低 |
 | **解锁托管** | `Unlockables.ForceMode`（静态属性读写） | 运行时切换 | 联机设为 `ForceAllUnlockedAndSeen`，退出恢复 `Default` | 低 |
 | **开局与种子** | `GameManager.StartRun`、`SeedSystem.InitSeed` / `StartRun` | Prefix/Postfix | 注入统一随机 `sessionSeed`，跳过联机教程 | 低（PoC 已验） |
-| **地图与节点** | `Map.ClickOnMapTile` / `FinishTileAction` / `FinishArea`、`BattleSystem.EndRewardSelection`、`GameManager.FinishShop/Event/Loot` | Prefix | Host 领队选路、非战斗节点离场屏障 | 中 |
+| **地图与节点** | `Map.ClickOnMapTile` / `Map.LandOnTile` / `Map.FinishTileAction` / `Map.FinishArea`、`BattleSystem.EndRewardSelection`、`GameManager.FinishShop/FinishEvent/FinishLoot`、`GameManager.OnEnterRunMap/OnEnterMapAreaFinish/OnEnterGameWin/OnEnterGameOver` | Prefix/Postfix | Host 领队选路、节点离场屏障、区域切换与通关/团灭结算广播（Phase 3 新增 12 个挂载点，总计 41 个） | 中 |
 | **敌人 `N*n+1` 缩放** | `BattleInfo.SpawnEnemy` / `SpawnSummonEnemy` | Postfix | 统一改写 `enemy.activeEntity` 的 `MaxHealth` / `CurrentHealth` 并 `ForceHealthRefresh()` | 中 |
 | **对敌伤害与状态** | `Enemy._Damage(Hit, ...)`、`Entity.ChangeBlockValue`、`Entity.AddModifier` / `RemoveModifier`、`Enemy.Death` | Prefix/Postfix | 非 `ApplyingRemote` 时捕获对敌效果发往 Host；防客户端误触发本地终结/死亡连锁 | **高（协程）** |
 | **回合与受击顺序** | `FinishTurnUI.OnClickFinishTurnButton`、`BattleSystem.ChangeState(TurnState)` | Prefix | 拦截 `SelectDice` Ready 屏障、`EnemyPhase*` 顺序放行、`EndTurn -> StartTurn` 强对齐屏障 | **高** |
@@ -194,8 +195,8 @@ flowchart TB
 | 层级 | 运行环境 | 耗时 | 核心覆盖 |
 |---|---|---|---|
 | **L1 纯逻辑单测 + 双端内存仿真** | 本机 `dotnet test`（无游戏进程） | < 3 秒 | 协议编解码、版本拒连、`EnemyLedger`（`N*n+1`、并发击杀、溢出顺延、Modifier）、受击顺序状态机、互塞骰子踢除退还逻辑、免费 1 HP 复活与 1:1 匀血边界（防扣死存活者）、`Transport.Lan` 回环 |
-| **L2 单实例 Proton 冒烟** | 单 `.local/prefix` + `DevBridge` | ~30 秒 | MelonLoader 加载、29 个 Patch 全绿、存档不写原档、`ForceAllUnlockedAndSeen` 解锁 4 角色、非 999 统一 Seed、屏蔽排行榜生效 |
-| **L3 双实例 Proton 联机 E2E** | `.local/prefix-host` + `.local/prefix-client`，端口 `17890`/`17891` | ~60-90 秒 | 全自动脚本驱动：双开 -> 建房/加入 -> 首战 Fly 血量 `17` -> 互塞骰子与踢除退还 -> 放骰伤害实时同步 -> 受击顺序结算 -> 击杀 -> 一方倒地后验证 1 HP 免费复活与匀血 -> 各自选奖励 -> 地图同步走下一步 |
+| **L2 单实例 Proton 冒烟** | 单 `.local/prefix` + `DevBridge` | ~30 秒 | MelonLoader 加载、41 个 Patch 全绿、存档不写原档、`ForceAllUnlockedAndSeen` 解锁 4 角色、非 999 统一 Seed、屏蔽排行榜生效 |
+| **L3 双实例 Proton 联机 E2E** | `.local/prefix-host` + `.local/prefix-client`，端口 `17890`/`17891` | ~60-180 秒 | 全自动脚本驱动：双开 -> 建房/加入 -> 首战 Fly 血量 `17` -> 互塞骰子与踢除退还 -> 放骰伤害实时同步 -> 受击顺序结算 -> 击杀 -> 一方倒地后验证 1 HP 免费复活与匀血 -> 各自选奖励 -> 地图同步走下一步；Phase 3 的 `e2e_phase3_runloop.py` 进一步覆盖混搭 4 角色大厅、Host 领队选路、Shop/Event/Treasure/Elite/Boss 节点离场屏障、多波精英战、Area 1 -> Area 2 区域切换与 vanilla 存档零污染 |
 
 ---
 
@@ -207,7 +208,7 @@ flowchart TB
 | **Phase 1：垂直切片（引擎底座 + LAN 首战联机）** | 完成 `DitdFramework` 轻量底座（存档隔离、全解锁、屏蔽成就/榜单、Seed 注入、DevBridge）；完成 `Protocol`/`Core`/`Transport.Lan` 最小闭环；打通首战联机（`2n+1` HP、基础伤害同步、双屏障、极简 IMGUI 建房/加入） | ~2,600 C# + ~700 测试 | **高（风险清零）** | L3 双开自动化跑通首战：Fly HP=`17`，双端放骰血量同步归零，击杀获胜 |
 | **Phase 2：完整战斗闭环** | 完整 `EnemyLedger`（格挡、40+ Modifier、召唤物缩放、溢出顺延）；Flash 骰子/符石即时增量；**全员受击 + 可调前后排受击顺序**（含 `IEnemyTargetPolicy` 接口）；**倒地观战 + 战后免费 1 HP 复活 + 1:1 无损自愿匀血**；状态 Hash 与失步纠偏 | ~2,200 C# + ~900 测试 | 中高 | L1 内存仿真 40+ 边界用例全绿；L3 连续打通含反伤先后手、召唤物、一方倒地复活与匀血的多场战斗 |
 | **Phase 2.5：核心合作特色玩法包（已落地）** | **玩家间互塞骰子**（`PlaceDiceContext.System` 落盘、`HighlightAsGroup` 视觉区分、接收方最高优先级点击/覆盖剔除并退还发送方手牌与能量、回合末销毁不污染卡组）+ **对队友使用药水**（`SupportPotionUse/Ack/Reject` 回执、F8 面板 Teammate Support 区、粘性存档隔离与合规拦截探针） | ~1,800 C# + ~600 测试 | 中 | L3 双开自动化 `scripts/e2e_phase25_support.py` 验证：29 Patch 全绿与合规拦截、Host 塞 Attack/Boost 到 Client 棋盘生效连锁、Client 退回退还 Host 手牌与能量并取消 Ready、跨玩家 Block/Energy 药水生效、停联机后粘性隔离不污染原版存档 |
-| **Phase 3：完整 Run 闭环 -> LAN MVP 交付** | 同 Seed 地图与 Host 领队选路；奖励/商店/事件/强化/休息节点独立操作 + 离场屏障；区域切换与通关/团灭结算；全 4 角色大厅与清晰可读 IMGUI 队友 HUD；LAN 打包脚本与文档 | ~1,600 C# + ~500 测试 | 中 | 双人通过 LAN / ZeroTier 完整打通一整张 Area（含商店、事件、精英、Boss），零污染原版存档 |
+| **Phase 3：完整 Run 闭环 -> LAN MVP 交付（已落地）** | 同 Seed 地图与 Host 领队选路；奖励/商店/事件/强化/休息节点独立操作 + 离场屏障；区域切换与通关/团灭结算；全 4 角色大厅与清晰可读 IMGUI 队友 HUD；`F9` 热键迁移与 720p 自适应；LAN MVP 打包脚本与文档（协议 `0.3.0`，Hook 41 个） | ~3,200 C# + ~1,000 测试 | 中 | 双人通过 LAN / ZeroTier 完整打通一整张 Area（含商店、事件、精英、Boss）并同步进入 Area 2，零污染原版存档；`scripts/e2e_phase3_runloop.py` 与 `scripts/package-lan-mvp.sh` 全绿 |
 | **Phase 4：正式分发版（Steam P2P + 重连 + UI 升级）** | `DitdCoop.Transport.Steam`（`SteamMatchmaking` + `SteamNetworkingMessages` + 好友邀请）；战斗内断线重连（`SaveActiveRun` + `BattleRejoinSnapshot`）；原生风格 Canvas/TMP HUD 升级；Vanilla/Co-op 一键切换脚本 | ~1,800 C# + ~400 测试 | 中高 | 真双 Steam 账号免配置跨网联机；战斗中强退 Client 可重连恢复 |
 | **Phase 5（远期扩展）** | 拆分为独立 `ditd-framework`（NuGet）与 `ditd-coop` 双仓；基于 `IEnemyTargetPolicy` 实现**动态怪物 AI 选目标 + 意图更新博弈模式**；扩展 3~4 人联机测试 | 视需求 | 中 | 独立发包与扩展模式可切换 |
 
@@ -234,12 +235,9 @@ flowchart TB
 
 ---
 
-## 10. 研发执行模式定稿（Neon 总调度 + 外部 `pi` 默认模型）
+## 10. 研发执行模式定稿（总调度 + 编码代理 + 独立只读审查）
 
-已验证本机 `pi` 配置（`/home/fcmp4/.pi/agent/settings.json`）：
-- 默认 Provider：`ollama-cloud`
-- 默认 Model：`deepseek-v4.1-flash:1214`（`defaultThinkingLevel: high`）
-- 隔离环境调用方式：`/home/fcmp4/.local/bin/pi --agent-dir /home/fcmp4/.pi/agent -p "<精确任务卡>"`
+研发流程采用总调度拆解任务、编码代理按任务卡实现、独立只读审查代理复核 diff 的模式；具体本机代理配置与个人路径不写入仓库文档。
 
 ### 10.1 明确分工流水线（不切 agy 内部 Orchestrator）
 

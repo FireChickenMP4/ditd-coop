@@ -79,8 +79,8 @@ public class Phase25ProtocolTests
         Assert.Equal(supportReject, decodedSupportReject);
 
         // 新增协议消息后必须升级版本，避免旧端静默丢弃新消息
-        Assert.Equal("0.2.0", ProtocolVersions.ProtocolVersion);
-        Assert.Equal("0.2.0", ProtocolVersions.CoopVersion);
+        Assert.Equal("0.3.0", ProtocolVersions.ProtocolVersion);
+        Assert.Equal("0.3.0", ProtocolVersions.CoopVersion);
 
         // 赠骰属性快照随消息往返，保证接收端重建 ActiveDice 时词条不丢失
         var withProps = place with { Properties = new List<string> { "perm:Heavy", "temp:Grow" } };

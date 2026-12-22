@@ -233,3 +233,43 @@ public sealed record SupportPotionRejectMessage(
     int FromPlayerId,
     int ToPlayerId,
     string Reason);
+
+// Phase 3: 大厅角色/难度、地图领队、节点离场屏障、区域切换与整局结算消息。
+public sealed record LobbyUpdateMessage(
+    int PlayerId,
+    string? Name = null,
+    string? CharacterName = null,
+    bool? Ready = null,
+    string? Difficulty = null);
+
+public sealed record MapMoveMessage(
+    int MoveSeq,
+    int AreaIndex,
+    int TargetX,
+    int TargetY,
+    string TileType);
+
+public sealed record NodeBarrierMessage(
+    int NodeSeq,
+    string NodeType,
+    int CoordX,
+    int CoordY,
+    int PlayerId,
+    bool Ready);
+
+public sealed record NodeBarrierReleaseMessage(
+    int NodeSeq,
+    string NodeType,
+    int CoordX,
+    int CoordY);
+
+public sealed record AreaTransitionMessage(
+    int FromAreaIndex,
+    int ToAreaIndex,
+    string AreaTitle);
+
+public sealed record RunFinishedMessage(
+    bool Victory,
+    string Reason,
+    int AreaIndex,
+    int BattlesWon);

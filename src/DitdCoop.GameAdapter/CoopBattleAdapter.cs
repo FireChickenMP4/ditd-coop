@@ -364,15 +364,7 @@ public sealed class CoopBattleAdapter : System.IDisposable
             _victoryNotifiedBattleId = 0;
             EnqueueCleanupSupportState("new_run");
 
-            Difficulty.Level diff = Difficulty.Level.D1;
-            if (!Enum.TryParse(msg.Difficulty, true, out diff))
-                diff = Difficulty.Level.D1;
-
-            EnqueueSceneAction(() =>
-            {
-                if (!SafeGameApi.StartRunProgrammatically(Player.CharacterName.Cinder, diff, skipTransition: true))
-                    MelonLogger.Warning("[CoopBattleAdapter] StartRunProgrammatically failed on RunStart");
-            });
+            // 实际开局由 CoopRunAdapter 按大厅各自角色调用 StartRunProgrammatically，此处只做战斗状态复位
         }
         catch (Exception ex)
         {
@@ -939,12 +931,19 @@ public sealed class CoopBattleAdapter : System.IDisposable
 
                     if (dto.IsDead)
                     {
+                        // 先走原生 Death 清理敌方站位与死亡连锁，再同步血量与格挡；
+                        // 若先 SetEnemyHealth(0) 会让 enemy.IsDead 变真而跳过 Death，导致下一场战斗敌方站位未释放。
+                        bool wasAlive = false;
+                        try { wasAlive = !enemy.IsDead; } catch { wasAlive = false; }
+                        if (wasAlive)
+                            SafeGameApi.KillEnemyAuthoritatively(enemy);
                         SafeGameApi.SetEnemyHealth(enemy, dto.ScaledMaxHp, 0);
                         // 保留账本中的剩余格挡，保证死亡实体与权威快照哈希字段一致
                         SafeGameApi.SetEnemyBlock(enemy, dto.CurrentBlock);
-                        if (!enemy.IsDead)
-                            SafeGameApi.KillEnemyAuthoritatively(enemy);
                         SafeGameApi.SyncEnemyModifiers(enemy, targetModifiers);
+                        // 显式释放敌方站位，保证连续多场战斗新敌人有槽位生成
+                        if (wasAlive)
+                            SafeGameApi.RemoveEnemyFromBattle(bs, enemy);
                     }
                     else
                     {
@@ -2069,6 +2068,26 @@ public sealed class CoopBattleAdapter : System.IDisposable
         catch (Exception ex)
         {
             MelonLogger.Warning($"[CoopBattleAdapter] ForceUnlockLocalBarriers failed: {ex.Message}");
+        }
+    }
+
+    /// <summary>战斗结束返回地图或进入战后奖励时清理上一战场景映射与屏障瞬态，供多战循环零污染复用。</summary>
+    public void OnReturnedToMap()
+    {
+        try
+        {
+            if (_disposed) return;
+            ResetBattleSceneState();
+            _currentActiveBattleId = 0;
+            _pendingEnemyDelta = null;
+            _isLocalDowned = false;
+            _teamDefeated = false;
+            _victoryNotifiedBattleId = 0;
+            MelonLogger.Msg("[CoopBattleAdapter] returned to map, battle state reset");
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopBattleAdapter] OnReturnedToMap failed: {ex.Message}");
         }
     }
 

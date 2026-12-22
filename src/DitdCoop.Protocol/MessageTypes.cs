@@ -32,4 +32,10 @@ public static class MessageTypes
     public const string SupportPotionUse = "SupportPotionUse";
     public const string SupportPotionAck = "SupportPotionAck";
     public const string SupportPotionReject = "SupportPotionReject";
+    public const string LobbyUpdate = "LobbyUpdate";
+    public const string MapMove = "MapMove";
+    public const string NodeBarrier = "NodeBarrier";
+    public const string NodeBarrierRelease = "NodeBarrierRelease";
+    public const string AreaTransition = "AreaTransition";
+    public const string RunFinished = "RunFinished";
 }

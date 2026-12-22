@@ -32,10 +32,21 @@ public sealed class CoopSession
 
     private readonly ITransport _transport;
     private readonly string _localPlayerName;
-    private readonly string _localCharacter;
+    private string _localCharacter;
     private readonly int _maxPlayers;
     private readonly EnemyLedger _ledger = new();
     private readonly TurnBarrierCoordinator _barrier = new();
+    private readonly NodeBarrierCoordinator _nodeBarrier = new();
+    private readonly Dictionary<(int NodeSeq, string NodeType, int CoordX, int CoordY), NodeBarrierReleaseMessage> _nodeBarrierReleases = new();
+    private readonly HashSet<(int NodeSeq, string NodeType, int CoordX, int CoordY)> _releasedNodeKeys = new();
+    private readonly Dictionary<(int NodeSeq, string NodeType, int CoordX, int CoordY), NodeBarrierMessage> _nodeBarrierReadyMessages = new();
+    private NodeBarrierMessage? _pendingNodeBarrier;
+    private NodeBarrierReleaseMessage? _latestNodeBarrierRelease;
+    private MapMoveMessage? _latestMapMove;
+    private int _mapMoveSeq;
+    private int _currentAreaIndex;
+    private string _currentAreaTitle = string.Empty;
+    private RunFinishedMessage? _lastRunSummary;
     private readonly EnemyPhaseCoordinator _enemyPhase = new();
     private readonly Dictionary<int, TeammateStatusMessage> _teammates = new();
     private readonly Dictionary<(int BattleId, int TurnNumber, TurnBarrierPhase Phase), TurnBarrierReleaseMessage> _releasedMessages = new();
@@ -98,7 +109,9 @@ public sealed class CoopSession
 
         IsHost = isHost;
         _localPlayerName = localPlayerName;
-        _localCharacter = localCharacter;
+        _localCharacter = TryNormalizeCharacterName(localCharacter, out string normalizedCharacter)
+            ? normalizedCharacter
+            : "Cinder";
         _maxPlayers = maxPlayers;
         // Host 固定 1 号；Client 握手分配前为默认 0
         _localPlayerId = isHost ? new PlayerId(1) : default;
@@ -125,6 +138,15 @@ public sealed class CoopSession
             ? new List<int>(_lobbyState.AttackOrder)
             : GetLobbyPlayerIdsRaw();
     public IReadOnlyList<int> DownedPlayerIds => _downedPlayers.OrderBy(id => id).ToArray();
+    public string LocalCharacter => _localCharacter;
+    public MapMoveMessage? LatestMapMove => _latestMapMove;
+    public int MapMoveSeq => _mapMoveSeq;
+    public int CurrentAreaIndex => _currentAreaIndex;
+    public string CurrentAreaTitle => _currentAreaTitle;
+    public RunFinishedMessage? LastRunSummary => _lastRunSummary;
+    public NodeBarrierReleaseMessage? LatestNodeBarrierRelease => _latestNodeBarrierRelease;
+    public bool IsNodeBarrierWaiting => _nodeBarrier.HasKey && !_nodeBarrier.IsReleased;
+    public string CurrentNodeBarrierType => _nodeBarrier.HasKey ? _nodeBarrier.NodeType : string.Empty;
     /// <summary>Host 侧由适配层注入药水效果校验器（校验 PotionTitle 与 Effects 匹配，关闭客户端伪造空间）。</summary>
     public void SetSupportPotionValidator(Func<SupportPotionUseMessage, string?>? validator)
     {
@@ -152,7 +174,6 @@ public sealed class CoopSession
         return _releasedKeys.Contains((battleId, turnNumber, phase));
     }
 
-    public event Action<LobbyStateMessage>? LobbyUpdated;
     public event Action<string>? HandshakeRejected;
     public event Action<RunStartMessage>? RunStartReceived;
     public event Action<BattleInitMessage>? BattleInitialized;
@@ -175,6 +196,12 @@ public sealed class CoopSession
     public event Action<SupportPotionUseMessage>? SupportPotionReceived;
     public event Action<SupportPotionAckMessage>? SupportPotionAckReceived;
     public event Action<SupportPotionRejectMessage>? SupportPotionRejectReceived;
+    public event Action<LobbyStateMessage>? LobbyUpdated;
+    public event Action<MapMoveMessage>? MapMoveReceived;
+    public event Action<NodeBarrierStatus>? NodeBarrierUpdated;
+    public event Action<NodeBarrierReleaseMessage>? NodeBarrierReleased;
+    public event Action<AreaTransitionMessage>? AreaTransitionReceived;
+    public event Action<RunFinishedMessage>? RunFinishedReceived;
 
     public async Task StartAsync(CancellationToken ct = default)
     {
@@ -220,6 +247,7 @@ public sealed class CoopSession
         _connectingStartedUtcMs = 0;
         _lastResyncRequestUtcMs = 0;
         _downedPlayers.Clear();
+        _teammates.Clear();
         _support.ClearBattleState();
         _processedGiftPlaceIds.Clear();
         _processedGiftRejectIds.Clear();
@@ -235,6 +263,17 @@ public sealed class CoopSession
         _peerDisconnectNotified = false;
         _peerDisconnectedReason = null;
         _barrier.Reset(0, 0, TurnBarrierPhase.SelectReady);
+        _nodeBarrier.Reset();
+        _nodeBarrierReleases.Clear();
+        _releasedNodeKeys.Clear();
+        _nodeBarrierReadyMessages.Clear();
+        _pendingNodeBarrier = null;
+        _latestNodeBarrierRelease = null;
+        _latestMapMove = null;
+        _mapMoveSeq = 0;
+        _currentAreaIndex = 0;
+        _currentAreaTitle = string.Empty;
+        _lastRunSummary = null;
         _localPlayerId = IsHost ? new PlayerId(1) : default;
     }
 
@@ -284,6 +323,163 @@ public sealed class CoopSession
         ProcessPendingDisconnect();
     }
 
+    /// <summary>
+    /// 更新本地玩家在大厅中的角色/Ready；Host 可同时更新难度，Client 通过 LobbyUpdate 提交由 Host 校验广播。
+    /// 合法角色白名单为 Cinder/Lisver/Nera/Mango，非法角色名由 Host 拒绝并记录 LastError。
+    /// </summary>
+    public bool UpdateLocalLobbyProfile(string? characterName = null, bool? ready = null, string? difficulty = null)
+    {
+        if (_state != CoopSessionState.Lobby)
+        {
+            _lastError = "lobby_update_requires_lobby";
+            return false;
+        }
+
+        string? normalizedCharacter = null;
+        if (characterName != null)
+        {
+            if (!TryNormalizeCharacterName(characterName, out normalizedCharacter))
+            {
+                _lastError = "invalid_character";
+                Log($"reject invalid lobby character '{characterName}'");
+                return false;
+            }
+        }
+
+        if (!IsHost)
+        {
+            // 客户端只提交本地玩家字段，难度与角色合法性最终由 Host 裁决
+            var update = new LobbyUpdateMessage(
+                _localPlayerId.Value,
+                null,
+                characterName,
+                ready,
+                null);
+            SendEnvelope(MessageTypes.LobbyUpdate, EnvelopeCodec.EncodePayload(update));
+            Log($"lobby update sent ready={ready?.ToString() ?? "-"} char={characterName ?? "-"}");
+            return true;
+        }
+
+        ApplyHostLobbyUpdate(_localPlayerId.Value, null, normalizedCharacter, ready, difficulty);
+        return true;
+    }
+
+    /// <summary>Host 领队选路：在 InRun 态单调递增 MoveSeq 并广播 MapMove，Client 禁止调用。</summary>
+    public void RequestMapMove(int areaIndex, int targetX, int targetY, string tileType)
+    {
+        if (!IsHost) throw new InvalidOperationException("only host can request map move");
+        if (_state != CoopSessionState.InRun)
+            throw new InvalidOperationException("map move is only allowed in run state");
+        string normalizedType = string.IsNullOrWhiteSpace(tileType) ? "Unknown" : tileType.Trim();
+        _mapMoveSeq++;
+        _currentAreaIndex = areaIndex;
+        var message = new MapMoveMessage(_mapMoveSeq, areaIndex, targetX, targetY, normalizedType);
+        _latestMapMove = message;
+        SendEnvelope(MessageTypes.MapMove, EnvelopeCodec.EncodePayload(message));
+        MapMoveReceived?.Invoke(message);
+        Log($"map move seq={message.MoveSeq} area={areaIndex} coord=({targetX},{targetY}) type={normalizedType}");
+    }
+
+    /// <summary>上报节点离场屏障 Ready 状态；Host 本地环回同一入口，Client 发给 Host 仲裁。</summary>
+    public void SetNodeBarrierReady(int nodeSeq, string nodeType, int coordX, int coordY, bool ready)
+    {
+        string normalizedType = string.IsNullOrWhiteSpace(nodeType) ? "Unknown" : nodeType.Trim();
+        var message = new NodeBarrierMessage(
+            nodeSeq,
+            normalizedType,
+            coordX,
+            coordY,
+            _localPlayerId.Value,
+            ready);
+        if (IsHost)
+        {
+            HandleNodeBarrierOnHost(message, null);
+        }
+        else
+        {
+            _pendingNodeBarrier = ready ? message : null;
+            SendEnvelope(MessageTypes.NodeBarrier, EnvelopeCodec.EncodePayload(message));
+        }
+    }
+
+    /// <summary>Client 重发仍在等待的节点屏障；Host 收到已释放节点会幂等补发释放消息。</summary>
+    public void ResendPendingNodeBarrierState()
+    {
+        if (IsHost) return;
+        NodeBarrierMessage? pending = _pendingNodeBarrier;
+        if (pending == null) return;
+        var key = (pending.NodeSeq, pending.NodeType, pending.CoordX, pending.CoordY);
+        if (_releasedNodeKeys.Contains(key)) return;
+        SendEnvelope(MessageTypes.NodeBarrier, EnvelopeCodec.EncodePayload(pending));
+        Log($"resend pending node barrier seq={pending.NodeSeq} type={pending.NodeType}");
+    }
+
+    /// <summary>
+    /// 战斗结束切回 InRun：保留 Seed/AttackOrder/大厅成员/血量与 MapMoveSeq，
+    /// 清理上一场战斗的敌人账本、回合/敌方阶段屏障与赠骰瞬态状态。
+    /// </summary>
+    public void NotifyBattleEnded(int battleId)
+    {
+        if (_state == CoopSessionState.InRun) return;
+        if (_state != CoopSessionState.InBattle)
+        {
+            Log($"ignore NotifyBattleEnded outside battle state={_state} battle={battleId}");
+            return;
+        }
+        _ledger.Reset();
+        _latestEnemySnapshot = null;
+        _latestBarrierRelease = null;
+        _pendingBarrier = null;
+        _releasedKeys.Clear();
+        _releasedMessages.Clear();
+        _downedPlayers.Clear();
+        _support.ClearBattleState();
+        _processedGiftPlaceIds.Clear();
+        _processedGiftRejectIds.Clear();
+        _processedSupportRejectIds.Clear();
+        _processedDonationIds.Clear();
+        _seenEnemyPhaseGrants.Clear();
+        _enemyPhase.Reset();
+        _activeEnemyPhaseDefenderId = 0;
+        _activeEnemyPhaseName = null;
+        _latestEnemyPhaseGrant = null;
+        _teamDefeated = false;
+        _battleVictoryNotifiedId = 0;
+        _barrier.Reset(0, 0, TurnBarrierPhase.SelectReady);
+        _currentBattleId = 0;
+        _currentTurnNumber = 0;
+        _state = CoopSessionState.InRun;
+        Log($"battle ended -> InRun battle={battleId}");
+    }
+
+    /// <summary>Host 广播区域切换（Area 1 -> Area 2），两端同步更新当前区域。</summary>
+    public void HostNotifyAreaTransition(int fromAreaIndex, int toAreaIndex, string areaTitle)
+    {
+        if (!IsHost) throw new InvalidOperationException("only host can notify area transition");
+        string title = areaTitle ?? string.Empty;
+        var message = new AreaTransitionMessage(fromAreaIndex, toAreaIndex, title);
+        _currentAreaIndex = toAreaIndex;
+        _currentAreaTitle = title;
+        SendEnvelope(MessageTypes.AreaTransition, EnvelopeCodec.EncodePayload(message));
+        AreaTransitionReceived?.Invoke(message);
+        Log($"area transition {fromAreaIndex}->{toAreaIndex} title={title}");
+    }
+
+    /// <summary>Host 广播整局结算并切回 Lobby，允许玩家返回大厅开启下一局。</summary>
+    public void HostNotifyRunFinished(bool victory, string reason, int areaIndex, int battlesWon)
+    {
+        if (!IsHost) throw new InvalidOperationException("only host can notify run finished");
+        string normalizedReason = string.IsNullOrWhiteSpace(reason) ? (victory ? "victory" : "defeat") : reason.Trim();
+        var message = new RunFinishedMessage(victory, normalizedReason, areaIndex, battlesWon);
+        _lastRunSummary = message;
+        _currentAreaIndex = areaIndex;
+        SendEnvelope(MessageTypes.RunFinished, EnvelopeCodec.EncodePayload(message));
+        ResetRunTransientState();
+        _state = CoopSessionState.Lobby;
+        RunFinishedReceived?.Invoke(message);
+        Log($"run finished victory={victory} reason={normalizedReason} area={areaIndex} battles={battlesWon}");
+    }
+
     /// <summary>Host 发起一局联机；拒绝保留种子 -1 与 999（游戏内特殊种子语义）。</summary>
     public void RequestStartRun(int sessionSeed, string difficulty = DefaultDifficulty)
     {
@@ -309,6 +505,17 @@ public sealed class CoopSession
         {
             _lobbyState = new LobbyStateMessage(_lobbyState.MaxPlayers, difficulty, players, attackOrder);
         }
+
+        _mapMoveSeq = 0;
+        _latestMapMove = null;
+        _currentAreaIndex = 0;
+        _currentAreaTitle = string.Empty;
+        _lastRunSummary = null;
+        _nodeBarrier.Reset();
+        _nodeBarrierReleases.Clear();
+        _releasedNodeKeys.Clear();
+        _nodeBarrierReadyMessages.Clear();
+        _latestNodeBarrierRelease = null;
 
         var message = new RunStartMessage(sessionSeed, difficulty, players, attackOrder);
         _state = CoopSessionState.InRun;
@@ -959,6 +1166,30 @@ public sealed class CoopSession
                 HandleSupportPotionRejectOnClient(EnvelopeCodec.DecodePayload<SupportPotionRejectMessage>(envelope.PayloadJson), envelope.SenderId);
                 break;
 
+            case MessageTypes.LobbyUpdate:
+                HandleLobbyUpdateOnHost(EnvelopeCodec.DecodePayload<LobbyUpdateMessage>(envelope.PayloadJson), envelope.SenderId);
+                break;
+
+            case MessageTypes.MapMove:
+                HandleMapMoveOnClient(EnvelopeCodec.DecodePayload<MapMoveMessage>(envelope.PayloadJson), envelope.SenderId);
+                break;
+
+            case MessageTypes.NodeBarrier:
+                HandleNodeBarrierOnHost(EnvelopeCodec.DecodePayload<NodeBarrierMessage>(envelope.PayloadJson), envelope.SenderId);
+                break;
+
+            case MessageTypes.NodeBarrierRelease:
+                HandleNodeBarrierReleaseOnClient(EnvelopeCodec.DecodePayload<NodeBarrierReleaseMessage>(envelope.PayloadJson), envelope.SenderId);
+                break;
+
+            case MessageTypes.AreaTransition:
+                HandleAreaTransitionOnClient(EnvelopeCodec.DecodePayload<AreaTransitionMessage>(envelope.PayloadJson), envelope.SenderId);
+                break;
+
+            case MessageTypes.RunFinished:
+                HandleRunFinishedOnClient(EnvelopeCodec.DecodePayload<RunFinishedMessage>(envelope.PayloadJson), envelope.SenderId);
+                break;
+
             default:
                 Log($"unknown message type: {envelope.MsgType}");
                 break;
@@ -1004,7 +1235,7 @@ public sealed class CoopSession
         }
 
         string remoteName = string.IsNullOrWhiteSpace(hello.PlayerName) ? $"Player{assignedId}" : hello.PlayerName;
-        players.Add(new LobbyPlayerInfo(assignedId, remoteName, _localCharacter, false));
+        players.Add(new LobbyPlayerInfo(assignedId, remoteName, "Cinder", false));
         List<int> attackOrder = players.Select(p => p.PlayerId).ToList();
         _lobbyState = new LobbyStateMessage(_maxPlayers, _lobbyState?.Difficulty ?? DefaultDifficulty, players, attackOrder);
         MarkPeerConnected();
@@ -1084,6 +1315,19 @@ public sealed class CoopSession
     {
         if (IsHost) return;
         _lobbyState = lobby;
+        List<LobbyPlayerInfo>? lobbyPlayers = lobby.Players;
+        if (_localPlayerId.Value > 0 && lobbyPlayers != null)
+        {
+            foreach (LobbyPlayerInfo player in lobbyPlayers)
+            {
+                if (player.PlayerId == _localPlayerId.Value
+                    && TryNormalizeCharacterName(player.CharacterName, out string normalized))
+                {
+                    _localCharacter = normalized;
+                    break;
+                }
+            }
+        }
         if (_state == CoopSessionState.Connecting) _state = CoopSessionState.Lobby;
         RaiseLobbyUpdated();
         Log($"lobby updated, players={lobby.Players.Count}");
@@ -1096,6 +1340,341 @@ public sealed class CoopSession
         _state = CoopSessionState.InRun;
         RunStartReceived?.Invoke(message);
         Log($"run start received seed={message.SessionSeed} difficulty={message.Difficulty}");
+    }
+
+    private void HandleLobbyUpdateOnHost(LobbyUpdateMessage message, int? senderId = null)
+    {
+        if (!IsHost) return;
+        if (senderId.HasValue)
+        {
+            if (!IsExpectedPeerSender(senderId.Value))
+            {
+                Log($"ignore lobby update from unexpected sender {senderId.Value}");
+                return;
+            }
+            message = message with { PlayerId = senderId.Value };
+        }
+        if (_state != CoopSessionState.Lobby)
+        {
+            Log($"ignore lobby update outside lobby state={_state}");
+            return;
+        }
+
+        string? normalizedCharacter = null;
+        if (message.CharacterName != null)
+        {
+            if (!TryNormalizeCharacterName(message.CharacterName, out normalizedCharacter))
+            {
+                _lastError = "invalid_character";
+                Log($"reject lobby update invalid character '{message.CharacterName}' player={message.PlayerId}");
+                return;
+            }
+        }
+
+        // 客户端提交的 Difficulty 不生效，仅 Host 本地入口或 Host LobbyUpdate 才能改难度
+        ApplyHostLobbyUpdate(message.PlayerId, message.Name, normalizedCharacter, message.Ready, senderId.HasValue ? null : message.Difficulty);
+    }
+
+    private void ApplyHostLobbyUpdate(
+        int playerId,
+        string? name,
+        string? normalizedCharacter,
+        bool? ready,
+        string? difficulty)
+    {
+        if (_lobbyState == null) return;
+        List<LobbyPlayerInfo> players = new(_lobbyState.Players);
+        int index = players.FindIndex(p => p.PlayerId == playerId);
+        if (index < 0)
+        {
+            _lastError = "unknown_lobby_player";
+            Log($"ignore lobby update for unknown player={playerId}");
+            return;
+        }
+
+        LobbyPlayerInfo current = players[index];
+        string newName = string.IsNullOrWhiteSpace(name) ? current.Name : name!.Trim();
+        string newCharacter = normalizedCharacter ?? current.CharacterName;
+        bool newReady = ready ?? current.Ready;
+        players[index] = new LobbyPlayerInfo(playerId, newName, newCharacter, newReady);
+        if (playerId == _localPlayerId.Value)
+            _localCharacter = newCharacter;
+
+        string newDifficulty = _lobbyState.Difficulty;
+        if (!string.IsNullOrWhiteSpace(difficulty))
+            newDifficulty = difficulty!.Trim();
+
+        _lobbyState = new LobbyStateMessage(
+            _lobbyState.MaxPlayers,
+            newDifficulty,
+            players,
+            new List<int>(_lobbyState.AttackOrder));
+        SendEnvelope(MessageTypes.LobbyState, EnvelopeCodec.EncodePayload(_lobbyState));
+        RaiseLobbyUpdated();
+        Log($"lobby updated player={playerId} char={newCharacter} ready={newReady} difficulty={newDifficulty}");
+    }
+
+    private void HandleMapMoveOnClient(MapMoveMessage message, int? senderId = null)
+    {
+        if (IsHost) return;
+        if (senderId.HasValue && !IsExpectedPeerSender(senderId.Value))
+        {
+            Log($"ignore map move from unexpected sender {senderId.Value}");
+            return;
+        }
+        if (_state != CoopSessionState.InRun)
+        {
+            Log($"ignore map move outside InRun state={_state}");
+            return;
+        }
+        if (message.MoveSeq <= _mapMoveSeq) return;
+        _mapMoveSeq = message.MoveSeq;
+        _latestMapMove = message;
+        _currentAreaIndex = message.AreaIndex;
+        MapMoveReceived?.Invoke(message);
+        Log($"map move received seq={message.MoveSeq} area={message.AreaIndex} coord=({message.TargetX},{message.TargetY}) type={message.TileType}");
+    }
+
+    private void HandleNodeBarrierOnHost(NodeBarrierMessage message, int? senderId = null)
+    {
+        if (!IsHost) return;
+        if (senderId.HasValue)
+        {
+            if (!IsExpectedPeerSender(senderId.Value))
+            {
+                Log($"ignore node barrier from unexpected sender {senderId.Value}");
+                return;
+            }
+            message = message with { PlayerId = senderId.Value };
+        }
+        if (_state != CoopSessionState.InRun && _state != CoopSessionState.InBattle)
+        {
+            Log($"ignore node barrier outside run state={_state}");
+            return;
+        }
+        string nodeType = string.IsNullOrWhiteSpace(message.NodeType) ? "Unknown" : message.NodeType.Trim();
+        message = message with { NodeType = nodeType };
+        var key = (message.NodeSeq, message.NodeType, message.CoordX, message.CoordY);
+
+        // 已释放节点的重发请求直接幂等补发释放消息，防止丢包导致一端永久等待
+        if (_nodeBarrierReleases.TryGetValue(key, out NodeBarrierReleaseMessage? existingRelease)
+            && existingRelease != null)
+        {
+            Log($"re-send node barrier release seq={message.NodeSeq} type={message.NodeType}");
+            SendEnvelope(MessageTypes.NodeBarrierRelease, EnvelopeCodec.EncodePayload(existingRelease));
+            return;
+        }
+
+        if (_nodeBarrier.HasKey && !_nodeBarrier.Matches(key.Item1, key.Item2, key.Item3, key.Item4)
+            && key.NodeSeq <= _nodeBarrier.NodeSeq)
+        {
+            // 同一节点在两端可能因收尾入口不同得到 BattleReward/Loot 别名；以 Host 当前屏障为准归并，
+            // 避免同 seq 不同别名被当作 stale 永久丢弃导致双方死锁。
+            if (key.NodeSeq == _nodeBarrier.NodeSeq
+                && key.CoordX == _nodeBarrier.CoordX
+                && key.CoordY == _nodeBarrier.CoordY
+                && AreEquivalentNodeTypes(key.NodeType, _nodeBarrier.NodeType))
+            {
+                message = message with { NodeType = _nodeBarrier.NodeType };
+                key = (message.NodeSeq, message.NodeType, message.CoordX, message.CoordY);
+            }
+            else
+            {
+                Log($"ignore stale node barrier seq={key.NodeSeq} type={key.NodeType} current={_nodeBarrier.NodeSeq}");
+                return;
+            }
+        }
+
+        List<PlayerId> activePlayers = GetLobbyPlayerIdsRaw().Select(id => new PlayerId(id)).ToList();
+        PlayerId player = new(message.PlayerId);
+        if (!activePlayers.Contains(player))
+        {
+            Log($"ignore node barrier from inactive player {message.PlayerId}");
+            return;
+        }
+
+        bool released = _nodeBarrier.SetPlayerReady(
+            message.NodeSeq,
+            message.NodeType,
+            message.CoordX,
+            message.CoordY,
+            player,
+            message.Ready,
+            activePlayers);
+
+        if (message.Ready)
+            _nodeBarrierReadyMessages[key] = message;
+        else
+            _nodeBarrierReadyMessages.Remove(key);
+
+        if (released)
+        {
+            var release = new NodeBarrierReleaseMessage(
+                message.NodeSeq,
+                message.NodeType,
+                message.CoordX,
+                message.CoordY);
+            _nodeBarrierReleases[key] = release;
+            _releasedNodeKeys.Add(key);
+            _latestNodeBarrierRelease = release;
+            SendEnvelope(MessageTypes.NodeBarrierRelease, EnvelopeCodec.EncodePayload(release));
+            RaiseNodeBarrierUpdated(activePlayers, released: true, release);
+            NodeBarrierReleased?.Invoke(release);
+            Log($"node barrier released seq={release.NodeSeq} type={release.NodeType} coord=({release.CoordX},{release.CoordY})");
+            return;
+        }
+
+        RaiseNodeBarrierUpdated(activePlayers, released: false, null);
+        Log($"node barrier ready player={message.PlayerId} ready={message.Ready} seq={message.NodeSeq} type={message.NodeType}");
+    }
+
+    private void HandleNodeBarrierReleaseOnClient(NodeBarrierReleaseMessage message, int? senderId = null)
+    {
+        if (IsHost) return;
+        if (senderId.HasValue && !IsExpectedPeerSender(senderId.Value))
+        {
+            Log($"ignore node barrier release from unexpected sender {senderId.Value}");
+            return;
+        }
+        if (message.NodeSeq <= 0) return;
+        string nodeType = string.IsNullOrWhiteSpace(message.NodeType) ? "Unknown" : message.NodeType.Trim();
+        var key = (message.NodeSeq, nodeType, message.CoordX, message.CoordY);
+        if (!_releasedNodeKeys.Add(key))
+        {
+            Log($"ignore duplicate node barrier release seq={message.NodeSeq} type={nodeType}");
+            return;
+        }
+        var normalized = message with { NodeType = nodeType };
+        _nodeBarrierReleases[key] = normalized;
+        _latestNodeBarrierRelease = normalized;
+        if (_pendingNodeBarrier is NodeBarrierMessage pending
+            && pending.NodeSeq == normalized.NodeSeq
+            && pending.CoordX == normalized.CoordX
+            && pending.CoordY == normalized.CoordY)
+        {
+            _pendingNodeBarrier = null;
+        }
+        List<PlayerId> activePlayers = GetLobbyPlayerIdsRaw().Select(id => new PlayerId(id)).ToList();
+        RaiseNodeBarrierUpdated(activePlayers, released: true, normalized);
+        NodeBarrierReleased?.Invoke(normalized);
+        Log($"node barrier release received seq={normalized.NodeSeq} type={normalized.NodeType} coord=({normalized.CoordX},{normalized.CoordY})");
+    }
+
+    private void RaiseNodeBarrierUpdated(
+        IReadOnlyList<PlayerId> activePlayers,
+        bool released,
+        NodeBarrierReleaseMessage? release)
+    {
+        int nodeSeq = release?.NodeSeq ?? _nodeBarrier.NodeSeq;
+        string nodeType = release?.NodeType ?? _nodeBarrier.NodeType;
+        int coordX = release?.CoordX ?? _nodeBarrier.CoordX;
+        int coordY = release?.CoordY ?? _nodeBarrier.CoordY;
+        List<int> ready = new();
+        if (released)
+        {
+            foreach (PlayerId p in activePlayers) ready.Add(p.Value);
+        }
+        else
+        {
+            foreach (int id in GetLobbyPlayerIdsRaw().OrderBy(id => id))
+            {
+                if (_nodeBarrier.IsPlayerReady(new PlayerId(id))) ready.Add(id);
+            }
+        }
+        List<int> waiting = new();
+        if (!released)
+        {
+            foreach (PlayerId p in _nodeBarrier.WaitingPlayers(activePlayers))
+                waiting.Add(p.Value);
+        }
+        NodeBarrierUpdated?.Invoke(new NodeBarrierStatus(nodeSeq, nodeType, coordX, coordY, ready, waiting, released));
+    }
+
+    private void HandleAreaTransitionOnClient(AreaTransitionMessage message, int? senderId = null)
+    {
+        if (IsHost) return;
+        if (senderId.HasValue && !IsExpectedPeerSender(senderId.Value))
+        {
+            Log($"ignore area transition from unexpected sender {senderId.Value}");
+            return;
+        }
+        _currentAreaIndex = message.ToAreaIndex;
+        _currentAreaTitle = message.AreaTitle ?? string.Empty;
+        AreaTransitionReceived?.Invoke(message);
+        Log($"area transition received {message.FromAreaIndex}->{message.ToAreaIndex} title={message.AreaTitle}");
+    }
+
+    private void HandleRunFinishedOnClient(RunFinishedMessage message, int? senderId = null)
+    {
+        if (IsHost) return;
+        if (senderId.HasValue && !IsExpectedPeerSender(senderId.Value))
+        {
+            Log($"ignore run finished from unexpected sender {senderId.Value}");
+            return;
+        }
+        _lastRunSummary = message;
+        _currentAreaIndex = message.AreaIndex;
+        ResetRunTransientState();
+        _state = CoopSessionState.Lobby;
+        RunFinishedReceived?.Invoke(message);
+        Log($"run finished received victory={message.Victory} reason={message.Reason} area={message.AreaIndex} battles={message.BattlesWon}");
+    }
+
+    private void ResetRunTransientState()
+    {
+        _nodeBarrier.Reset();
+        _nodeBarrierReleases.Clear();
+        _releasedNodeKeys.Clear();
+        _nodeBarrierReadyMessages.Clear();
+        _pendingNodeBarrier = null;
+        _latestNodeBarrierRelease = null;
+        _latestMapMove = null;
+        _ledger.Reset();
+        _latestEnemySnapshot = null;
+        _latestBarrierRelease = null;
+        _pendingBarrier = null;
+        _releasedKeys.Clear();
+        _releasedMessages.Clear();
+        _downedPlayers.Clear();
+        _support.ClearBattleState();
+        _processedGiftPlaceIds.Clear();
+        _processedGiftRejectIds.Clear();
+        _processedSupportRejectIds.Clear();
+        _processedDonationIds.Clear();
+        _seenEnemyPhaseGrants.Clear();
+        _enemyPhase.Reset();
+        _activeEnemyPhaseDefenderId = 0;
+        _activeEnemyPhaseName = null;
+        _latestEnemyPhaseGrant = null;
+        _teamDefeated = false;
+        _battleVictoryNotifiedId = 0;
+        _barrier.Reset(0, 0, TurnBarrierPhase.SelectReady);
+        _currentBattleId = 0;
+        _currentTurnNumber = 0;
+    }
+
+    private static bool AreEquivalentNodeTypes(string left, string right)
+    {
+        if (string.Equals(left, right, StringComparison.Ordinal)) return true;
+        static bool IsBattlePair(string a, string b) =>
+            (a == "BattleReward" && b == "Loot") || (a == "Loot" && b == "BattleReward");
+        return IsBattlePair(left, right);
+    }
+
+    private static bool TryNormalizeCharacterName(string? raw, out string normalized)
+    {
+        normalized = string.Empty;
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        string trimmed = raw.Trim();
+        foreach (string candidate in new[] { "Cinder", "Lisver", "Nera", "Mango" })
+        {
+            if (string.Equals(trimmed, candidate, StringComparison.OrdinalIgnoreCase))
+            {
+                normalized = candidate;
+                return true;
+            }
+        }
+        return false;
     }
 
     private void HandleBattleInit(BattleInitMessage message)
@@ -1407,12 +1986,59 @@ public sealed class CoopSession
             return;
         }
         _lastResyncRequestUtcMs = NowMs();
-        if (_latestEnemySnapshot == null && _latestBarrierRelease == null && _latestEnemyPhaseGrant == null)
+        string reason = string.IsNullOrWhiteSpace(request.Reason) ? "resync_request" : request.Reason;
+        bool hasBattleState = _latestEnemySnapshot != null || _latestBarrierRelease != null || _latestEnemyPhaseGrant != null;
+        if (_state == CoopSessionState.InRun || _state == CoopSessionState.Lobby)
+        {
+            ResendRunState(reason);
+            if (!hasBattleState)
+            {
+                Log($"resync run state sent reason={reason}");
+                return;
+            }
+        }
+        if (!hasBattleState)
         {
             Log($"ignore resync request before battle reason={request.Reason}");
             return;
         }
-        ResendAuthoritativeState(string.IsNullOrWhiteSpace(request.Reason) ? "resync_request" : request.Reason);
+        ResendAuthoritativeState(reason);
+    }
+
+    private void ResendRunState(string reason)
+    {
+        bool sentLobby = false;
+        if (_lobbyState != null)
+        {
+            SendEnvelope(MessageTypes.LobbyState, EnvelopeCodec.EncodePayload(_lobbyState));
+            sentLobby = true;
+        }
+        bool sentMap = false;
+        if (_latestMapMove != null)
+        {
+            SendEnvelope(MessageTypes.MapMove, EnvelopeCodec.EncodePayload(_latestMapMove));
+            sentMap = true;
+        }
+        bool sentNode = false;
+        if (_latestNodeBarrierRelease != null)
+        {
+            SendEnvelope(MessageTypes.NodeBarrierRelease, EnvelopeCodec.EncodePayload(_latestNodeBarrierRelease));
+            sentNode = true;
+        }
+        bool sentArea = false;
+        if (_state == CoopSessionState.InRun && _currentAreaIndex > 0)
+        {
+            var areaMessage = new AreaTransitionMessage(Math.Max(0, _currentAreaIndex - 1), _currentAreaIndex, _currentAreaTitle);
+            SendEnvelope(MessageTypes.AreaTransition, EnvelopeCodec.EncodePayload(areaMessage));
+            sentArea = true;
+        }
+        bool sentFinish = false;
+        if (_state == CoopSessionState.Lobby && _lastRunSummary != null)
+        {
+            SendEnvelope(MessageTypes.RunFinished, EnvelopeCodec.EncodePayload(_lastRunSummary));
+            sentFinish = true;
+        }
+        Log($"resync run state sent reason={reason} lobby={sentLobby} map={sentMap} nodeRelease={sentNode} area={sentArea} finished={sentFinish}");
     }
 
     private void ResendAuthoritativeState(string reason)
@@ -1537,6 +2163,12 @@ public sealed class CoopSession
         _latestEnemyPhaseGrant = null;
         _teammates.Clear();
         _battleVictoryNotifiedId = 0;
+        _nodeBarrier.Reset();
+        _nodeBarrierReleases.Clear();
+        _releasedNodeKeys.Clear();
+        _nodeBarrierReadyMessages.Clear();
+        _pendingNodeBarrier = null;
+        _latestNodeBarrierRelease = null;
         if (!IsHost) _lobbyState = null;
     }
 

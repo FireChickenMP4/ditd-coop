@@ -3,6 +3,7 @@
 Die in the Dungeon (Windows x64 IL2CPP `120.0f2`) 的 MelonLoader mod 引擎与双人合作联机项目（非官方、MIT）。
 
 - **架构与排期**：[`docs/TECHNICAL_PLAN.md`](docs/TECHNICAL_PLAN.md)
+- **LAN MVP 安装与联机指南**：[`docs/LAN_MVP_GUIDE.md`](docs/LAN_MVP_GUIDE.md)
 - **联机玩法/UX 调研**：[`docs/COOP_UX_RESEARCH.md`](docs/COOP_UX_RESEARCH.md)
 - **PoC 交接（早期调研/验证记录）**：[`HANDOFF.md`](HANDOFF.md)
 
@@ -27,3 +28,7 @@ dotnet run --project tests/DitdCoop.Tests/DitdCoop.Tests.csproj -c Release --no-
 ```
 
 本地游戏副本、Proton prefix、反编译产物与日志都在 `.local/`（已 git ignore，不入库）。
+
+## LAN MVP 打包
+
+完成 Release 构建后运行 `bash scripts/package-lan-mvp.sh`，脚本只收集本仓库原创 DLL、LICENSE 与 [`docs/LAN_MVP_GUIDE.md`](docs/LAN_MVP_GUIDE.md)，在 `.local/dist/` 生成 Clean-Room 的 `ditd-coop-lan-mvp-v0.3.0.zip`，并强制扫描文件清单阻止游戏物料或探针文件混入发布包。安装与联机步骤见 [`docs/LAN_MVP_GUIDE.md`](docs/LAN_MVP_GUIDE.md)。

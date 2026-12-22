@@ -25,6 +25,14 @@ public sealed class EnemyLedger
     public int CurrentBattleId { get; private set; }
     public long Revision { get; private set; }
 
+    /// <summary>清理上一场战斗的敌人与版本，供多战循环切回 InRun 后零污染开启下一战。</summary>
+    public void Reset()
+    {
+        _enemies.Clear();
+        CurrentBattleId = 0;
+        Revision = 0;
+    }
+
     /// <summary>未初始化或没有敌人时视为未击破，避免把空快照误判成胜利。</summary>
     public bool AreAllEnemiesDefeated => _enemies.Count > 0 && _enemies.All(e => e.IsDead);
 
