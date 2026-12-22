@@ -30,6 +30,7 @@ public sealed class CoopRunAdapter : System.IDisposable
     private readonly List<int> _nodeWaitingPlayers = new();
 
     private bool _disposed;
+    private bool _nodeBarrierWait8sLogged;
     private bool _drainingDeferred;
     private int _battlesWon;
     private bool _runFinished;
@@ -647,7 +648,14 @@ public sealed class CoopRunAdapter : System.IDisposable
             MelonLogger.Msg(
                 $"[CoopRunAdapter] node exit intercepted hook={hookType} type={nodeType} " +
                 $"coord=({x},{y}) area={areaIndex} seq={_currentNodeSeq}");
+            _nodeBarrierWait8sLogged = false;
             _session.SetNodeBarrierReady(_currentNodeSeq, nodeType, x, y, true);
+            CoopDiagnosticsProbe.Record("barrier", "node_enter", new
+            {
+                seq = _currentNodeSeq,
+                node_type = nodeType,
+                coord = new[] { x, y },
+            });
         }
         catch (Exception ex)
         {
@@ -707,7 +715,14 @@ public sealed class CoopRunAdapter : System.IDisposable
             _currentNodeKey = null;
             _currentHookType = string.Empty;
             _statusNotice = string.Empty;
+            _nodeBarrierWait8sLogged = false;
             MelonLogger.Msg($"[CoopRunAdapter] node barrier released seq={seq} type={key.NodeType}; replay hook={hookType}");
+            CoopDiagnosticsProbe.Record("barrier", "node_release", new
+            {
+                seq,
+                node_type = key.NodeType,
+                coord = new[] { key.X, key.Y },
+            });
 
             EnqueueSceneAction(() =>
             {
@@ -737,6 +752,22 @@ public sealed class CoopRunAdapter : System.IDisposable
     {
         if (!_nodeExitWaiting || !_currentNodeKey.HasValue || _nodeWaitStartMs < 0) return;
         double waited = (now - _nodeWaitStartMs) / 1000.0;
+        if (waited >= 8.0 && !_nodeBarrierWait8sLogged)
+        {
+            _nodeBarrierWait8sLogged = true;
+            var waitKey = _currentNodeKey.Value;
+            CoopDiagnosticsProbe.Record("barrier", "wait_8s", new
+            {
+                kind = "node",
+                wait_sec = Math.Round(waited, 2),
+                seq = _currentNodeSeq,
+                node_type = waitKey.NodeType,
+                coord = new[] { waitKey.X, waitKey.Y },
+                ready = _nodeReadyPlayers.ToArray(),
+                waiting = _nodeWaitingPlayers.ToArray(),
+                state_hash = _session.LatestEnemySnapshot?.StateHash ?? string.Empty,
+            }, _session.CurrentBattleId, _session.CurrentTurnNumber, _session.LatestEnemySnapshot?.Revision ?? 0);
+        }
         if (waited < NodeBarrierWatchdogDelaySeconds) return;
         if (_lastNodeResendMs != 0 && (now - _lastNodeResendMs) / 1000.0 < NodeBarrierWatchdogIntervalSeconds) return;
         _lastNodeResendMs = now;

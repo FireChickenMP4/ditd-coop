@@ -89,7 +89,7 @@ public static class CoopHudStrings
         return n == 1 ? "1前" : $"{n}后";
     }
 
-    public static string PartyLabel(CoopHudLanguage language) => language == CoopHudLanguage.ZhCN ? "队伍" : "Party";
+    public static string PartyLabel(CoopHudLanguage language) => language == CoopHudLanguage.ZhCN ? "队友" : "Party";
 
     public static string PartyToggleGlyph(bool expanded) => expanded ? "v" : ">";
 
@@ -102,13 +102,45 @@ public static class CoopHudStrings
     }
 
     public static string SwapButton(CoopHudLanguage language) => language == CoopHudLanguage.ZhCN ? "[换]" : "[Swap]";
+    public static string BoardButton(CoopHudLanguage language) => language == CoopHudLanguage.ZhCN ? "[棋盘]" : "[Board]";
     public static string GiftHint(CoopHudLanguage language) => language == CoopHudLanguage.ZhCN ? "[点击赠骰]" : "[Click: Gift]";
+    public static string TeammateBoardTitle(int playerId, string? characterName, CoopHudLanguage language)
+    {
+        string who = string.IsNullOrWhiteSpace(characterName) ? "Cinder" : characterName!;
+        return language == CoopHudLanguage.ZhCN
+            ? $"查看 P{playerId} · {who} 的棋盘 (只读)"
+            : $"Viewing P{playerId} · {who}'s Board (Read-only)";
+    }
+    public static string TeammateBoardBackShort(CoopHudLanguage language)
+        => language == CoopHudLanguage.ZhCN ? "[返回]" : "[Back]";
+    public static string TeammateBoardBack(CoopHudLanguage language)
+        => language == CoopHudLanguage.ZhCN ? "[返回我的棋盘]" : "[Back to My Board]";
+    public static string TeammateBoardWaiting(CoopHudLanguage language)
+        => language == CoopHudLanguage.ZhCN ? "等待队友棋盘同步..." : "Waiting for teammate board sync...";
+    public static string TeammateBoardHandLabel(CoopHudLanguage language)
+        => language == CoopHudLanguage.ZhCN ? "手牌" : "Hand";
+    public static string TeammateBoardEmptyHint(CoopHudLanguage language)
+        => language == CoopHudLanguage.ZhCN ? "选择手牌后点击空位精准赠骰" : "Select a hand die, then click an empty slot to gift";
+    public static string GiftToSlotToast(string diceType, int faceValue, int targetPlayerId, int x, int y, CoopHudLanguage language)
+    {
+        return language == CoopHudLanguage.ZhCN
+            ? $"已赠 {diceType} {faceValue} -> P{targetPlayerId} ({x},{y})"
+            : $"Gifted {diceType} {faceValue} -> P{targetPlayerId} ({x},{y})";
+    }
+    public static string DumpSnapshotButton(CoopHudLanguage language)
+        => language == CoopHudLanguage.ZhCN ? "[导出日志快照]" : "[Dump Snapshot]";
+    public static string DumpSnapshotToast(string path, CoopHudLanguage language)
+        => language == CoopHudLanguage.ZhCN ? $"日志快照已导出: {path}" : $"Diagnostics snapshot saved: {path}";
+    public static string TeammateBoardToggleLabel(bool open, CoopHudLanguage language)
+        => language == CoopHudLanguage.ZhCN
+            ? $"队友棋盘: {(open ? "开" : "关")}"
+            : $"Teammate Board: {(open ? "On" : "Off")}";
     public static string EvenButton(CoopHudLanguage language) => language == CoopHudLanguage.ZhCN ? "[均分]" : "[Even]";
     public const string Plus1Button = "[+1]";
     public const string Plus3Button = "[+3]";
-    public static string DonatePrefix(CoopHudLanguage language) => language == CoopHudLanguage.ZhCN ? "匀血" : "Donate";
+    public static string DonatePrefix(CoopHudLanguage language) => language == CoopHudLanguage.ZhCN ? "分血" : "Donate";
 
-    public static string ReadyBadge(CoopHudLanguage language) => language == CoopHudLanguage.ZhCN ? "就绪" : "READY";
+    public static string ReadyBadge(CoopHudLanguage language) => language == CoopHudLanguage.ZhCN ? "准备" : "READY";
     public static string DownedBadge(CoopHudLanguage language) => language == CoopHudLanguage.ZhCN ? "倒地" : "DOWNED";
     public static string OfflineBadge(CoopHudLanguage language) => language == CoopHudLanguage.ZhCN ? "掉线" : "OFFLINE";
     public static string RejoinBadge(CoopHudLanguage language) => language == CoopHudLanguage.ZhCN ? "重连中" : "REJOIN";
@@ -196,10 +228,10 @@ public static class CoopHudStrings
         => language == CoopHudLanguage.ZhCN ? $"已赠送骰子 -> P{targetPlayerId}" : $"Gifted die -> P{targetPlayerId}";
 
     public static string DonatedToast(int amount, int targetPlayerId, CoopHudLanguage language)
-        => language == CoopHudLanguage.ZhCN ? $"已匀血 +{amount} -> P{targetPlayerId}" : $"Donated +{amount} -> P{targetPlayerId}";
+        => language == CoopHudLanguage.ZhCN ? $"已分血 +{amount} -> P{targetPlayerId}" : $"Donated +{amount} -> P{targetPlayerId}";
 
     public static string DonateFailedToast(string reason, CoopHudLanguage language)
-        => language == CoopHudLanguage.ZhCN ? $"匀血失败: {reason}" : $"Donate failed: {reason}";
+        => language == CoopHudLanguage.ZhCN ? $"分血失败: {reason}" : $"Donate failed: {reason}";
 
     public static string UsedPotionToast(string title, int targetPlayerId, CoopHudLanguage language)
         => language == CoopHudLanguage.ZhCN ? $"已使用 {title} -> P{targetPlayerId}" : $"Used {title} -> P{targetPlayerId}";
@@ -284,6 +316,18 @@ public static class CoopHudStrings
             }
         }
         return raw;
+    }
+
+    /// <summary>返回全量中文 HUD 用字去重集合，供运行时字体自检与 L1 测试断言 missing_cjk_count == 0。</summary>
+    public static HashSet<char> GetAllChineseSampleChars()
+    {
+        // 与 CoopHudStrings / CoopNativeHud / CoopOverlayUi 中所有中文文案保持同步；
+        // 新增中文文案时需同步补充本表，运行时 NativeHud 会逐字校验字体覆盖。
+        const string samples =
+            "一下与个中主事交们件休位你使倒准出击分切利前动励区友受只合同后命品商回图在地均域增备失奖子" +
+            "完导屏已序应店开当待志快息成我战房手护抽择换掉接文斗断无日束板查棋正步水求法满点照牌生用的" +
+            "益盘盾看着移空等算精线结能节英药血观解请读败赠返连送选重量队附除障面顺领首骰关展收";
+        return new HashSet<char>(samples);
     }
 
     public static string BuildPotionEffectSummary(IEnumerable<(string Kind, int Amount, bool Full)> effects, string fallback, CoopHudLanguage language)

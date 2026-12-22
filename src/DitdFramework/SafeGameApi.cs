@@ -1,11 +1,13 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using DitdCoop.Protocol;
 using Il2Cpp;
 using Il2CppCollections = Il2CppSystem.Collections.Generic;
 using MelonLoader;
 using UnityEngine;
 using UnityEngine.EventSystems;
+using UnityEngine.UI;
 
 namespace DitdFramework;
 
@@ -1753,7 +1755,20 @@ public static class SafeGameApi
             List<string> props = SnapshotDiceProperties(ad);
             int costRef = energyCost;
             dm.RemoveEnergy(ref costRef);
+            try
+            {
+                if (dm.HasDiceSelected && dm.SelectedDice != null && dm.SelectedDice.Pointer == go.Pointer)
+                    go.Unselect();
+            }
+            catch { }
+            string locBefore = GetDicePileLocation(ad);
+            int handBefore = dm.diceInHand != null ? dm.diceInHand.DiceAmount : -1;
             dm.DestroyDiceInHand(go);
+            string locAfter = GetDicePileLocation(ad);
+            int handAfter = dm.diceInHand != null ? dm.diceInHand.DiceAmount : -1;
+            MelonLogger.Msg($"[SafeGameApi] TakeHandDiceForGift ptr={ad.Pointer.ToInt64():X} loc={locBefore}->{locAfter} hand={handBefore}->{handAfter}");
+            // DestroyDiceInHand 会把实体暂存到放逐堆；赠骰在途期间应从赠出方牌堆彻底移出，避免归还时重复
+            PurgeGiftedDiceFromAllPiles(ad);
 
             snapshot = new GiftedDiceSnapshot(compressed, diceType, faceValue, faceIndex, energyCost, props);
             takenDice = ad;
@@ -1775,7 +1790,12 @@ public static class SafeGameApi
             DiceManager? dm = DiceManager.Instance;
             if (dm == null) return false;
             if (energyCost > 0) dm.AddEnergy(energyCost);
+            string locBefore = GetDicePileLocation(dice);
+            int handBefore = dm.diceInHand != null ? dm.diceInHand.DiceAmount : -1;
             dm.AddDiceToHand(dice);
+            string locAfter = GetDicePileLocation(dice);
+            int handAfter = dm.diceInHand != null ? dm.diceInHand.DiceAmount : -1;
+            MelonLogger.Msg($"[SafeGameApi] RefundGiftedDiceToHand ptr={dice.Pointer.ToInt64():X} loc={locBefore}->{locAfter} hand={handBefore}->{handAfter}");
             return true;
         }
         catch (Exception ex)
@@ -1899,7 +1919,9 @@ public static class SafeGameApi
 
                 placedSlot = slot;
                 placedGo = go;
-                placedActive = active;
+                // 原生落盘可能创建/替换 ActiveDice 实例，优先追踪 GameObjectDice 实际持有的实例
+                ActiveDice? actualActive = GetActiveDiceFromGo(go);
+                placedActive = actualActive ?? active;
                 try { actualX = slot.coord.x; actualY = slot.coord.y; }
                 catch { actualX = prefX; actualY = prefY; }
                 try { slot.HighlightAsGroup(); } catch { }
@@ -1930,8 +1952,9 @@ public static class SafeGameApi
                 try { goDice = slot.CurrentPlacedDice; } catch { }
             }
             if (slot == null || goDice == null) return false;
-            bool refresh = true;
-            board.DestroyDiceFromBoard(slot, goDice, ref refresh);
+            // 仅从棋盘槽位移除，不触发原生 DestroyDiceFromBoard 的延迟弃牌/放逐回调，
+            // 避免受赠骰子在接收方牌堆留下延迟副本。
+            board.RemoveDiceFromSlot(slot, goDice);
             return true;
         }
         catch (Exception ex)
@@ -1941,11 +1964,15 @@ public static class SafeGameApi
         }
     }
 
-    /// <summary>从全部牌堆/手牌/弃牌/棋盘/临时列表中按原生指针移除指定赠骰，防止污染接收方牌库。</summary>
-    public static int PurgeGiftedDiceFromAllPiles(ActiveDice? dice)
+    /// <summary>
+    /// 从全部牌堆/手牌/弃牌/棋盘/临时列表中按原生指针移除指定赠骰，防止污染接收方牌库。
+    /// includeRunDeck 仅接收方清理时开启，赠出方归还弃牌堆时必须保留 CurrentRunDeck 整局归属。
+    /// </summary>
+    public static int PurgeGiftedDiceFromAllPiles(ActiveDice? dice, bool includeRunDeck = false)
     {
         if (dice == null || dice.Pointer == IntPtr.Zero) return 0;
         int removed = 0;
+        IntPtr targetPointer = dice.Pointer;
         try
         {
             DiceManager? dm = DiceManager.Instance;
@@ -1956,6 +1983,7 @@ public static class SafeGameApi
                 dm.diceInHand,
                 dm.diceInDiscardPile,
                 dm.diceOnBoard,
+                dm.diceInExilePile,
                 dm.tempDiceInDrawPile,
                 dm.tempDiceInHand,
                 dm.tempDiceForcedToHandFromSacredMaulRelic,
@@ -1963,7 +1991,6 @@ public static class SafeGameApi
                 dm.tempDiceOnBoard,
                 dm.tempDiceInExilePile,
             };
-            IntPtr targetPointer = dice.Pointer;
             foreach (Il2Cpp.DiceManager.DiceList? list in lists)
             {
                 if (list == null) continue;
@@ -1985,6 +2012,28 @@ public static class SafeGameApi
                     MelonLogger.Warning($"[SafeGameApi] PurgeGiftedDice list failed: {ex.Message}");
                 }
             }
+            if (includeRunDeck)
+            {
+                try
+                {
+                    ActiveDeck? deck = dm.currentRunDeck;
+                    Il2CppCollections.List<ActiveDice>? deckDice = deck?.dice;
+                    if (deckDice != null)
+                    {
+                        for (int i = deckDice.Count - 1; i >= 0; i--)
+                        {
+                            ActiveDice? candidate = deckDice[i];
+                            if (candidate == null || candidate.Pointer != targetPointer) continue;
+                            deck?.RemoveDice(candidate);
+                            removed++;
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    MelonLogger.Warning($"[SafeGameApi] PurgeGiftedDice run deck failed: {ex.Message}");
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -1992,6 +2041,397 @@ public static class SafeGameApi
         }
         return removed;
     }
+
+    /// <summary>
+    /// 受赠骰子留在棋盘打出并进入下一回合后，赠出方将实体归还弃牌堆（而不是多塞回手牌）。
+    /// 保留整局 CurrentRunDeck，并尊重临时放逐归属。
+    /// </summary>
+    public static bool ReturnPlayedGiftedDiceToDiscardPile(ActiveDice? dice)
+    {
+        if (dice == null || dice.Pointer == IntPtr.Zero) return false;
+        try
+        {
+            DiceManager? dm = DiceManager.Instance;
+            if (dm == null) return false;
+            IntPtr targetPointer = dice.Pointer;
+            bool wasInExile = ContainsDicePointer(dm.tempDiceInExilePile, targetPointer);
+            PurgeGiftedDiceFromAllPiles(dice, includeRunDeck: false);
+            try
+            {
+                if (wasInExile)
+                    dm.diceInExilePile?.Add(dice);
+                else
+                    dm.diceInDiscardPile?.Add(dice);
+            }
+            catch (Exception ex)
+            {
+                MelonLogger.Warning($"[SafeGameApi] ReturnPlayedGiftedDice add pile failed: {ex.Message}");
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[SafeGameApi] ReturnPlayedGiftedDiceToDiscardPile failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>接收方回合清理兜底：仅移除主牌堆中不属于本地 CurrentRunDeck 且与已知赠骰快照一致的副本。</summary>
+    public static int PurgeForeignGiftCopiesFromMainPiles(IReadOnlyCollection<string>? giftCompressed, IReadOnlyCollection<IntPtr>? protectedPointers = null)
+    {
+        if (giftCompressed == null || giftCompressed.Count == 0) return 0;
+        int removed = 0;
+        try
+        {
+            DiceManager? dm = DiceManager.Instance;
+            if (dm == null) return 0;
+            var targets = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string c in giftCompressed)
+            {
+                if (!string.IsNullOrWhiteSpace(c)) targets.Add(c);
+            }
+            if (targets.Count == 0) return 0;
+            var deckPointers = new HashSet<IntPtr>();
+            Il2CppCollections.List<ActiveDice>? deckDice = dm.currentRunDeck?.dice;
+            if (deckDice != null)
+            {
+                for (int i = 0; i < deckDice.Count; i++)
+                {
+                    ActiveDice? d = deckDice[i];
+                    if (d != null && d.Pointer != IntPtr.Zero) deckPointers.Add(d.Pointer);
+                }
+            }
+            if (protectedPointers != null)
+            {
+                foreach (IntPtr ptr in protectedPointers)
+                {
+                    if (ptr != IntPtr.Zero) deckPointers.Add(ptr);
+                }
+            }
+            Il2Cpp.DiceManager.DiceList?[] lists =
+            {
+                dm.diceInDrawPile,
+                dm.diceInHand,
+                dm.diceInDiscardPile,
+                dm.diceOnBoard,
+                dm.diceInExilePile,
+            };
+            foreach (Il2Cpp.DiceManager.DiceList? list in lists)
+            {
+                if (list == null) continue;
+                try
+                {
+                    Il2CppCollections.List<ActiveDice> all = list.AllDice;
+                    if (all == null) continue;
+                    for (int i = all.Count - 1; i >= 0; i--)
+                    {
+                        ActiveDice? candidate = all[i];
+                        if (candidate == null || candidate.Pointer == IntPtr.Zero) continue;
+                        if (deckPointers.Contains(candidate.Pointer)) continue;
+                        string compressed = SafeGetCompressed(candidate);
+                        if (string.IsNullOrEmpty(compressed) || !targets.Contains(compressed)) continue;
+                        list.Remove(candidate);
+                        removed++;
+                    }
+                }
+                catch { }
+            }
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[SafeGameApi] PurgeForeignGiftCopiesFromMainPiles failed: {ex.Message}");
+        }
+        return removed;
+    }
+
+    /// <summary>返回指定 ActiveDice 当前所在牌堆名，供赠骰归属诊断与验收断言使用。</summary>
+    public static string GetDicePileLocation(ActiveDice? dice)
+    {
+        if (dice == null || dice.Pointer == IntPtr.Zero) return "missing";
+        try
+        {
+            DiceManager? dm = DiceManager.Instance;
+            if (dm == null) return "missing";
+            IntPtr ptr = dice.Pointer;
+            if (ContainsDicePointer(dm.diceInDiscardPile, ptr)) return "discard";
+            if (ContainsDicePointer(dm.diceInDrawPile, ptr)) return "draw";
+            if (ContainsDicePointer(dm.diceInHand, ptr)) return "hand";
+            if (ContainsDicePointer(dm.diceInExilePile, ptr)) return "exile";
+            if (ContainsDicePointer(dm.diceOnBoard, ptr)) return "board";
+            if (ContainsDicePointer(dm.tempDiceInDiscardPile, ptr)) return "temp_discard";
+            if (ContainsDicePointer(dm.tempDiceInDrawPile, ptr)) return "temp_draw";
+            if (ContainsDicePointer(dm.tempDiceInHand, ptr)) return "temp_hand";
+            if (ContainsDicePointer(dm.tempDiceInExilePile, ptr)) return "temp_exile";
+            return "none";
+        }
+        catch
+        {
+            return "error";
+        }
+    }
+
+    private static bool ContainsDicePointer(Il2Cpp.DiceManager.DiceList? list, IntPtr targetPointer)
+    {
+        if (list == null || targetPointer == IntPtr.Zero) return false;
+        try
+        {
+            Il2CppCollections.List<ActiveDice> all = list.AllDice;
+            if (all == null) return false;
+            for (int i = 0; i < all.Count; i++)
+            {
+                ActiveDice? candidate = all[i];
+                if (candidate != null && candidate.Pointer == targetPointer) return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    /// <summary>采集当前棋盘活动格位与骰子快照，供队友棋盘只读透视与诊断导出使用。</summary>
+    public static List<BoardSlotSyncDto> ReadBoardSnapshot(BattleSystem? bs, IReadOnlyDictionary<IntPtr, int>? giftedSlotOwners = null)
+    {
+        var result = new List<BoardSlotSyncDto>();
+        try
+        {
+            BattleBoard? board = FindBattleBoard();
+            if (board == null) return result;
+            Il2CppCollections.List<BoardSlot>? slots = board.boardSlots;
+            if (slots == null) return result;
+            for (int i = 0; i < slots.Count; i++)
+            {
+                BoardSlot? slot = slots[i];
+                if (slot == null || slot.Pointer == IntPtr.Zero) continue;
+                bool active = false;
+                try
+                {
+                    active = slot.IsSlotActive;
+                    if (!active && slot.gameObject != null) active = slot.gameObject.activeInHierarchy;
+                }
+                catch { }
+                if (!active) continue;
+                int x = 0, y = 0;
+                try { x = slot.coord.x; y = slot.coord.y; } catch { }
+                float visualX = 0f, visualY = 0f;
+                float visualW = 0f, visualH = 0f;
+                bool hasVisualPos = false;
+                try
+                {
+                    BoardSlot? vs = slot;
+                    BoardBoardVisualPosition(board, vs, out visualX, out visualY, out hasVisualPos, out visualW, out visualH);
+                }
+                catch { }
+                bool locked = false;
+                try { locked = slot.Locked; } catch { }
+                bool occupied = false;
+                string compressed = string.Empty;
+                string diceType = string.Empty;
+                int faceIndex = 0;
+                int faceValue = 0;
+                int effective = 0;
+                List<string>? props = null;
+                int fromPlayerId = 0;
+                if (giftedSlotOwners != null && slot.Pointer != IntPtr.Zero)
+                    giftedSlotOwners.TryGetValue(slot.Pointer, out fromPlayerId);
+                try
+                {
+                    GameObjectDice? placed = null;
+                    if (slot.TryGetPlacedDice(out GameObjectDice got) && got != null) placed = got;
+                    if (placed == null)
+                    {
+                        try { placed = slot.CurrentPlacedDice; } catch { }
+                    }
+                    if (placed == null)
+                    {
+                        try { placed = slot.currentPlacedDice; } catch { }
+                    }
+                    if (placed != null && placed.Pointer != IntPtr.Zero)
+                    {
+                        ActiveDice? ad = GetActiveDiceFromGo(placed);
+                        if (ad != null)
+                        {
+                            occupied = true;
+                            faceIndex = SafeGetLastFaceIndex(ad);
+                            faceValue = SafeGetFaceValue(ad, faceIndex);
+                            compressed = SafeGetCompressed(ad);
+                            diceType = SafeGetFirstTypeName(ad);
+                            props = SnapshotDiceProperties(ad);
+                            effective = faceValue;
+                            try
+                            {
+                                int baseValue = slot.GetBaseBattleValue();
+                                int boostValue = slot.GetBoostValueTargetingThisSlot();
+                                effective = baseValue + boostValue;
+                            }
+                            catch { effective = faceValue; }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    MelonLogger.Warning($"[SafeGameApi] ReadBoardSnapshot slot failed: {ex.Message}");
+                }
+                result.Add(new BoardSlotSyncDto(
+                    x, y, active, locked, occupied, compressed, diceType, faceIndex, faceValue, effective, props, fromPlayerId,
+                    visualX, visualY, hasVisualPos, visualW, visualH));
+            }
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[SafeGameApi] ReadBoardSnapshot failed: {ex.Message}");
+        }
+        return result;
+    }
+
+    private static bool GetBoardImageScreenRect(BattleBoard board, out float minX, out float minY, out float maxX, out float maxY)
+    {
+        minX = minY = maxX = maxY = 0f;
+        try
+        {
+            if (board == null) return false;
+            Image? boardImage = board.boardImage;
+            if (boardImage == null || boardImage.Pointer == IntPtr.Zero) return false;
+            Transform? imageTransform = boardImage.transform;
+            if (imageTransform == null) return false;
+            RectTransform? imageRect = imageTransform.TryCast<RectTransform>();
+            if (imageRect == null) return false;
+            Rect rect = imageRect.rect;
+            if (rect.width <= 0.5f || rect.height <= 0.5f) return false;
+            Vector3 c0 = imageRect.TransformPoint(new Vector3(rect.xMin, rect.yMin, 0f));
+            Vector3 c1 = imageRect.TransformPoint(new Vector3(rect.xMax, rect.yMin, 0f));
+            Vector3 c2 = imageRect.TransformPoint(new Vector3(rect.xMax, rect.yMax, 0f));
+            Vector3 c3 = imageRect.TransformPoint(new Vector3(rect.xMin, rect.yMax, 0f));
+            minX = Mathf.Min(Mathf.Min(c0.x, c1.x), Mathf.Min(c2.x, c3.x));
+            maxX = Mathf.Max(Mathf.Max(c0.x, c1.x), Mathf.Max(c2.x, c3.x));
+            minY = Mathf.Min(Mathf.Min(c0.y, c1.y), Mathf.Min(c2.y, c3.y));
+            maxY = Mathf.Max(Mathf.Max(c0.y, c1.y), Mathf.Max(c2.y, c3.y));
+            return maxX - minX > 1f && maxY - minY > 1f;
+        }
+        catch { return false; }
+    }
+
+    /// <summary>
+    /// 计算棋盘格位在棋盘底图矩形内的归一化位置与视觉尺寸，供队友查看器按对方实际棋盘形状还原布局。
+    /// </summary>
+    private static void BoardBoardVisualPosition(BattleBoard board, BoardSlot? slot, out float nx, out float ny, out bool valid, out float vw, out float vh)
+    {
+        nx = 0f;
+        ny = 0f;
+        vw = 0f;
+        vh = 0f;
+        valid = false;
+        try
+        {
+            if (board == null || slot == null || slot.Pointer == IntPtr.Zero) return;
+            Image? boardImage = board.boardImage;
+            if (boardImage == null || boardImage.Pointer == IntPtr.Zero) return;
+            Transform? imageTransform = boardImage.transform;
+            if (imageTransform == null) return;
+            RectTransform? imageRect = imageTransform.TryCast<RectTransform>();
+            if (imageRect == null) return;
+            Transform? slotTransform = slot.transform;
+            if (slotTransform == null) return;
+            Rect rect = imageRect.rect;
+            if (rect.width <= 0.5f || rect.height <= 0.5f) return;
+            Vector3 local = imageRect.InverseTransformPoint(slotTransform.position);
+            float vx = (local.x - rect.xMin) / rect.width;
+            float vy = (local.y - rect.yMin) / rect.height;
+            if (vx >= -0.25f && vx <= 1.25f && vy >= -0.25f && vy <= 1.25f)
+            {
+                nx = vx;
+                ny = vy;
+                valid = true;
+            }
+            try
+            {
+                Image? slotImage = slot.slotImage;
+                if (slotImage != null && slotImage.Pointer != IntPtr.Zero && slotImage.transform != null)
+                {
+                    RectTransform? srt = slotImage.transform.TryCast<RectTransform>();
+                    if (srt != null)
+                    {
+                        Rect sr = srt.rect;
+                        Vector3 q0 = imageRect.InverseTransformPoint(srt.TransformPoint(new Vector3(sr.xMin, sr.yMin, 0f)));
+                        Vector3 q1 = imageRect.InverseTransformPoint(srt.TransformPoint(new Vector3(sr.xMax, sr.yMin, 0f)));
+                        Vector3 q2 = imageRect.InverseTransformPoint(srt.TransformPoint(new Vector3(sr.xMax, sr.yMax, 0f)));
+                        Vector3 q3 = imageRect.InverseTransformPoint(srt.TransformPoint(new Vector3(sr.xMin, sr.yMax, 0f)));
+                        float minSx = Mathf.Min(Mathf.Min(q0.x, q1.x), Mathf.Min(q2.x, q3.x));
+                        float maxSx = Mathf.Max(Mathf.Max(q0.x, q1.x), Mathf.Max(q2.x, q3.x));
+                        float minSy = Mathf.Min(Mathf.Min(q0.y, q1.y), Mathf.Min(q2.y, q3.y));
+                        float maxSy = Mathf.Max(Mathf.Max(q0.y, q1.y), Mathf.Max(q2.y, q3.y));
+                        float sw = maxSx - minSx;
+                        float sh = maxSy - minSy;
+                        if (sw > 0.5f && sh > 0.5f)
+                        {
+                            vw = sw / rect.width;
+                            vh = sh / rect.height;
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+        catch { }
+    }
+
+    /// <summary>读取当前本地棋盘底图 sprite 名称与占屏幕的比例，用于其他端还原对应角色棋盘外观。</summary>
+    public static void ReadBoardVisualInfo(out string spriteName, out float viewportWidth, out float viewportHeight)
+    {
+        spriteName = string.Empty;
+        viewportWidth = 0f;
+        viewportHeight = 0f;
+        try
+        {
+            BattleBoard? board = FindBattleBoard();
+            if (board == null) return;
+            Image? boardImage = board.boardImage;
+            if (boardImage == null || boardImage.Pointer == IntPtr.Zero) return;
+            Sprite? sprite = boardImage.sprite;
+            if (sprite != null && sprite.Pointer != IntPtr.Zero)
+                spriteName = sprite.name ?? string.Empty;
+            if (GetBoardImageScreenRect(board, out float minX, out float minY, out float maxX, out float maxY))
+            {
+                if (Screen.width > 0 && Screen.height > 0)
+                {
+                    viewportWidth = (maxX - minX) / Screen.width;
+                    viewportHeight = (maxY - minY) / Screen.height;
+                }
+            }
+        }
+        catch { }
+    }
+
+    public static string ReadBoardVisualName()
+    {
+        ReadBoardVisualInfo(out string name, out _, out _);
+        return name;
+    }
+
+    public static List<HandDiceSyncDto> ReadHandSnapshot(BattleSystem? bs)
+    {
+        var result = new List<HandDiceSyncDto>();
+        try
+        {
+            foreach (HandDiceSummary die in ReadHandDice(bs))
+            {
+                result.Add(new HandDiceSyncDto(
+                    die.HandIndex,
+                    die.CompressedDice,
+                    die.DiceType,
+                    die.FaceIndex,
+                    die.FaceValue,
+                    die.EnergyCost,
+                    die.Properties != null ? new List<string>(die.Properties) : null));
+            }
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[SafeGameApi] ReadHandSnapshot failed: {ex.Message}");
+        }
+        return result;
+    }
+
+    /// <summary>供适配层读取 GameObjectDice 实际持有的 ActiveDice 实例。</summary>
+    public static ActiveDice? TryGetActiveDice(GameObjectDice? die) => GetActiveDiceFromGo(die);
 
     public static List<LocalPotionSummary> ReadLocalPotions()
     {
@@ -2255,6 +2695,8 @@ public static class SafeGameApi
             ["discard"] = 0,
             ["board"] = 0,
             ["temp"] = 0,
+            ["exile"] = 0,
+            ["deck"] = 0,
         };
         try
         {
@@ -2264,6 +2706,8 @@ public static class SafeGameApi
             result["hand"] = dm.diceInHand != null ? dm.diceInHand.DiceAmount : 0;
             result["discard"] = dm.diceInDiscardPile != null ? dm.diceInDiscardPile.DiceAmount : 0;
             result["board"] = dm.diceOnBoard != null ? dm.diceOnBoard.DiceAmount : 0;
+            result["exile"] = dm.diceInExilePile != null ? dm.diceInExilePile.DiceAmount : 0;
+            try { result["deck"] = dm.currentRunDeck != null ? dm.currentRunDeck.GetTotalDiceAmount : 0; } catch { result["deck"] = 0; }
             int temp = 0;
             if (dm.tempDiceInDrawPile != null) temp += dm.tempDiceInDrawPile.DiceAmount;
             if (dm.tempDiceInHand != null) temp += dm.tempDiceInHand.DiceAmount;
@@ -2683,12 +3127,21 @@ public static class SafeGameApi
 
     private static int SafeGetLastFaceIndex(ActiveDice ad)
     {
-        try { return ad.faces != null ? ad.faces.GetLastFaceIndex() : 0; }
-        catch { return 0; }
+        try { return ad.faces != null ? ad.faces.CurrentFaceIndex : 0; }
+        catch
+        {
+            try { return ad.faces != null ? ad.faces.GetLastFaceIndex() : 0; } catch { return 0; }
+        }
     }
 
     private static int SafeGetFaceValue(ActiveDice ad, int faceIndex)
     {
+        try
+        {
+            int current = ad.CurrentFaceValue;
+            if (current > 0) return current;
+        }
+        catch { }
         try
         {
             if (ad.faces != null)

@@ -4,7 +4,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONFIG="Release"
-VERSION="0.4.1"
+VERSION="0.4.2"
 DIST_DIR="$ROOT/.local/dist"
 ZIP_NAME="ditd-coop-v${VERSION}.zip"
 ZIP_PATH="$DIST_DIR/$ZIP_NAME"

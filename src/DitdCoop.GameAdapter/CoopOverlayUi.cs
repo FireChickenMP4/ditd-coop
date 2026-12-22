@@ -17,7 +17,7 @@ namespace DitdCoop.GameAdapter;
 /// </summary>
 public sealed class CoopOverlayUi
 {
-    private const float BarWidth = 720f;
+    private const float BarWidth = 480f;
     private const float PanelWidth = 420f;
     private const float PanelHeight = 600f;
     private static readonly string[] SelectableCharacters = { "Cinder", "Lisver", "Nera", "Mango" };
@@ -255,6 +255,25 @@ public sealed class CoopOverlayUi
             });
         GUILayout.EndHorizontal();
 
+        bool zhUi = string.Equals(_controller.HudLanguageResolved, "zh-CN", StringComparison.OrdinalIgnoreCase);
+        GUILayout.BeginHorizontal();
+        if (GUILayout.Button(zhUi ? "[导出日志快照]" : "[Dump Snapshot]"))
+            _lastResult = RunSafely(() =>
+            {
+                Dictionary<string, object?> result = _controller.DumpDiagnosticsSnapshot();
+                string path = result.TryGetValue("path", out object? p) && p is string s ? s : string.Empty;
+                _controller.ShowToast(CoopHudStrings.DumpSnapshotToast(path, _controller.NativeHud.ResolvedLanguage), true);
+                return $"snapshot saved: {path}";
+            });
+        if (GUILayout.Button(CoopHudStrings.TeammateBoardToggleLabel(_controller.NativeHud.BoardViewer.IsOpen, _controller.NativeHud.ResolvedLanguage)))
+            _lastResult = RunSafely(() =>
+            {
+                CoopTeammateBoardViewer viewer = _controller.NativeHud.BoardViewer;
+                bool open = viewer.SetOpen(!viewer.IsOpen, null);
+                return open ? "teammate_board=open" : "teammate_board=closed";
+            });
+        GUILayout.EndHorizontal();
+
         if (GUILayout.Button($"HUD Font: {(_controller.NativeHud.IsPixelFontMode ? "Pixel" : "HD (CJK)")}"))
             _lastResult = RunSafely(() => _controller.ToggleHudFontMode());
 
@@ -265,7 +284,7 @@ public sealed class CoopOverlayUi
             _lastResult = RunSafely(() => $"hud_lang={_controller.CycleHudLanguageMode()}");
 
         string partyLabel = zhResolved
-            ? $"队伍栏: {(_controller.PartyPanelExpanded ? "展开" : "收起")}"
+            ? $"队友面板: {(_controller.PartyPanelExpanded ? "展开" : "收起")}"
             : $"Party Panel: {(_controller.PartyPanelExpanded ? "Expanded" : "Collapsed")}";
         if (GUILayout.Button(partyLabel))
             _lastResult = RunSafely(() =>

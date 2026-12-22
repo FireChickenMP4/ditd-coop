@@ -3,7 +3,7 @@
 Die in the Dungeon (Windows x64 IL2CPP `120.0f2`) 的 MelonLoader mod 引擎与双人合作联机项目（非官方、MIT）。
 
 - **架构与排期**：[`docs/TECHNICAL_PLAN.md`](docs/TECHNICAL_PLAN.md)
-- **完整安装与联机指南（v0.4.1）**：[`docs/COOP_GUIDE.md`](docs/COOP_GUIDE.md)
+- **完整安装与联机指南（v0.4.2）**：[`docs/COOP_GUIDE.md`](docs/COOP_GUIDE.md)
 - **历史 LAN MVP 指南**：[`docs/LAN_MVP_GUIDE.md`](docs/LAN_MVP_GUIDE.md)
 - **联机玩法/UX 调研**：[`docs/COOP_UX_RESEARCH.md`](docs/COOP_UX_RESEARCH.md)
 - **PoC 交接（早期调研/验证记录）**：[`HANDOFF.md`](HANDOFF.md)
@@ -31,8 +31,8 @@ dotnet run --project tests/DitdCoop.Tests/DitdCoop.Tests.csproj -c Release --no-
 
 本地游戏副本、Proton prefix、反编译产物与日志都在 `.local/`（已 git ignore，不入库）。
 
-## 正式发布打包（v0.4.1）
+## 正式发布打包（v0.4.2）
 
-完成 Release 构建后运行 `bash scripts/package-release.sh`（`scripts/package-lan-mvp.sh` 保留为兼容入口），脚本只收集本仓库原创 DLL、一键切换脚本、LICENSE 与 [`docs/COOP_GUIDE.md`](docs/COOP_GUIDE.md)，在 `.local/dist/` 生成 Clean-Room 的 `ditd-coop-v0.4.1.zip`，并强制扫描文件清单与禁止正则阻止游戏物料、反编译代码或探针文件混入发布包。安装、Steam P2P / LAN 联机、原生 HUD 交互、断线重连与 Vanilla/Co-op 一键切换见 [`docs/COOP_GUIDE.md`](docs/COOP_GUIDE.md)。
+完成 Release 构建后运行 `bash scripts/package-release.sh`（`scripts/package-lan-mvp.sh` 保留为兼容入口），脚本只收集本仓库原创 DLL、一键切换脚本、LICENSE 与 [`docs/COOP_GUIDE.md`](docs/COOP_GUIDE.md)，在 `.local/dist/` 生成 Clean-Room 的 `ditd-coop-v0.4.2.zip`，并强制扫描文件清单与禁止正则阻止游戏物料、反编译代码或探针文件混入发布包。安装、Steam P2P / LAN 联机、原生 HUD 交互、断线重连与 Vanilla/Co-op 一键切换见 [`docs/COOP_GUIDE.md`](docs/COOP_GUIDE.md)。
 
-v0.4.1 消息格式保持协议 `0.4.0`，联机双方需同为 v0.4.1（握手校验 `CoopVersion`），聚焦视觉与原生化精修：队友完整全身动画同水平线并排替身、复用原版头顶像素红心/蓝盾、132px 极简脚下名牌、默认收起的可折叠左上角队伍栏、自动跟随游戏语言的中英双语 HUD、修复 Toast 与 `D1` 徽章重叠以及重连后右上角原生 `TURN` 文本同步；同时保留 Steam P2P 好友大厅、战斗/Run 断线重连、附着交互、`BackToLobby` 场景复位与 Linux/Windows 无损模式切换脚本。
+v0.4.2 消息格式保持协议 `0.4.0`，联机双方需同为 v0.4.2（握手校验 `CoopVersion`），新增克隆原生 `EntityCanvas` 头顶像素红心/蓝盾、原生质感只读队友实时棋盘与手牌查看（支持选骰点击空位精准赠骰）、受赠骰子棋盘内换格/移出自动退还/打出后归还赠出方弃牌堆、中文零缺字运行时字形自检、顶栏避让 `D1` 徽章与暖深棕金边名牌质感，以及事件驱动轻量诊断探针 `CoopDiagnosticsProbe` 与 F9 诊断快照导出；同时保留 Steam P2P 好友大厅、战斗/Run 断线重连、附着交互、`BackToLobby` 场景复位与 Linux/Windows 无损模式切换脚本。

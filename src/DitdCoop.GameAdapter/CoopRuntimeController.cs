@@ -95,8 +95,18 @@ public sealed class CoopRuntimeController
         CommandBridgeRegistry.Register("coop_set_hud_lang", args => SafeCommand(() => SetHudLangCommand(args)));
         CommandBridgeRegistry.Register("coop_set_game_lang", args => SafeCommand(() => SetGameLangCommand(args)));
         CommandBridgeRegistry.Register("coop_toggle_party_panel", args => SafeCommand(() => TogglePartyPanelCommand(args)));
+        CommandBridgeRegistry.Register("coop_toggle_teammate_board", args => SafeCommand(() => ToggleTeammateBoardCommand(args)));
+        CommandBridgeRegistry.Register("coop_dump_diag", _ => SafeCommand(DumpDiagnosticsCommand));
+        CommandBridgeRegistry.Register("coop_test_gift_return", args => SafeCommand(() => TestGiftReturnCommand(args)));
+        CommandBridgeRegistry.Register("coop_test_gift_move", args => SafeCommand(() => TestGiftMoveCommand(args)));
         _teammateVisual = new CoopTeammateVisualManager(this);
         _nativeHud = new CoopNativeHud(this);
+        CoopDiagnosticsProbe.Initialize();
+        CoopDiagnosticsProbe.Record("net", "probe_initialized", new
+        {
+            protocol = ProtocolVersions.ProtocolVersion,
+            coop = ProtocolVersions.CoopVersion,
+        });
     }
 
     public CoopSession? Session => _session;
@@ -148,6 +158,10 @@ public sealed class CoopRuntimeController
             _rejoinCoordinator?.Update();
             _teammateVisual?.Update();
             _nativeHud?.Update();
+            CoopDiagnosticsProbe.SetContext(
+                _session?.CurrentBattleId ?? 0,
+                _session?.CurrentTurnNumber ?? 0,
+                _session?.LatestEnemySnapshot?.Revision ?? 0);
             TryPushLocalStatusThrottled();
         }
         catch (Exception ex)
@@ -164,6 +178,7 @@ public sealed class CoopRuntimeController
         if (_session != null && (_session.State == CoopSessionState.InRun || _session.State == CoopSessionState.InBattle))
         {
             MelonLogger.Warning($"[CoopRuntime] ignore Steam join request lobby={lobby} while in active run");
+            CoopDiagnosticsProbe.Record("net", "steam_join_request_ignored", new { lobby_id = lobby.ToString() });
             return;
         }
         string result = JoinSteamLobby(lobby);
@@ -250,6 +265,8 @@ public sealed class CoopRuntimeController
         _boundPort = transport.BoundPort;
         _lastError = null;
         _lastStatusPushMs = 0;
+        CoopDiagnosticsProbe.SetRole(_role);
+        CoopDiagnosticsProbe.Record("net", "host_start", new { mode = "lan", port = _boundPort, coop = ProtocolVersions.CoopVersion });
 
         return Json(new Dictionary<string, object?>
         {
@@ -297,6 +314,15 @@ public sealed class CoopRuntimeController
         _rejoinCredentialTarget = credentialTarget;
         _lastError = null;
         _lastStatusPushMs = 0;
+        CoopDiagnosticsProbe.SetRole(_role);
+        CoopDiagnosticsProbe.Record("net", "client_join", new
+        {
+            mode = "lan",
+            host = targetHost,
+            port,
+            rejoin = credential != null,
+            coop = ProtocolVersions.CoopVersion,
+        });
 
         // 后台线程只做 TCP Socket 握手，不触碰会话状态与 _nextSeq；
         // 建连后的 Hello 由主线程 Tick() 自动发送，避免与主线程并发竞争。
@@ -335,6 +361,7 @@ public sealed class CoopRuntimeController
         if (!available)
         {
             _lastError = "steam_offline";
+            CoopDiagnosticsProbe.Record("net", "steam_offline_fallback", new { op = "steam_host" });
             return ErrorJson("Steam offline - switch to LAN mode");
         }
 
@@ -376,6 +403,8 @@ public sealed class CoopRuntimeController
             _rejoinCredentialTarget = string.Empty;
             _lastError = null;
             _lastStatusPushMs = 0;
+            CoopDiagnosticsProbe.SetRole(_role);
+            CoopDiagnosticsProbe.Record("net", "steam_lobby_created", new { lobby_id = transport.LobbyId.ToString() });
             StartTransportAsync(transport, session, "host");
             return Json(new Dictionary<string, object?>
             {
@@ -409,6 +438,7 @@ public sealed class CoopRuntimeController
         if (!available)
         {
             _lastError = "steam_offline";
+            CoopDiagnosticsProbe.Record("net", "steam_offline_fallback", new { op = "steam_join", lobby_id = lobbyId.ToString() });
             return ErrorJson("Steam offline - switch to LAN mode");
         }
 
@@ -457,6 +487,8 @@ public sealed class CoopRuntimeController
             _rejoinCredentialTarget = $"steam:{lobbyId}";
             _lastError = null;
             _lastStatusPushMs = 0;
+            CoopDiagnosticsProbe.SetRole(_role);
+            CoopDiagnosticsProbe.Record("net", "steam_lobby_join", new { lobby_id = lobbyId.ToString() });
             StartTransportAsync(transport, session, "client");
             return Json(new Dictionary<string, object?>
             {
@@ -492,6 +524,7 @@ public sealed class CoopRuntimeController
                 if (!ReferenceEquals(_session, session)) return;
                 _lastError = ex.Message;
                 MelonLogger.Warning($"[CoopRuntime] steam {roleLabel} start failed: {ex.Message}");
+                CoopDiagnosticsProbe.Record("net", "transport_start_failed", new { role = roleLabel, error = ex.Message });
                 StopActiveSession(waitForStop: false);
                 RestoreProfileIsolationIfInactive();
             });
@@ -584,19 +617,23 @@ public sealed class CoopRuntimeController
         if (lobbyId == 0) return;
         _pendingSteamJoinLobby = lobbyId;
         MelonLogger.Msg($"[CoopRuntime] Steam lobby join requested lobby={lobbyId}");
+        CoopDiagnosticsProbe.Record("net", "steam_lobby_join_requested", new { lobby_id = lobbyId.ToString() });
     }
 
     public bool OpenSteamInviteOverlay()
     {
         if (_steamTransport == null || !_steamTransport.IsAvailable) return false;
         _steamTransport.OpenInviteOverlay();
+        CoopDiagnosticsProbe.Record("net", "steam_invite_overlay", new { ok = true });
         return true;
     }
 
     public bool InviteSteamFriend(ulong friendSteamId)
     {
         if (_steamTransport == null || !_steamTransport.IsAvailable || friendSteamId == 0) return false;
-        return _steamTransport.InviteFriend(friendSteamId);
+        bool ok = _steamTransport.InviteFriend(friendSteamId);
+        CoopDiagnosticsProbe.Record("net", "steam_invite_friend", new { friend = friendSteamId.ToString(), ok });
+        return ok;
     }
 
     public IReadOnlyList<SteamFriendInfo> GetOnlineSteamFriends()
@@ -966,6 +1003,9 @@ public sealed class CoopRuntimeController
             ["disconnected_players"] = session?.DisconnectedPlayerIds.ToList() ?? new List<int>(),
             ["native_hud_active"] = _nativeHud?.IsActive ?? false,
             ["avatar_count"] = _teammateVisual?.AvatarCount ?? 0,
+            ["native_entity_canvas_count"] = CoopTeammateVisualManager.CountSceneEntityCanvases(),
+            ["gift_lifecycle"] = adapter?.GetGiftLifecycleStats() ?? new Dictionary<string, object?>(),
+            ["diagnostics_path"] = CoopDiagnosticsProbe.FilePath,
             ["scene_name"] = SafeGameApi.GetActiveSceneName(),
         };
 
@@ -1039,7 +1079,8 @@ public sealed class CoopRuntimeController
         payload["local_potions"] = localPotions;
         Dictionary<string, int> pileCounts = SafeGameApi.ReadDicePileCounts();
         payload["local_piles"] = pileCounts;
-        payload["local_total_dice"] = pileCounts["draw"] + pileCounts["hand"] + pileCounts["discard"] + pileCounts["board"] + pileCounts["temp"];
+        int exileCount = pileCounts.TryGetValue("exile", out int exileVal) ? exileVal : 0;
+        payload["local_total_dice"] = pileCounts["draw"] + pileCounts["hand"] + pileCounts["discard"] + pileCounts["board"] + pileCounts["temp"] + exileCount;
         payload["sent_gifts"] = adapter?.GetSentGiftSummaries() ?? new List<Dictionary<string, object?>>();
         payload["received_gifts"] = adapter?.GetReceivedGiftSummaries() ?? new List<Dictionary<string, object?>>();
         payload["pending_support_potions"] = adapter?.PendingSupportPotionCount ?? 0;
@@ -1181,6 +1222,180 @@ public sealed class CoopRuntimeController
         });
     }
 
+    public bool TryGiftDiceToSlotFromUi(int handIndex, int? toPlayerId, int slotX, int slotY, out string message)
+    {
+        CoopBattleAdapter? adapter = _battleAdapter;
+        if (adapter == null) { message = "no_active_battle_adapter"; return false; }
+        return adapter.TrySendGiftDice(handIndex, toPlayerId, slotX, slotY, out _, out message);
+    }
+
+    private string ToggleTeammateBoardCommand(string[] args)
+    {
+        CoopNativeHud hud = NativeHud;
+        CoopTeammateBoardViewer viewer = hud.BoardViewer;
+        string raw = args != null && args.Length > 0 ? args[0].Trim().ToLowerInvariant() : string.Empty;
+        bool open;
+        if (raw == "on" || raw == "true" || raw == "1" || raw == "open")
+            open = viewer.SetOpen(true, null);
+        else if (raw == "off" || raw == "false" || raw == "0" || raw == "close")
+        {
+            viewer.Close();
+            open = false;
+        }
+        else if (int.TryParse(raw, out int targetPlayer) && targetPlayer > 0)
+            open = viewer.SetOpen(true, targetPlayer);
+        else
+            open = viewer.SetOpen(!viewer.IsOpen, null);
+        return Json(new Dictionary<string, object?>
+        {
+            ["ok"] = true,
+            ["teammate_board_open"] = open,
+            ["teammate_board_player_id"] = viewer.PlayerId,
+            ["teammate_board_slot_count"] = viewer.SlotCount,
+            ["teammate_board_dice_count"] = viewer.DiceCount,
+            ["teammate_board_hand_count"] = viewer.HandCount,
+            ["teammate_board_visual_mode"] = viewer.VisualMode,
+        });
+    }
+
+    private string DumpDiagnosticsCommand()
+    {
+        return Json(DumpDiagnosticsSnapshot());
+    }
+
+    public Dictionary<string, object?> DumpDiagnosticsSnapshot()
+    {
+        var payload = new Dictionary<string, object?>
+        {
+            ["role"] = _role,
+            ["transport_mode"] = _transportMode,
+            ["session"] = _session == null ? null : new Dictionary<string, object?>
+            {
+                ["state"] = _session.State.ToString(),
+                ["local_player_id"] = _session.LocalPlayerId.Value,
+                ["remote_connected"] = _session.RemoteConnected,
+                ["session_seed"] = _session.SessionSeed,
+                ["battle_id"] = _session.CurrentBattleId,
+                ["turn"] = _session.CurrentTurnNumber,
+                ["revision"] = _session.LatestEnemySnapshot?.Revision ?? 0,
+                ["state_hash"] = _session.LatestEnemySnapshot?.StateHash ?? string.Empty,
+                ["disconnected_players"] = _session.DisconnectedPlayerIds.ToList(),
+                ["downed_players"] = _session.DownedPlayerIds.ToList(),
+                ["attack_order"] = _session.AttackOrder.ToList(),
+                ["last_error"] = _session.LastError ?? string.Empty,
+            },
+            ["teammates"] = BuildDiagnosticsTeammates(),
+            ["piles"] = SafeGameApi.ReadDicePileCounts(),
+            ["board_snapshot"] = BuildDiagnosticsLocalBoard(),
+            ["hand_snapshot"] = BuildDiagnosticsLocalHand(),
+            ["sent_gifts"] = _battleAdapter?.GetSentGiftSummaries() ?? new List<Dictionary<string, object?>>(),
+            ["received_gifts"] = _battleAdapter?.GetReceivedGiftSummaries() ?? new List<Dictionary<string, object?>>(),
+            ["gift_lifecycle"] = _battleAdapter?.GetGiftLifecycleStats() ?? new Dictionary<string, object?>(),
+            ["avatars"] = _teammateVisual?.GetSnapshots()?.Select(s => new Dictionary<string, object?>
+            {
+                ["player_id"] = s.PlayerId,
+                ["world"] = new[] { Math.Round(s.WorldX, 3), Math.Round(s.WorldY, 3), Math.Round(s.WorldZ, 3) },
+                ["head_canvas_clone"] = s.HeadCanvasClone,
+                ["head_heart_mode"] = s.HeadHeartMode,
+                ["head_hp_text"] = s.HeadHpText,
+                ["head_block_visible"] = s.HeadBlockVisible,
+                ["head_block_text"] = s.HeadBlockText,
+            }).ToList() ?? new List<Dictionary<string, object?>>(),
+            ["native_entity_canvas_count"] = CoopTeammateVisualManager.CountSceneEntityCanvases(),
+            ["hud"] = new Dictionary<string, object?>
+            {
+                ["missing_cjk_count"] = _nativeHud?.MissingCjkCount ?? -1,
+                ["missing_cjk_chars"] = _nativeHud?.MissingCjkChars ?? string.Empty,
+                ["board_open"] = _nativeHud?.BoardViewer.IsOpen ?? false,
+                ["board_player_id"] = _nativeHud?.BoardViewer.PlayerId ?? 0,
+                ["hud_lang_resolved"] = _nativeHud?.HudLanguageResolved ?? "en",
+            },
+            ["recent_events"] = CoopDiagnosticsProbe.GetRecentEventPayloads(),
+        };
+        CoopDiagnosticsProbe.Record("diag", "dump_snapshot", payload);
+        string path = CoopDiagnosticsProbe.FilePath;
+        return new Dictionary<string, object?>
+        {
+            ["ok"] = true,
+            ["path"] = path,
+            ["bytes"] = CoopDiagnosticsProbe.CurrentFileBytes(),
+            ["recent_events"] = CoopDiagnosticsProbe.GetRecentEvents().Count,
+        };
+    }
+
+    private List<Dictionary<string, object?>> BuildDiagnosticsTeammates()
+    {
+        var list = new List<Dictionary<string, object?>>();
+        CoopSession? session = _session;
+        if (session == null) return list;
+        foreach (TeammateStatusMessage status in session.Teammates.Values.OrderBy(t => t.PlayerId))
+        {
+            list.Add(new Dictionary<string, object?>
+            {
+                ["player_id"] = status.PlayerId,
+                ["hp"] = status.Hp,
+                ["max_hp"] = status.MaxHp,
+                ["block"] = status.Block,
+                ["energy"] = status.Energy,
+                ["hand_count"] = status.HandCount,
+                ["board_count"] = status.BoardCount,
+                ["is_downed"] = status.IsDowned,
+                ["is_ready"] = status.IsReady,
+                ["board_slots"] = status.BoardSlots,
+                ["hand_dice"] = status.HandDice,
+            });
+        }
+        return list;
+    }
+
+    private List<BoardSlotSyncDto> BuildDiagnosticsLocalBoard()
+    {
+        try
+        {
+            BattleSystem? bs = SafeGameApi.FindBattleSystem();
+            return SafeGameApi.ReadBoardSnapshot(bs, null);
+        }
+        catch { return new List<BoardSlotSyncDto>(); }
+    }
+
+    private List<HandDiceSyncDto> BuildDiagnosticsLocalHand()
+    {
+        try { return SafeGameApi.ReadHandSnapshot(SafeGameApi.FindBattleSystem()); }
+        catch { return new List<HandDiceSyncDto>(); }
+    }
+
+    private string TestGiftReturnCommand(string[] args)
+    {
+        if (_battleAdapter == null) return ErrorJson("no active battle adapter");
+        if (args == null || args.Length < 1 || string.IsNullOrWhiteSpace(args[0]))
+            return ErrorJson("usage: coop_test_gift_return <giftId> [hand|move]");
+        string mode = args.Length >= 2 ? args[1] : "hand";
+        bool ok = _battleAdapter.TryTestReturnReceivedGift(args[0], mode, out string message);
+        return Json(new Dictionary<string, object?>
+        {
+            ["ok"] = ok,
+            ["gift_id"] = args[0],
+            ["mode"] = mode,
+            ["message"] = message,
+        });
+    }
+
+    private string TestGiftMoveCommand(string[] args)
+    {
+        if (_battleAdapter == null) return ErrorJson("no active battle adapter");
+        if (args == null || args.Length < 1 || string.IsNullOrWhiteSpace(args[0]))
+            return ErrorJson("usage: coop_test_gift_move <giftId>");
+        bool ok = _battleAdapter.TryTestMoveReceivedGiftToEmptySlot(args[0], out int newX, out int newY, out string message);
+        return Json(new Dictionary<string, object?>
+        {
+            ["ok"] = ok,
+            ["gift_id"] = args[0],
+            ["new_slot_x"] = newX,
+            ["new_slot_y"] = newY,
+            ["message"] = message,
+        });
+    }
+
     private string TogglePartyPanelCommand(string[] args)
     {
         bool expanded;
@@ -1222,6 +1437,11 @@ public sealed class CoopRuntimeController
                     ["is_downed"] = snap.IsDowned,
                     ["highlighted"] = snap.IsHighlighted,
                     ["on_screen"] = snap.OnScreen,
+                    ["head_canvas_clone"] = snap.HeadCanvasClone,
+                    ["head_heart_mode"] = snap.HeadHeartMode,
+                    ["head_hp_text"] = snap.HeadHpText,
+                    ["head_block_visible"] = snap.HeadBlockVisible,
+                    ["head_block_text"] = snap.HeadBlockText,
                 });
             }
         }
@@ -1254,6 +1474,18 @@ public sealed class CoopRuntimeController
             ["party_panel_expanded"] = _nativeHud?.PartyPanelExpanded ?? false,
             ["hud_lang_mode"] = _nativeHud?.HudLanguageMode ?? "auto",
             ["hud_lang_resolved"] = _nativeHud?.HudLanguageResolved ?? "en",
+            ["native_entity_canvas_count"] = CoopTeammateVisualManager.CountSceneEntityCanvases(),
+            ["missing_cjk_count"] = _nativeHud?.MissingCjkCount ?? -1,
+            ["missing_cjk_chars"] = _nativeHud?.MissingCjkChars ?? string.Empty,
+            ["teammate_board_open"] = _nativeHud?.BoardViewer.IsOpen ?? false,
+            ["teammate_board_player_id"] = _nativeHud?.BoardViewer.PlayerId ?? 0,
+            ["teammate_board_slot_count"] = _nativeHud?.BoardViewer.SlotCount ?? 0,
+            ["teammate_board_dice_count"] = _nativeHud?.BoardViewer.DiceCount ?? 0,
+            ["teammate_board_hand_count"] = _nativeHud?.BoardViewer.HandCount ?? 0,
+            ["teammate_board_visual_mode"] = _nativeHud?.BoardViewer.VisualMode ?? "fallback_tile",
+            ["teammate_board_sprite_source"] = _nativeHud?.BoardViewer.SpriteResolution ?? "none",
+            ["teammate_board_native_dice_count"] = _nativeHud?.BoardViewer.NativeDiceCount ?? 0,
+            ["teammate_board_fallback_dice_count"] = _nativeHud?.BoardViewer.FallbackDiceCount ?? 0,
             ["scene_name"] = SafeGameApi.GetActiveSceneName(),
         });
     }
@@ -2142,6 +2374,17 @@ public sealed class CoopRuntimeController
     private void OnSessionLog(string message)
     {
         MelonLogger.Msg($"[CoopSession] {message}");
+        try
+        {
+            if (string.IsNullOrWhiteSpace(message)) return;
+            string low = message.ToLowerInvariant();
+            if (low.Contains("disconnect") || low.Contains("heartbeat") || low.Contains("handshake")
+                || low.Contains("rejoin") || low.Contains("version") || low.Contains("connected"))
+            {
+                CoopDiagnosticsProbe.Record("net", "session_log", new { message });
+            }
+        }
+        catch { }
     }
 
     private void RestoreProfileIsolationIfInactive()
@@ -2179,7 +2422,10 @@ public sealed class CoopRuntimeController
 
         try { _rejoinCoordinator?.Dispose(); } catch { }
         _rejoinCoordinator = null;
+        try { _nativeHud?.BoardViewer.Close(); } catch { }
         try { _teammateVisual?.Cleanup(); } catch { }
+        CoopDiagnosticsProbe.Record("net", "session_stop", new { wait_for_stop = waitForStop });
+        CoopDiagnosticsProbe.SetRole("offline");
 
         SteamP2PTransport? steam = _steamTransport;
         _steamTransport = null;

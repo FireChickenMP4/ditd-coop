@@ -7,6 +7,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\DitdCoop.Protocol\DitdCoop.Protocol.csproj" Private="false" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Reference Include="0Harmony">
       <HintPath>$(MelonLoaderDir)/0Harmony.dll</HintPath>
       <Private>false</Private>

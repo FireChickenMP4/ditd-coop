@@ -5,6 +5,7 @@ using DitdCoop.Core;
 using DitdCoop.Protocol;
 using DitdFramework;
 using Il2Cpp;
+using Il2CppTMPro;
 using MelonLoader;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -37,6 +38,11 @@ public sealed class TeammateAvatarSnapshot
     public bool IsDowned { get; init; }
     public bool IsHighlighted { get; init; }
     public bool OnScreen { get; init; }
+    public bool HeadCanvasClone { get; init; }
+    public string HeadHeartMode { get; init; } = "fallback";
+    public string HeadHpText { get; init; } = "0";
+    public bool HeadBlockVisible { get; init; }
+    public string HeadBlockText { get; init; } = "0";
 }
 
 /// <summary>
@@ -89,6 +95,27 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
         public Vector3 BaseScale = Vector3.one;
         public string LastTriggeredStatus = string.Empty;
         public bool SpriteMissingLogged;
+        // 原生 EntityCanvas 克隆头顶血心/蓝盾运行时引用
+        public GameObject? HeadCanvasGo;
+        public bool HeadCanvasClone;
+        public string HeadHeartMode = "fallback";
+        public Image? HeadHeartImage;
+        public readonly List<Image> HeadHeartLiquidImages = new();
+        public GameObject? HeadBlockRoot;
+        public Image? HeadBlockImage;
+        public readonly List<TMP_Text> HeadHpTexts = new();
+        public readonly List<TMP_Text> HeadBlockTexts = new();
+        public CustomText? HeadHpCustomText;
+        public CustomText? HeadBlockCustomText;
+        public bool HeadUseCustomText;
+        public readonly List<KeyValuePair<Graphic, Color>> HeadBaseGraphicColors = new();
+        public int HeadAppliedHp = -1;
+        public int HeadAppliedMaxHp = -1;
+        public int HeadAppliedBlock = -1;
+        public bool? HeadAppliedDowned;
+        public string HeadAppliedHpText = string.Empty;
+        public string HeadAppliedBlockText = string.Empty;
+        public bool? HeadAppliedBlockVisible;
     }
 
     private readonly CoopRuntimeController _controller;
@@ -125,6 +152,15 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
     private bool _headOffsetCaptured;
     private Color _localRendererColor = Color.white;
     private Material? _localSharedMaterial;
+    // 原生 EntityCanvas 克隆源信息
+    private GameObject? _sourceEntityCanvasGo;
+    private Vector3 _headCanvasOffset;
+    private Quaternion _headCanvasRotation = Quaternion.identity;
+    private Vector3 _headCanvasScale = Vector3.one;
+    private int _sourceHeadSortingLayerId;
+    private int _sourceHeadSortingOrder;
+    private Camera? _sourceHeadWorldCamera;
+    private bool _hasNativeHeadSource;
 
     public CoopTeammateVisualManager(CoopRuntimeController controller)
     {
@@ -140,6 +176,26 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
     public int AvatarCount => _avatars.Count;
     public Sprite? NativeHealthSprite => _localHealthSprite;
     public Sprite? NativeBlockSprite => _localBlockSprite;
+    public bool HasNativeHeadCanvasSource => _hasNativeHeadSource && _sourceEntityCanvasGo != null && _sourceEntityCanvasGo.Pointer != IntPtr.Zero;
+
+    /// <summary>统计场景内真实 EntityCanvas 组件数量，用于验收克隆体未遗留业务组件。</summary>
+    public static int CountSceneEntityCanvases()
+    {
+        try
+        {
+            EntityCanvas[]? all = UnityEngine.Object.FindObjectsOfType<EntityCanvas>(true);
+            return all != null ? all.Length : 0;
+        }
+        catch
+        {
+            try
+            {
+                EntityCanvas[]? all = UnityEngine.Object.FindObjectsOfType<EntityCanvas>();
+                return all != null ? all.Length : 0;
+            }
+            catch { return 0; }
+        }
+    }
 
     public IReadOnlyList<TeammateAvatarSnapshot> GetSnapshots()
     {
@@ -155,6 +211,11 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
             float by = sy;
             float hx = sx + _headScreenOffset.x;
             float hy = sy + _headScreenOffset.y;
+            if (entry.HeadCanvasClone && entry.HeadCanvasGo != null && entry.HeadCanvasGo.Pointer != IntPtr.Zero)
+            {
+                try { ProjectWorld(entry.HeadCanvasGo.transform.position, out hx, out hy, out _); }
+                catch { }
+            }
             string spriteName = string.Empty;
             try { spriteName = entry.Renderer?.sprite?.name ?? string.Empty; } catch { }
             list.Add(new TeammateAvatarSnapshot
@@ -181,6 +242,11 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
                 IsDowned = entry.IsDowned,
                 IsHighlighted = _giftHighlightActive,
                 OnScreen = onScreen && footOnScreen,
+                HeadCanvasClone = entry.HeadCanvasClone,
+                HeadHeartMode = entry.HeadHeartMode,
+                HeadHpText = entry.HeadAppliedHpText,
+                HeadBlockVisible = entry.HeadAppliedBlockVisible ?? false,
+                HeadBlockText = entry.HeadAppliedBlockText,
             });
         }
         return list;
@@ -245,6 +311,14 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
             _localBlockSprite = null;
             _headOffsetCaptured = false;
             _headScreenOffset = new Vector2(0f, 120f);
+            _sourceEntityCanvasGo = null;
+            _hasNativeHeadSource = false;
+            _headCanvasOffset = Vector3.zero;
+            _headCanvasRotation = Quaternion.identity;
+            _headCanvasScale = Vector3.one;
+            _sourceHeadSortingLayerId = 0;
+            _sourceHeadSortingOrder = 0;
+            _sourceHeadWorldCamera = null;
             _visualSourceOffset = Vector3.zero;
             _visualSourceRotation = Quaternion.identity;
             _visualSourceScale = Vector3.one;
@@ -336,6 +410,29 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
 
             try
             {
+                _sourceEntityCanvasGo = canvas.gameObject;
+                if (_sourceEntityCanvasGo != null && _sourceEntityCanvasGo.Pointer != IntPtr.Zero)
+                {
+                    Transform ct = canvas.transform;
+                    _headCanvasOffset = ct.position - _localOriginPos;
+                    _headCanvasRotation = ct.rotation;
+                    _headCanvasScale = ct.lossyScale;
+                    Canvas? srcCanvas = null;
+                    try { srcCanvas = canvas.canvas; } catch { }
+                    if (srcCanvas == null)
+                    {
+                        try { srcCanvas = canvas.GetComponentInParent<Canvas>(); } catch { }
+                    }
+                    if (srcCanvas != null && srcCanvas.Pointer != IntPtr.Zero)
+                    {
+                        _sourceHeadSortingLayerId = srcCanvas.sortingLayerID;
+                        _sourceHeadSortingOrder = srcCanvas.sortingOrder;
+                        try { _sourceHeadWorldCamera = srcCanvas.worldCamera; } catch { }
+                    }
+                    _hasNativeHeadSource = true;
+                    MelonLogger.Msg($"[CoopTeammateVisual] captured native EntityCanvas source go={_sourceEntityCanvasGo.name} offset=({_headCanvasOffset.x:F2},{_headCanvasOffset.y:F2},{_headCanvasOffset.z:F2}) sort={_sourceHeadSortingLayerId}/{_sourceHeadSortingOrder}");
+                }
+
                 var healthImage = canvas.healthImage;
                 if (healthImage != null && healthImage.Pointer != IntPtr.Zero)
                 {
@@ -608,6 +705,7 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
 
             if (entry != null)
             {
+                AttachNativeHeadCanvas(entry);
                 entry.TargetPos = ComputeSlotPosition(0);
                 entry.CurrentPos = entry.TargetPos;
                 try
@@ -620,6 +718,15 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
                 }
                 catch { }
                 MelonLogger.Msg($"[CoopTeammateVisual] created avatar P{player.PlayerId} char={player.CharacterName} mode={entry.RenderMode} clone={entry.CloneMode} sprite={(fallbackSprite != null)}");
+                CoopDiagnosticsProbe.Record("ui", "avatar_clone", new
+                {
+                    player_id = player.PlayerId,
+                    character = player.CharacterName,
+                    render_mode = entry.RenderMode,
+                    clone_mode = entry.CloneMode,
+                    head_canvas_clone = entry.HeadCanvasClone,
+                    head_heart_mode = entry.HeadHeartMode,
+                });
             }
             return entry;
         }
@@ -949,6 +1056,456 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
         return null;
     }
 
+    private void AttachNativeHeadCanvas(AvatarEntry entry)
+    {
+        if (!HasNativeHeadCanvasSource)
+        {
+            entry.HeadCanvasClone = false;
+            entry.HeadHeartMode = "fallback";
+            return;
+        }
+        GameObject? stage = null;
+        GameObject? clone = null;
+        try
+        {
+            stage = new GameObject("DitdCoop_HeadCanvasStage");
+            stage.SetActive(false);
+            clone = UnityEngine.Object.Instantiate<GameObject>(_sourceEntityCanvasGo!, stage.transform);
+            if (clone == null || clone.Pointer == IntPtr.Zero)
+            {
+                MelonLogger.Warning($"[CoopTeammateVisual] P{entry.PlayerId} head canvas clone skipped: instantiate null");
+                entry.HeadHeartMode = "fallback";
+                return;
+            }
+            clone.SetActive(false);
+
+            // 剥离前先采集全部引用与需隐藏/保留节点
+            EntityCanvas? ec = FindFirstComponent<EntityCanvas>(clone);
+            EntityHealth? eh = FindFirstComponent<EntityHealth>(clone);
+            Image? healthImage = null;
+            Image? blockImage = null;
+            RectTransform? healthRootRt = null;
+            RectTransform? blockRootRt = null;
+            CustomText? healthCustom = null;
+            CustomText? blockCustom = null;
+            var hpTexts = new List<TMP_Text>();
+            var blockTexts = new List<TMP_Text>();
+            var liquidImages = new List<Image>();
+            var hideGos = new List<GameObject>();
+
+            try { healthImage = ec?.healthImage; } catch { }
+            try { blockImage = ec?.blockImage; } catch { }
+            try { healthRootRt = ec?.currentHealthDice; } catch { }
+            try { blockRootRt = ec?.parentBlock; } catch { }
+            try { healthCustom = ec?.healthText; } catch { }
+            try { blockCustom = ec?.blockText; } catch { }
+
+            if (healthImage == null || healthImage.Pointer == IntPtr.Zero)
+            {
+                try { healthImage = eh?.healthImage; } catch { }
+            }
+            if (healthRootRt == null || healthRootRt.Pointer == IntPtr.Zero)
+            {
+                try { healthRootRt = healthImage?.rectTransform?.parent as RectTransform; } catch { }
+            }
+            if (blockImage == null || blockImage.Pointer == IntPtr.Zero)
+            {
+                try
+                {
+                    GameObject? blockSearchRoot = blockRootRt != null && blockRootRt.Pointer != IntPtr.Zero
+                        ? blockRootRt.gameObject
+                        : clone;
+                    Image[] allImgs = blockSearchRoot.GetComponentsInChildren<Image>(true);
+                    if (allImgs != null)
+                    {
+                        foreach (Image im in allImgs)
+                        {
+                            if (im == null || im.Pointer == IntPtr.Zero) continue;
+                            string gn = im.gameObject.name ?? string.Empty;
+                            string sn = string.Empty;
+                            try { if (im.sprite != null && im.sprite.Pointer != IntPtr.Zero) sn = im.sprite.name ?? string.Empty; } catch { }
+                            if (gn == "Block Image" || sn == "Battle_UI_Shield_Value")
+                            {
+                                blockImage = im;
+                                break;
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            if (healthRootRt != null && healthRootRt.Pointer != IntPtr.Zero)
+                CollectImages(healthRootRt.gameObject, liquidImages, fillOnly: false);
+            try
+            {
+                string imgInfo = string.Empty;
+                if (healthImage != null && healthImage.Pointer != IntPtr.Zero)
+                    imgInfo += $"healthImage(type={healthImage.type},fill={healthImage.fillAmount},sprite={healthImage.sprite?.name},name={healthImage.gameObject.name}) ";
+                imgInfo += $"ecCurrentHealthDice={(ec?.currentHealthDice != null ? ec.currentHealthDice.name : "null")} ecParentBlock={(ec?.parentBlock != null ? ec.parentBlock.name : "null")} ";
+                if (healthRootRt != null && healthRootRt.Pointer != IntPtr.Zero)
+                {
+                    var imgs = healthRootRt.gameObject.GetComponentsInChildren<Image>(true);
+                    imgInfo += $"rootImages={imgs?.Length ?? 0} ";
+                    if (imgs != null)
+                    {
+                        foreach (Image im in imgs)
+                        {
+                            if (im == null) continue;
+                            imgInfo += $"[{im.gameObject.name}:type={im.type}:fill={im.fillAmount}:sprite={im.sprite?.name}:color={im.color}]";
+                        }
+                    }
+                    var all = healthRootRt.gameObject.GetComponentsInChildren<Component>(true);
+                    if (all != null)
+                    {
+                        foreach (Component c in all)
+                        {
+                            if (c == null) continue;
+                            if (c.TryCast<Mask>() != null || c.TryCast<RectMask2D>() != null)
+                                imgInfo += $"[mask:{c.gameObject.name}:{c.GetType().Name}]";
+                        }
+                    }
+                }
+                var filledAll = clone.GetComponentsInChildren<Image>(true);
+                if (filledAll != null)
+                {
+                    foreach (Image im in filledAll)
+                    {
+                        if (im == null) continue;
+                        if (im.type != Image.Type.Simple)
+                            imgInfo += $"[FILLED_GLOBAL:{im.gameObject.name}:type={im.type}:fill={im.fillAmount}]";
+                    }
+                }
+                MelonLogger.Msg($"[CoopTeammateVisual] P{entry.PlayerId} head probe {imgInfo}");
+            }
+            catch (Exception ex) { MelonLogger.Warning($"[CoopTeammateVisual] head probe failed: {ex.Message}"); }
+            if (healthImage != null && healthImage.Pointer != IntPtr.Zero)
+                AddUniqueImage(liquidImages, healthImage);
+
+            // 保存生命根下所有 Image 作为液面候选：原生 RefreshHealth 可能在受伤后动态切换 Filled 类型
+            var fillImages = new List<Image>();
+            foreach (Image img in liquidImages)
+            {
+                if (img == null || img.Pointer == IntPtr.Zero) continue;
+                if (!fillImages.Any(i => i != null && i.Pointer == img.Pointer))
+                    fillImages.Add(img);
+            }
+            if (healthImage != null)
+            {
+                bool already = fillImages.Any(i => i != null && i.Pointer == healthImage.Pointer);
+                if (!already) fillImages.Add(healthImage);
+            }
+
+            if (healthCustom != null && healthCustom.Pointer != IntPtr.Zero)
+                CollectCustomTextTmp(healthCustom, hpTexts);
+            if (hpTexts.Count == 0 && eh?.healthTextGO != null && eh.healthTextGO.Pointer != IntPtr.Zero)
+                CollectTmpTexts(eh.healthTextGO, hpTexts);
+            if (healthRootRt != null && healthRootRt.Pointer != IntPtr.Zero && hpTexts.Count == 0)
+                CollectTmpTexts(healthRootRt.gameObject, hpTexts);
+
+            if (blockCustom != null && blockCustom.Pointer != IntPtr.Zero)
+                CollectCustomTextTmp(blockCustom, blockTexts);
+            if (blockRootRt != null && blockRootRt.Pointer != IntPtr.Zero)
+                CollectTmpTexts(blockRootRt.gameObject, blockTexts);
+            if (blockImage != null && blockImage.Pointer != IntPtr.Zero && blockTexts.Count == 0)
+                CollectTmpTexts(blockImage.transform.parent != null ? blockImage.transform.parent.gameObject : blockImage.gameObject, blockTexts);
+
+            void AddHide(GameObject? go)
+            {
+                if (go != null && go.Pointer != IntPtr.Zero && go != clone) hideGos.Add(go);
+            }
+            try { AddHide(ec?.parentParryRT?.gameObject); } catch { }
+            try { AddHide(ec?.currentParryRT?.gameObject); } catch { }
+            try { AddHide(ec?.modifiersParentRT?.gameObject); } catch { }
+            try { AddHide(ec?.targetArrowPositionRT?.gameObject); } catch { }
+            try { AddHide(ec?.attackMarker?.gameObject); } catch { }
+            try { AddHide(ec?.blockMarker?.gameObject); } catch { }
+            try { AddHide(ec?.healMarker?.gameObject); } catch { }
+            try { AddHide(ec?.boostMarker?.gameObject); } catch { }
+            try { AddHide(ec?.healthParticles?.gameObject); } catch { }
+            try { AddHide(ec?.blockParticles?.gameObject); } catch { }
+            try { AddHide(eh?.maxHealthText?.gameObject); } catch { }
+            try { AddHide(eh?.healthHighlightImage?.gameObject); } catch { }
+
+            // 运行期探测：若 healthText 下 TMP_Text 可直接写入数字渲染，则剥离 CustomText 零副作用；
+            // 若原生数字完全依赖 CustomText 协调多层文本，则仅保留 healthText/blockText 两个 CustomText。
+            bool directTmp = false;
+            if (hpTexts.Count > 0)
+            {
+                try
+                {
+                    string probe = hpTexts[0] != null && !string.IsNullOrWhiteSpace(hpTexts[0].text) ? hpTexts[0].text : "0";
+                    foreach (TMP_Text t in hpTexts)
+                    {
+                        if (t == null) continue;
+                        t.text = probe;
+                        t.ForceMeshUpdate();
+                    }
+                    directTmp = true;
+                }
+                catch (Exception ex)
+                {
+                    MelonLogger.Warning($"[CoopTeammateVisual] P{entry.PlayerId} direct TMP probe failed: {ex.Message}");
+                    directTmp = false;
+                }
+            }
+            bool useCustomText = !directTmp && (healthCustom != null || blockCustom != null);
+            var keepCustomPtrs = new HashSet<IntPtr>();
+            if (useCustomText)
+            {
+                if (healthCustom != null && healthCustom.Pointer != IntPtr.Zero) keepCustomPtrs.Add(healthCustom.Pointer);
+                if (blockCustom != null && blockCustom.Pointer != IntPtr.Zero) keepCustomPtrs.Add(blockCustom.Pointer);
+            }
+
+            StripHeadCanvasScripts(clone, keepCustomPtrs);
+            foreach (GameObject go in hideGos)
+            {
+                try
+                {
+                    if (go != null && go.Pointer != IntPtr.Zero) go.SetActive(false);
+                }
+                catch { }
+            }
+            if (useCustomText)
+            {
+                try { if (healthCustom != null && healthCustom.Pointer != IntPtr.Zero) healthCustom.enabled = false; } catch { }
+                try { if (blockCustom != null && blockCustom.Pointer != IntPtr.Zero) blockCustom.enabled = false; } catch { }
+            }
+
+            // 采集克隆后 Graphic 原始颜色，供倒地灰化后恢复
+            var baseColors = new List<KeyValuePair<Graphic, Color>>();
+            try
+            {
+                var graphics = clone.GetComponentsInChildren<Graphic>(true);
+                if (graphics != null)
+                {
+                    foreach (Graphic g in graphics)
+                    {
+                        if (g == null || g.Pointer == IntPtr.Zero) continue;
+                        baseColors.Add(new KeyValuePair<Graphic, Color>(g, g.color));
+                    }
+                }
+            }
+            catch { }
+
+            // 配置克隆 Canvas 与排序
+            Canvas? cloneCanvas = FindFirstComponent<Canvas>(clone);
+            if (cloneCanvas != null && cloneCanvas.Pointer != IntPtr.Zero)
+            {
+                try
+                {
+                    if (_sourceHeadSortingLayerId != 0) cloneCanvas.sortingLayerID = _sourceHeadSortingLayerId;
+                    cloneCanvas.sortingOrder = _sourceHeadSortingOrder;
+                    if (_sourceHeadWorldCamera != null && _sourceHeadWorldCamera.Pointer != IntPtr.Zero)
+                        cloneCanvas.worldCamera = _sourceHeadWorldCamera;
+                }
+                catch (Exception ex) { MelonLogger.Warning($"[CoopTeammateVisual] configure head canvas failed: {ex.Message}"); }
+            }
+
+            clone.name = $"DitdCoop_TeammateHeadCanvas_P{entry.PlayerId}";
+            try { clone.transform.SetParent(null, true); } catch { clone.transform.SetParent(null, false); }
+            clone.transform.position = _localOriginPos + _headCanvasOffset;
+            clone.transform.rotation = _headCanvasRotation;
+            clone.transform.localScale = _headCanvasScale;
+            clone.SetActive(true);
+            try { UnityEngine.Object.DestroyImmediate(stage); stage = null; } catch { }
+
+            entry.HeadCanvasGo = clone;
+            entry.HeadCanvasClone = true;
+            entry.HeadHeartMode = "native_canvas";
+            entry.HeadHeartImage = healthImage;
+            entry.HeadHeartLiquidImages.AddRange(fillImages);
+            entry.HeadBlockRoot = blockRootRt != null && blockRootRt.Pointer != IntPtr.Zero
+                ? blockRootRt.gameObject
+                : (blockImage != null && blockImage.Pointer != IntPtr.Zero ? blockImage.gameObject : null);
+            entry.HeadBlockImage = blockImage;
+            entry.HeadHpTexts.AddRange(hpTexts);
+            entry.HeadBlockTexts.AddRange(blockTexts);
+            entry.HeadHpCustomText = useCustomText ? healthCustom : null;
+            entry.HeadBlockCustomText = useCustomText ? blockCustom : null;
+            entry.HeadUseCustomText = useCustomText;
+            entry.HeadBaseGraphicColors.AddRange(baseColors);
+            entry.HeadAppliedHp = -1;
+            entry.HeadAppliedMaxHp = -1;
+            entry.HeadAppliedBlock = -1;
+            entry.HeadAppliedDowned = null;
+            entry.HeadAppliedHpText = string.Empty;
+            entry.HeadAppliedBlockText = string.Empty;
+            entry.HeadAppliedBlockVisible = null;
+            MelonLogger.Msg($"[CoopTeammateVisual] P{entry.PlayerId} native head canvas cloned mode={(useCustomText ? "custom_text" : "direct_tmp")} hpTexts={hpTexts.Count} blockTexts={blockTexts.Count} liquid={fillImages.Count} blockRoot={entry.HeadBlockRoot != null}");
+            CoopDiagnosticsProbe.Record("ui", "head_canvas_clone", new
+            {
+                player_id = entry.PlayerId,
+                cloned = true,
+                mode = "native_canvas",
+                text_mode = useCustomText ? "custom_text" : "direct_tmp",
+                hp_texts = hpTexts.Count,
+                block_texts = blockTexts.Count,
+                liquid_images = fillImages.Count,
+            });
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopTeammateVisual] AttachNativeHeadCanvas P{entry.PlayerId} failed: {ex.Message}");
+            entry.HeadCanvasClone = false;
+            entry.HeadHeartMode = "fallback";
+            try { DestroyCloneStage(stage, clone); } catch { }
+            CoopDiagnosticsProbe.Record("ui", "head_canvas_clone", new { player_id = entry.PlayerId, cloned = false, error = ex.Message });
+        }
+    }
+
+    private static void CollectImages(GameObject root, List<Image> target, bool fillOnly)
+    {
+        try
+        {
+            var images = root.GetComponentsInChildren<Image>(true);
+            if (images == null) return;
+            foreach (Image img in images)
+            {
+                if (img == null || img.Pointer == IntPtr.Zero) continue;
+                if (fillOnly)
+                {
+                    try { if (img.type != Image.Type.Filled) continue; } catch { continue; }
+                }
+                AddUniqueImage(target, img);
+            }
+        }
+        catch { }
+    }
+
+    private static void AddUniqueImage(List<Image> list, Image img)
+    {
+        if (img == null || img.Pointer == IntPtr.Zero) return;
+        foreach (Image existing in list)
+        {
+            if (existing != null && existing.Pointer == img.Pointer) return;
+        }
+        list.Add(img);
+    }
+
+    private static void CollectCustomTextTmp(CustomText custom, List<TMP_Text> target)
+    {
+        if (custom == null || custom.Pointer == IntPtr.Zero) return;
+        void AddTmp(TMP_Text? t)
+        {
+            if (t == null || t.Pointer == IntPtr.Zero) return;
+            foreach (TMP_Text existing in target)
+            {
+                if (existing != null && existing.Pointer == t.Pointer) return;
+            }
+            target.Add(t);
+        }
+        try { AddTmp(custom.settingsText); } catch { }
+        try { AddTmp(custom.charactersText); } catch { }
+        try { AddTmp(custom.gradientText); } catch { }
+        try { AddTmp(custom.outlineText); } catch { }
+        try { AddTmp(custom.shadowText); } catch { }
+        try
+        {
+            var all = custom.gameObject.GetComponentsInChildren<TMP_Text>(true);
+            if (all != null)
+            {
+                foreach (TMP_Text t in all) AddTmp(t);
+            }
+        }
+        catch { }
+    }
+
+    private static void CollectTmpTexts(GameObject root, List<TMP_Text> target)
+    {
+        if (root == null || root.Pointer == IntPtr.Zero) return;
+        try
+        {
+            var all = root.GetComponentsInChildren<TMP_Text>(true);
+            if (all == null) return;
+            foreach (TMP_Text t in all)
+            {
+                if (t == null || t.Pointer == IntPtr.Zero) continue;
+                bool exists = false;
+                foreach (TMP_Text existing in target)
+                {
+                    if (existing != null && existing.Pointer == t.Pointer) { exists = true; break; }
+                }
+                if (!exists) target.Add(t);
+            }
+        }
+        catch { }
+    }
+
+    private static void StripHeadCanvasScripts(GameObject clone, HashSet<IntPtr> keepCustomTextPtrs)
+    {
+        var toDestroy = new List<Component>();
+        try
+        {
+            var comps = clone.GetComponentsInChildren<Component>(true);
+            if (comps != null)
+            {
+                foreach (Component comp in comps)
+                {
+                    if (comp == null || comp.Pointer == IntPtr.Zero) continue;
+                    if (comp.TryCast<Transform>() != null) continue;
+                    if (comp.TryCast<Canvas>() != null) continue;
+                    if (comp.TryCast<Graphic>() != null) continue;
+                    if (comp.TryCast<CanvasGroup>() != null) continue;
+                    if (comp.TryCast<CanvasScaler>() != null) continue;
+                    if (comp.TryCast<UnityEngine.UI.BaseMeshEffect>() != null) continue;
+                    if (comp.TryCast<CanvasRenderer>() != null) continue;
+                    if (comp.TryCast<Animator>() != null) continue;
+
+                    CustomText? custom = comp.TryCast<CustomText>();
+                    if (custom != null && custom.Pointer != IntPtr.Zero && keepCustomTextPtrs.Contains(custom.Pointer))
+                        continue;
+
+                    bool blacklisted = custom != null
+                        || comp.TryCast<EntityCanvas>() != null
+                        || comp.TryCast<EntityHealth>() != null
+                        || comp.TryCast<AttachedTooltip>() != null
+                        || comp.TryCast<Tooltip>() != null
+                        || comp.TryCast<Il2Cpp.Selectable>() != null
+                        || comp.TryCast<UnityEngine.UI.Selectable>() != null
+                        || comp.TryCast<Button>() != null
+                        || comp.TryCast<GraphicRaycaster>() != null
+                        || comp.TryCast<ParticleSystem>() != null
+                        || comp.TryCast<Collider>() != null
+                        || comp.TryCast<Collider2D>() != null;
+                    if (blacklisted)
+                    {
+                        toDestroy.Add(comp);
+                        continue;
+                    }
+                    // 其余非纯视觉 MonoBehaviour 一律剥离
+                    if (comp.TryCast<MonoBehaviour>() != null)
+                        toDestroy.Add(comp);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopTeammateVisual] StripHeadCanvas gather failed: {ex.Message}");
+        }
+        foreach (Component comp in toDestroy)
+        {
+            try
+            {
+                if (comp != null && comp.Pointer != IntPtr.Zero)
+                    UnityEngine.Object.DestroyImmediate(comp);
+            }
+            catch { }
+        }
+        try
+        {
+            var graphics = clone.GetComponentsInChildren<Graphic>(true);
+            if (graphics != null)
+            {
+                foreach (Graphic g in graphics)
+                {
+                    if (g != null && g.Pointer != IntPtr.Zero) g.raycastTarget = false;
+                }
+            }
+        }
+        catch { }
+    }
+
     private AvatarEntry? CreateManualAvatar(LobbyPlayerInfo player, RuntimeAnimatorController? controller, Sprite? fallbackSprite)
     {
         try
@@ -1186,6 +1743,7 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
                     displayPos += new Vector3(dx, 0f, 0f);
                 }
                 entry.Go.transform.position = displayPos + entry.VisualOffset;
+                UpdateHeadCanvas(entry, displayPos);
 
                 Color color = Color.white;
                 if (entry.IsDowned)
@@ -1244,6 +1802,152 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
         }
     }
 
+    private void UpdateHeadCanvas(AvatarEntry entry, Vector3 displayPos)
+    {
+        if (!entry.HeadCanvasClone || entry.HeadCanvasGo == null || entry.HeadCanvasGo.Pointer == IntPtr.Zero) return;
+        try
+        {
+            entry.HeadCanvasGo.transform.position = displayPos + _headCanvasOffset;
+            entry.HeadCanvasGo.transform.rotation = _headCanvasRotation;
+            entry.HeadCanvasGo.transform.localScale = _headCanvasScale;
+        }
+        catch { }
+
+        int hp = entry.IsDowned ? 0 : Math.Max(0, entry.LastHp);
+        int maxHp = Math.Max(0, entry.LastMaxHp);
+        int block = Math.Max(0, entry.LastBlock);
+        bool downed = entry.IsDowned;
+        string hpText = hp.ToString();
+        string blockText = block.ToString();
+        bool showBlock = block > 0 && !downed;
+
+        bool hpChanged = entry.HeadAppliedHp != hp
+            || entry.HeadAppliedMaxHp != maxHp
+            || entry.HeadAppliedDowned != downed
+            || entry.HeadAppliedHpText != hpText;
+        if (hpChanged)
+        {
+            entry.HeadAppliedHp = hp;
+            entry.HeadAppliedMaxHp = maxHp;
+            entry.HeadAppliedDowned = downed;
+            entry.HeadAppliedHpText = hpText;
+            float ratio = maxHp > 0 ? Mathf.Clamp01((float)hp / maxHp) : 0f;
+            if (downed) ratio = 0f;
+            foreach (Image fill in entry.HeadHeartLiquidImages)
+            {
+                try
+                {
+                    if (fill == null || fill.Pointer == IntPtr.Zero) continue;
+                    if (fill.type == Image.Type.Filled)
+                        fill.fillAmount = ratio;
+                }
+                catch { }
+            }
+            ApplyHeadTexts(entry.HeadUseCustomText, entry.HeadHpCustomText, entry.HeadHpTexts, hpText);
+            ApplyHeadGraphicTint(entry, downed);
+        }
+
+        bool blockChanged = entry.HeadAppliedBlock != block
+            || entry.HeadAppliedDowned != downed
+            || entry.HeadAppliedBlockVisible != showBlock
+            || entry.HeadAppliedBlockText != blockText;
+        if (blockChanged)
+        {
+            entry.HeadAppliedBlock = block;
+            entry.HeadAppliedBlockVisible = showBlock;
+            entry.HeadAppliedBlockText = blockText;
+            try
+            {
+                if (entry.HeadBlockRoot != null && entry.HeadBlockRoot.Pointer != IntPtr.Zero)
+                {
+                    if (showBlock)
+                    {
+                        // 克隆时本地蓝盾处于隐藏态，原生隐藏动画会把父节点缩放为 0；显示前恢复单位缩放。
+                        Vector3 sc = entry.HeadBlockRoot.transform.localScale;
+                        if (Mathf.Abs(sc.x) < 0.001f || Mathf.Abs(sc.y) < 0.001f)
+                            entry.HeadBlockRoot.transform.localScale = Vector3.one;
+                    }
+                    entry.HeadBlockRoot.SetActive(showBlock);
+                }
+            }
+            catch { }
+            try
+            {
+                if (entry.HeadBlockImage != null && entry.HeadBlockImage.Pointer != IntPtr.Zero)
+                {
+                    if (showBlock)
+                    {
+                        Vector3 isc = entry.HeadBlockImage.transform.localScale;
+                        if (Mathf.Abs(isc.x) < 0.001f || Mathf.Abs(isc.y) < 0.001f)
+                            entry.HeadBlockImage.transform.localScale = Vector3.one;
+                    }
+                    entry.HeadBlockImage.gameObject.SetActive(showBlock);
+                }
+            }
+            catch { }
+            try
+            {
+                bool actuallyVisible = showBlock
+                    && entry.HeadBlockRoot != null && entry.HeadBlockRoot.Pointer != IntPtr.Zero
+                    && entry.HeadBlockRoot.activeInHierarchy
+                    && entry.HeadBlockImage != null && entry.HeadBlockImage.Pointer != IntPtr.Zero
+                    && entry.HeadBlockImage.enabled && entry.HeadBlockImage.gameObject.activeInHierarchy;
+                entry.HeadAppliedBlockVisible = actuallyVisible;
+            }
+            catch { entry.HeadAppliedBlockVisible = false; }
+            if (showBlock)
+                ApplyHeadTexts(entry.HeadUseCustomText, entry.HeadBlockCustomText, entry.HeadBlockTexts, blockText);
+        }
+    }
+
+    private static void ApplyHeadTexts(bool useCustomText, CustomText? custom, List<TMP_Text> texts, string value)
+    {
+        if (useCustomText && custom != null && custom.Pointer != IntPtr.Zero)
+        {
+            try
+            {
+                custom.SetTextNoParse(value);
+                custom.ForceMeshUpdate();
+            }
+            catch (Exception ex)
+            {
+                MelonLogger.Warning($"[CoopTeammateVisual] CustomText SetTextNoParse failed: {ex.Message}");
+            }
+        }
+        foreach (TMP_Text t in texts)
+        {
+            try
+            {
+                if (t == null || t.Pointer == IntPtr.Zero) continue;
+                if (!useCustomText && t.text != value) t.text = value;
+                t.ForceMeshUpdate();
+            }
+            catch { }
+        }
+    }
+
+    private static void ApplyHeadGraphicTint(AvatarEntry entry, bool downed)
+    {
+        foreach (KeyValuePair<Graphic, Color> pair in entry.HeadBaseGraphicColors)
+        {
+            try
+            {
+                Graphic g = pair.Key;
+                if (g == null || g.Pointer == IntPtr.Zero) continue;
+                if (downed)
+                {
+                    Color baseColor = pair.Value;
+                    g.color = new Color(baseColor.r * 0.55f, baseColor.g * 0.55f, baseColor.b * 0.62f, baseColor.a * 0.72f);
+                }
+                else
+                {
+                    g.color = pair.Value;
+                }
+            }
+            catch { }
+        }
+    }
+
     private void DestroyAvatar(int playerId)
     {
         if (!_avatars.TryGetValue(playerId, out AvatarEntry? entry) || entry == null) return;
@@ -1256,6 +1960,12 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
         {
             MelonLogger.Warning($"[CoopTeammateVisual] destroy avatar P{playerId} failed: {ex.Message}");
         }
+        try
+        {
+            if (entry.HeadCanvasGo != null && entry.HeadCanvasGo.Pointer != IntPtr.Zero)
+                UnityEngine.Object.Destroy(entry.HeadCanvasGo);
+        }
+        catch { }
         _avatars.Remove(playerId);
     }
 
@@ -1295,6 +2005,14 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
         _localVisualSourceGo = null;
         _localHealthSprite = null;
         _localBlockSprite = null;
+        _sourceEntityCanvasGo = null;
+        _hasNativeHeadSource = false;
+        _headCanvasOffset = Vector3.zero;
+        _headCanvasRotation = Quaternion.identity;
+        _headCanvasScale = Vector3.one;
+        _sourceHeadSortingLayerId = 0;
+        _sourceHeadSortingOrder = 0;
+        _sourceHeadWorldCamera = null;
         _fallbackSprite = null;
         _fallbackSpritePath = new List<PathSegment>();
         _localSharedMaterial = null;

@@ -78,6 +78,13 @@ public sealed class CoopRejoinCoordinator : System.IDisposable
         RunRejoinSnapshotMessage captured = message;
         DitdFrameworkMod.Dispatcher.Enqueue(() => BeginRestore(captured));
         MelonLogger.Msg($"[CoopRejoin] snapshot received seed={message.SessionSeed} battle={(message.ActiveBattle?.BattleId ?? 0)} coord=({message.CurrentCoordX},{message.CurrentCoordY})");
+        CoopDiagnosticsProbe.Record("net", "rejoin_snapshot_applied", new
+        {
+            seed = message.SessionSeed,
+            battle_id = message.ActiveBattle?.BattleId ?? 0,
+            coord = new[] { message.CurrentCoordX, message.CurrentCoordY },
+            turn = message.ActiveBattle?.TurnNumber ?? 0,
+        }, message.ActiveBattle?.BattleId ?? 0, message.ActiveBattle?.TurnNumber ?? 0, message.ActiveBattle?.EnemyRevision ?? 0);
     }
 
     private void BeginRestore(RunRejoinSnapshotMessage snapshot)
@@ -115,6 +122,12 @@ public sealed class CoopRejoinCoordinator : System.IDisposable
             _startedMs = Environment.TickCount64;
             _lastPollMs = 0;
             MelonLogger.Msg($"[CoopRejoin] restore started usedLocalSave={_usedLocalSave} seed={snapshot.SessionSeed} battle={(snapshot.ActiveBattle?.BattleId ?? 0)}");
+            CoopDiagnosticsProbe.Record("net", "rejoin_start", new
+            {
+                used_local_save = _usedLocalSave,
+                seed = snapshot.SessionSeed,
+                battle_id = snapshot.ActiveBattle?.BattleId ?? 0,
+            }, snapshot.ActiveBattle?.BattleId ?? 0, snapshot.ActiveBattle?.TurnNumber ?? 0);
         }
         catch (Exception ex)
         {
@@ -259,6 +272,13 @@ public sealed class CoopRejoinCoordinator : System.IDisposable
         _session.SendRejoinComplete(battleId, revision, stateHash, _usedLocalSave);
         _session.ResendPendingNodeBarrierState();
         MelonLogger.Msg($"[CoopRejoin] complete battle={battleId} revision={revision} usedLocalSave={_usedLocalSave} hash={stateHash}");
+        CoopDiagnosticsProbe.Record("net", "rejoin_complete", new
+        {
+            battle_id = battleId,
+            revision,
+            used_local_save = _usedLocalSave,
+            state_hash = stateHash ?? string.Empty,
+        }, battleId, _session.CurrentTurnNumber, revision);
     }
 
     private void Fail(string error)
@@ -267,6 +287,7 @@ public sealed class CoopRejoinCoordinator : System.IDisposable
         _phase = Phase.Failed;
         _session.AbortRejoin(error);
         MelonLogger.Warning($"[CoopRejoin] failed: {error}");
+        CoopDiagnosticsProbe.Record("net", "rejoin_failed", new { error });
     }
 
     public void Dispose()

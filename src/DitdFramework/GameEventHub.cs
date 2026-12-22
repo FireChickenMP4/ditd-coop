@@ -368,6 +368,47 @@ public sealed class PotionClickEventArgs : EventArgs
     public bool IsApplyingRemote { get; }
 }
 
+public sealed class BoardDiceReturningToHandEventArgs : EventArgs
+{
+    public BoardDiceReturningToHandEventArgs(GameObjectDice dice, bool findClosestIndex)
+    {
+        Dice = dice;
+        FindClosestIndex = findClosestIndex;
+        IsApplyingRemote = SyncGuard.IsApplyingRemote;
+    }
+
+    public GameObjectDice Dice { get; }
+    public bool FindClosestIndex { get; }
+    public bool Cancel { get; set; }
+    public bool IsApplyingRemote { get; }
+}
+
+public sealed class ActiveDiceReturningToHandEventArgs : EventArgs
+{
+    public ActiveDiceReturningToHandEventArgs(ActiveDice activeDice)
+    {
+        ActiveDice = activeDice;
+        IsApplyingRemote = SyncGuard.IsApplyingRemote;
+    }
+
+    public ActiveDice ActiveDice { get; }
+    public bool Cancel { get; set; }
+    public bool IsApplyingRemote { get; }
+}
+
+public sealed class DiceEnergyReturningEventArgs : EventArgs
+{
+    public DiceEnergyReturningEventArgs(GameObjectDice dice)
+    {
+        Dice = dice;
+        IsApplyingRemote = SyncGuard.IsApplyingRemote;
+    }
+
+    public GameObjectDice Dice { get; }
+    public bool Cancel { get; set; }
+    public bool IsApplyingRemote { get; }
+}
+
 public sealed class GameStateEnteredEventArgs : EventArgs
 {
     public GameStateEnteredEventArgs(GameManager.GameState state)
@@ -416,6 +457,9 @@ public static class GameEventHub
     public static event EventHandler<NodeFinishingEventArgs>? TileActionFinishing;
     public static event EventHandler<GameStateEnteredEventArgs>? GameStateEntered;
     public static event EventHandler<PotionClickEventArgs>? PotionClicking;
+    public static event EventHandler<BoardDiceReturningToHandEventArgs>? BoardDiceReturningToHand;
+    public static event EventHandler<ActiveDiceReturningToHandEventArgs>? ActiveDiceReturningToHand;
+    public static event EventHandler<DiceEnergyReturningEventArgs>? DiceEnergyReturning;
 
     public static void InstallPatches(SafePatchRegistry registry)
     {
@@ -525,6 +569,14 @@ public static class GameEventHub
         // Phase 4: 原生药水栏交互扩展（Shift+点击或悬停右键跨玩家支援）
         TryInstall(registry, "Event.VisualRunestone.OnPointerClickHoverAction", typeof(VisualRunestone), "OnPointerClickHoverAction",
             Array.Empty<Type>(), prefix: nameof(PotionClickPrefix));
+
+        // Phase 4.1b: 受赠骰子移出棋盘拦截与阻断受赠方白嫖能量归还
+        TryInstall(registry, "Event.GameObjectDice.PlaceInHand", typeof(GameObjectDice), "PlaceInHand",
+            new[] { typeof(bool) }, prefix: nameof(BoardDiceReturningToHandPrefix));
+        TryInstall(registry, "Event.DiceManager.MoveDiceFromBoardToHand", typeof(DiceManager), "MoveDiceFromBoardToHand",
+            new[] { typeof(ActiveDice) }, prefix: nameof(ActiveDiceReturningToHandPrefix));
+        TryInstall(registry, "Event.GameObjectDice.ReturnAttachedEnergyCost", typeof(GameObjectDice), "ReturnAttachedEnergyCost",
+            Array.Empty<Type>(), prefix: nameof(DiceEnergyReturningPrefix));
     }
 
     private static void TryInstall(SafePatchRegistry registry, string id, Type targetType, string methodName, Type[]? paramTypes,
@@ -947,6 +999,54 @@ public static class GameEventHub
         catch (Exception ex)
         {
             MelonLogger.Warning($"[GameEventHub] BoardDicePlacing raise failed: {ex.Message}");
+            return true;
+        }
+    }
+
+    private static bool BoardDiceReturningToHandPrefix(GameObjectDice __instance, bool findClosestIndex)
+    {
+        try
+        {
+            if (__instance == null) return true;
+            var args = new BoardDiceReturningToHandEventArgs(__instance, findClosestIndex);
+            Raise(BoardDiceReturningToHand, __instance, args, nameof(BoardDiceReturningToHand));
+            return !args.Cancel;
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[GameEventHub] BoardDiceReturningToHand raise failed: {ex.Message}");
+            return true;
+        }
+    }
+
+    private static bool ActiveDiceReturningToHandPrefix(ActiveDice activeDice)
+    {
+        try
+        {
+            if (activeDice == null) return true;
+            var args = new ActiveDiceReturningToHandEventArgs(activeDice);
+            Raise(ActiveDiceReturningToHand, activeDice, args, nameof(ActiveDiceReturningToHand));
+            return !args.Cancel;
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[GameEventHub] ActiveDiceReturningToHand raise failed: {ex.Message}");
+            return true;
+        }
+    }
+
+    private static bool DiceEnergyReturningPrefix(GameObjectDice __instance)
+    {
+        try
+        {
+            if (__instance == null) return true;
+            var args = new DiceEnergyReturningEventArgs(__instance);
+            Raise(DiceEnergyReturning, __instance, args, nameof(DiceEnergyReturning));
+            return !args.Cancel;
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[GameEventHub] DiceEnergyReturning raise failed: {ex.Message}");
             return true;
         }
     }

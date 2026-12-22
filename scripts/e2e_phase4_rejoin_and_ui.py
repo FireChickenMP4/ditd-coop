@@ -290,12 +290,12 @@ def main():
                         p.unlink(missing_ok=True)
 
         baseline = wait_both("baseline coop_status patches", "coop_status",
-                             lambda d: all(d[t].get("patch_failed") == 0 and int(d[t].get("patch_succeeded", 0)) >= 42 for t in ports),
+                             lambda d: all(d[t].get("patch_failed") == 0 and int(d[t].get("patch_succeeded", 0)) >= 45 for t in ports),
                              stage_budget(SYNC_TIMEOUT))
         for tag in ports:
             cs = baseline[tag]
             require(cs.get("patch_failed") == 0, f"{tag}: patch_failed={cs.get('patch_failed')} failures={cs.get('patch_failures')}")
-            require(int(cs.get("patch_succeeded", 0)) >= 42, f"{tag}: patch_succeeded={cs.get('patch_succeeded')}")
+            require(int(cs.get("patch_succeeded", 0)) >= 45, f"{tag}: patch_succeeded={cs.get('patch_succeeded')}")
             require(cs.get("steam_available") is False, f"{tag}: steam_available should be false offline: {cs.get('steam_available')}")
             log(True, f"{tag}: patches={cs.get('patch_succeeded')}/{cs.get('patch_failed')} steam_available=false")
 
@@ -334,12 +334,29 @@ def main():
                                                     for a in d[t].get("avatars") or [])
                                             for t in ports),
                               stage_budget(SYNC_TIMEOUT))
+        stage2_status = {tag: cmd_json("coop_status", port=ports[tag]) for tag in ports}
         for tag in ports:
             av = ui_before[tag]["avatars"][0]
+            remote_id = int(av.get("player_id", 0))
+            remote_status = next((t for t in (stage2_status[tag].get("teammates") or [])
+                                  if int(t.get("player_id", 0)) == remote_id), None)
+            require(remote_status is not None, f"{tag}: remote teammate status missing: {stage2_status[tag].get('teammates')}")
+            remote_hp = int(remote_status.get("hp", -1))
             require(av.get("render_mode") == "animator", f"{tag}: render_mode must be animator: {av}")
             require(av.get("clone_mode") is True, f"{tag}: expected pure-visual clone avatar: {av}")
             require(av.get("sprite_driven") is True, f"{tag}: animator sprite not driven: {av}")
             require(av.get("sprite_name") not in (None, "", "empty"), f"{tag}: sprite_name invalid: {av}")
+            require(av.get("head_canvas_clone") is True, f"{tag}: native EntityCanvas head clone missing: {av}")
+            require(av.get("head_heart_mode") == "native_canvas", f"{tag}: head_heart_mode must be native_canvas: {av}")
+            require(str(av.get("head_hp_text")) == str(remote_hp),
+                    f"{tag}: head_hp_text should match live HP {remote_hp}: {av}")
+            require(av.get("head_block_visible") is False, f"{tag}: block should be hidden at 0: {av}")
+            require(int(ui_before[tag].get("native_entity_canvas_count", 0)) > 0,
+                    f"{tag}: native_entity_canvas_count invalid: {ui_before[tag].get('native_entity_canvas_count')}")
+            require(int(ui_before[tag].get("missing_cjk_count", -1)) == 0,
+                    f"{tag}: missing_cjk_count must be 0: {ui_before[tag].get('missing_cjk_count')} chars={ui_before[tag].get('missing_cjk_chars')}")
+            require(ui_before[tag].get("missing_cjk_chars") in (None, ""),
+                    f"{tag}: missing_cjk_chars should be empty: {ui_before[tag].get('missing_cjk_chars')}")
             require(ui_before[tag].get("party_panel_expanded") is False, f"{tag}: party panel must default collapsed: {ui_before[tag]}")
             require(ui_before[tag].get("hud_lang_mode") == "auto", f"{tag}: hud_lang_mode must default auto")
             sx, sy = av.get("screen", [0, 0])
@@ -349,7 +366,8 @@ def main():
             require(av.get("world") is not None, f"{tag}: avatar world missing {av}")
             log(True, f"{tag}: native_hud_active=true avatar P{av.get('player_id')} {av.get('character')} "
                       f"mode={av.get('render_mode')} sprite={av.get('sprite_name')} driven={av.get('sprite_driven')} "
-                      f"world={av.get('world')} screen={av.get('screen')} slot={av.get('slot')}")
+                      f"world={av.get('world')} screen={av.get('screen')} slot={av.get('slot')} "
+                      f"head={av.get('head_heart_mode')} hp={av.get('head_hp_text')} cjk_missing={ui_before[tag].get('missing_cjk_count')}")
 
         # 4.1: 同水平线并排 + 左上角队伍栏默认收起/展开/收起 + HUD 双语切换/自动跟随游戏语言
         host_y0 = ui_before["host"]["avatars"][0]["world"][1]
@@ -432,39 +450,165 @@ def main():
                 and abs(client_avatar_after["world"][1] - client_avatar_before["world"][1]) < 0.02,
                 f"avatar Y changed during swap: host {host_avatar_before['world']}->{host_avatar_after['world']} "
                 f"client {client_avatar_before['world']}->{client_avatar_after['world']}")
+        for tag in ports:
+            require(int(ui_after[tag].get("native_entity_canvas_count", -1))
+                    == int(ui_before[tag].get("native_entity_canvas_count", -2)),
+                    f"{tag}: native_entity_canvas_count changed after clone/swap: "
+                    f"{ui_before[tag].get('native_entity_canvas_count')}->{ui_after[tag].get('native_entity_canvas_count')}")
+            avh = ui_after[tag]["avatars"][0]
+            require(avh.get("head_canvas_clone") is True and avh.get("head_heart_mode") == "native_canvas",
+                    f"{tag}: head canvas lost after swap: {avh}")
+        host_hy = ui_after["host"]["avatars"][0].get("head_screen", [0, 0])[1]
+        client_hy = ui_after["client"]["avatars"][0].get("head_screen", [0, 0])[1]
+        require(abs(host_hy - client_hy) < 2.0, f"head hearts not aligned on same horizontal line: {host_hy}/{client_hy}")
         log(True, f"avatar swap verified: host P2 x {host_avatar_before['world'][0]:.2f}->{host_avatar_after['world'][0]:.2f}, "
                   f"client P1 x {client_avatar_before['world'][0]:.2f}->{client_avatar_after['world'][0]:.2f}")
         record("stage2_lobby_ui_swap", {"ui_before": ui_before, "ui_after": ui_after, "swap": swap})
         log(True, "Stage 2 PASS")
 
-        # Stage 3: attached gift dice + attached potion support
-        log(True, "Stage 3: attached gift dice and potion support")
-        host_status = cmd_json("coop_status", port=ports["host"])
-        hand = host_status.get("local_hand") or []
-        require(len(hand) > 0, f"host has no hand dice: {host_status.get('local_hand')}")
-        pick = next((d for d in hand if d.get("dice_type") == "Attack"), hand[0])
-        hand_index = int(pick["hand_index"])
-        sel = cmd_json(f"coop_select_hand_dice {hand_index}", port=ports["host"])
-        require(sel.get("ok") is True, f"coop_select_hand_dice failed: {sel}")
+        # Stage 3: native teammate board viewer, gift lifecycle and potion support
+        log(True, "Stage 3: teammate board viewer, gift lifecycle and potion support")
+        host_base = cmd_json("coop_status", port=ports["host"])
+        client_base = cmd_json("coop_status", port=ports["client"])
+        host_baseline_total = int(host_base.get("local_total_dice", 0))
+        client_baseline_total = int(client_base.get("local_total_dice", 0))
+        host_baseline_energy = int(host_base.get("local_energy", 0))
+        host_baseline_hand = int(host_base.get("local_hand_count", 0))
+        host_baseline_sent = len(host_base.get("sent_gifts") or [])
+        require(host_baseline_total > 0 and client_baseline_total > 0,
+                f"invalid baseline total dice host={host_baseline_total} client={client_baseline_total}")
+        log(True, f"stage3 baselines host_piles={host_base.get('local_piles')} client_piles={client_base.get('local_piles')}")
+
+        def is_plain_die(d):
+            props = [str(x) for x in (d.get("properties") or [])]
+            return not any("Glass" in p or "Faulty" in p for p in props)
+
+        def pick_host_hand_die(prefer_attack=False):
+            st = cmd_json("coop_status", port=ports["host"])
+            hand_now = st.get("local_hand") or []
+            require(len(hand_now) > 0, f"host has no hand dice: {st.get('local_hand')}")
+            plain = [d for d in hand_now if is_plain_die(d)] or hand_now
+            if prefer_attack:
+                pick = next((d for d in plain if d.get("dice_type") == "Attack"), plain[0])
+            else:
+                pick = min(plain, key=lambda d: int(d.get("energy_cost", 1)))
+            return pick, int(pick["hand_index"]), hand_now
+
+        # 3.1 Gift A -> client board -> move within board -> return out of board auto refund
+        pick_a, hand_index_a, _ = pick_host_hand_die(prefer_attack=True)
+        sel_a = cmd_json(f"coop_select_hand_dice {hand_index_a}", port=ports["host"])
+        require(sel_a.get("ok") is True, f"coop_select_hand_dice A failed: {sel_a}")
         ui_hl = wait_one("host", "gift highlight active", "coop_ui_status",
                          lambda u: u.get("gift_highlight") is True and int(u.get("gift_highlight_visible_count", 0)) >= 1,
                          stage_budget(SYNC_TIMEOUT))
-        gift = cmd_json("coop_avatar_gift_selected", port=ports["host"])
-        require(gift.get("ok") is True, f"coop_avatar_gift_selected failed: {gift}")
-        gift_id = gift.get("gift_id")
-        wait_both("gift placed on client board", "coop_status",
-                  lambda d: any(g.get("gift_id") == gift_id and g.get("status") == "Placed" for g in (d["host"].get("sent_gifts") or []))
-                  and any(g.get("gift_id") == gift_id for g in (d["client"].get("received_gifts") or [])),
+        gift_a = cmd_json("coop_avatar_gift_selected", port=ports["host"])
+        require(gift_a.get("ok") is True, f"coop_avatar_gift_selected A failed: {gift_a}")
+        gift_a_id = gift_a.get("gift_id")
+        wait_both("gift A placed on client board", "coop_status",
+                  lambda d: any(g.get("gift_id") == gift_a_id and g.get("status") == "Placed" for g in (d["host"].get("sent_gifts") or []))
+                  and any(g.get("gift_id") == gift_a_id for g in (d["client"].get("received_gifts") or [])),
                   stage_budget(SYNC_TIMEOUT))
-        wait_one("host", "selection cleared after gift", "coop_ui_status",
+        wait_one("host", "selection cleared after gift A", "coop_ui_status",
                  lambda u: u.get("gift_highlight") is False,
                  stage_budget(SYNC_TIMEOUT))
-        log(True, f"attached gift dice verified: hand[{hand_index}] {pick.get('dice_type')}:{pick.get('face_value')} -> P2 gift={gift_id}")
 
+        client_before_move = cmd_json("coop_status", port=ports["client"])
+        client_energy_before_ops = int(client_before_move.get("local_energy", 0))
+        client_hand_before_ops = int(client_before_move.get("local_hand_count", 0))
+        moved = cmd_json(f"coop_test_gift_move {gift_a_id}", port=ports["client"])
+        require(moved.get("ok") is True, f"coop_test_gift_move failed: {moved}")
+        require(int(moved.get("new_slot_x", -1)) >= 0 and int(moved.get("new_slot_y", -1)) >= 0,
+                f"coop_test_gift_move missing slot: {moved}")
+        wait_one("client", "gift moved within board tracked", "coop_status",
+                 lambda st: any(g.get("gift_id") == gift_a_id
+                                and int(g.get("slot_x", -9)) == int(moved["new_slot_x"])
+                                and int(g.get("slot_y", -9)) == int(moved["new_slot_y"])
+                                for g in (st.get("received_gifts") or []))
+                 and int((st.get("gift_lifecycle") or {}).get("moved_on_board", 0)) >= 1,
+                 stage_budget(SYNC_TIMEOUT))
+        client_after_move = cmd_json("coop_status", port=ports["client"])
+        require(int(client_after_move.get("local_energy", 0)) == client_energy_before_ops,
+                f"moving received gift charged/changed client energy: {client_energy_before_ops}->{client_after_move.get('local_energy')}")
+        require(int(client_after_move.get("local_hand_count", 0)) == client_hand_before_ops,
+                f"moving received gift changed client hand: {client_hand_before_ops}->{client_after_move.get('local_hand_count')}")
+        log(True, f"received gift moved within board: {gift_a_id} -> ({moved.get('new_slot_x')},{moved.get('new_slot_y')}) no energy charge")
+
+        returned = cmd_json(f"coop_test_gift_return {gift_a_id} hand", port=ports["client"])
+        require(returned.get("ok") is True, f"coop_test_gift_return failed: {returned}")
+        refunded = wait_both("gift A returned out of board and refunded to host hand", "coop_status",
+                             lambda d: not any(g.get("gift_id") == gift_a_id for g in (d["client"].get("received_gifts") or []))
+                             and any(g.get("gift_id") == gift_a_id and g.get("status") == "Rejected" and g.get("refunded") is True
+                                     for g in (d["host"].get("sent_gifts") or [])),
+                             stage_budget(SYNC_TIMEOUT))
+        require(int(refunded["client"].get("local_hand_count", 0)) == client_hand_before_ops,
+                f"client hand increased after gift return (received die leaked into hand): "
+                f"{client_hand_before_ops}->{refunded['client'].get('local_hand_count')}")
+        require(int(refunded["client"].get("local_energy", 0)) <= client_energy_before_ops,
+                f"client energy white-piao after gift return: {client_energy_before_ops}->{refunded['client'].get('local_energy')}")
+        require(int(refunded["client"].get("local_total_dice", 0)) == client_baseline_total,
+                f"client total dice changed after returned gift: {client_baseline_total}->{refunded['client'].get('local_total_dice')}")
+        require(int(refunded["host"].get("local_energy", 0)) == host_baseline_energy,
+                f"host energy not refunded after returned gift: {host_baseline_energy}->{refunded['host'].get('local_energy')}")
+        require(int(refunded["host"].get("local_hand_count", 0)) == host_baseline_hand,
+                f"host hand not restored after returned gift: {host_baseline_hand}->{refunded['host'].get('local_hand_count')}")
+        require(int(refunded["host"].get("local_total_dice", 0)) == host_baseline_total,
+                f"host total dice changed after returned gift: {host_baseline_total}->{refunded['host'].get('local_total_dice')}")
+        require(int((refunded["client"].get("gift_lifecycle") or {}).get("returned_out_of_board", 0)) >= 1,
+                f"client returned_out_of_board counter not incremented: {refunded['client'].get('gift_lifecycle')}")
+        log(True, f"gift A returned out-of-board: no client hand/energy leak, host hand+energy refunded")
+
+        # 3.2 Gift B -> leave on client board until turn end (played ownership test)
+        pick_b, hand_index_b, _ = pick_host_hand_die(prefer_attack=False)
+        sel_b = cmd_json(f"coop_select_hand_dice {hand_index_b}", port=ports["host"])
+        require(sel_b.get("ok") is True, f"coop_select_hand_dice B failed: {sel_b}")
+        gift_b = cmd_json("coop_avatar_gift_selected", port=ports["host"])
+        require(gift_b.get("ok") is True, f"coop_avatar_gift_selected B failed: {gift_b}")
+        gift_b_id = gift_b.get("gift_id")
+        wait_both("gift B placed on client board", "coop_status",
+                  lambda d: any(g.get("gift_id") == gift_b_id and g.get("status") == "Placed" for g in (d["host"].get("sent_gifts") or []))
+                  and any(g.get("gift_id") == gift_b_id for g in (d["client"].get("received_gifts") or [])),
+                  stage_budget(SYNC_TIMEOUT))
+        wait_one("host", "selection cleared after gift B", "coop_ui_status",
+                 lambda u: u.get("gift_highlight") is False,
+                 stage_budget(SYNC_TIMEOUT))
+        log(True, f"gift B placed and kept for played-discard test: {gift_b_id}")
+
+        # 3.3 Host places a board die, client opens read-only teammate board viewer
+        host_place_pick, host_place_idx, _ = pick_host_hand_die(prefer_attack=False)
+        place_resp = send(f"place {host_place_idx}", timeout=8, port=ports["host"])
+        require('"placed":true' in place_resp, f"host place for board viewer failed: {place_resp}")
+        wait_one("host", "host board contains placed die", "coop_status",
+                 lambda st: int((st.get("local_piles") or {}).get("board", 0)) >= 1,
+                 stage_budget(SYNC_TIMEOUT))
+        viewer_on = cmd_json("coop_toggle_teammate_board on", port=ports["client"])
+        require(viewer_on.get("ok") is True and viewer_on.get("teammate_board_open") is True,
+                f"open teammate board failed: {viewer_on}")
+        viewer_ui = wait_one("client", "teammate board viewer shows host board and hand", "coop_ui_status",
+                             lambda u: u.get("teammate_board_open") is True
+                             and int(u.get("teammate_board_slot_count", 0)) >= 1
+                             and int(u.get("teammate_board_dice_count", 0)) >= 1
+                             and int(u.get("teammate_board_hand_count", 0)) >= 1
+                             and u.get("teammate_board_visual_mode") == "native_visual_dice"
+                             and int(u.get("teammate_board_native_dice_count", 0)) >= 1
+                             and int(u.get("teammate_board_fallback_dice_count", 1)) == 0,
+                             stage_budget(SYNC_TIMEOUT))
+        require(int(viewer_ui.get("teammate_board_player_id", 0)) == 1,
+                f"teammate board viewer wrong player: {viewer_ui}")
+        log(True, f"teammate board viewer verified: player=P{viewer_ui.get('teammate_board_player_id')} "
+                  f"slots={viewer_ui.get('teammate_board_slot_count')} dice={viewer_ui.get('teammate_board_dice_count')} "
+                  f"hand={viewer_ui.get('teammate_board_hand_count')} mode={viewer_ui.get('teammate_board_visual_mode')}")
+        viewer_off = cmd_json("coop_toggle_teammate_board off", port=ports["client"])
+        require(viewer_off.get("ok") is True and viewer_off.get("teammate_board_open") is False,
+                f"close teammate board failed: {viewer_off}")
+        wait_one("client", "teammate board viewer closed", "coop_ui_status",
+                 lambda u: u.get("teammate_board_open") is False,
+                 stage_budget(SYNC_TIMEOUT))
+
+        # 3.4 Attached potion support + native head block shield assertion
         give = cmd_json("coop_give_potion Block", port=ports["host"])
         require(give.get("ok") is True, f"coop_give_potion Block failed: {give}")
         granted = wait_one("host", "Block potion and attached quick bar", "coop_status",
-                           lambda s: any(p.get("title") == "Block" and p.get("can_target_teammate") is True for p in (s.get("local_potions") or [])),
+                           lambda st: any(p.get("title") == "Block" and p.get("can_target_teammate") is True for p in (st.get("local_potions") or [])),
                            stage_budget(SYNC_TIMEOUT))
         potion = next(p for p in granted["local_potions"] if p.get("title") == "Block")
         potion_idx = int(potion["index"])
@@ -483,9 +627,41 @@ def main():
                                    and int(d["host"].get("pending_support_potions", 0)) == 0
                                    and int(d["client"].get("local_player_block", 0)) >= block_before + amount,
                                    stage_budget(SYNC_TIMEOUT))
-        log(True, f"attached potion support verified: Block +{amount}, client block {block_before}->{potion_applied['client'].get('local_player_block')}")
-        record("stage3_attached_interactions", {"gift": gift, "select": sel, "highlight": ui_hl,
-                                                "potion": used, "potion_applied": potion_applied})
+        client_block_now = int(potion_applied["client"].get("local_player_block", 0))
+        client_hp_now = int(potion_applied["client"].get("local_player_hp", 0))
+        shield_ui = wait_one("host", "teammate native head shield visible and synced", "coop_ui_status",
+                             lambda u: all(a.get("head_canvas_clone") is True
+                                           and a.get("head_block_visible") is True
+                                           and str(a.get("head_block_text")) == str(client_block_now)
+                                           and str(a.get("head_hp_text")) == str(client_hp_now)
+                                           for a in u.get("avatars") or []),
+                             stage_budget(SYNC_TIMEOUT))
+        log(True, f"attached potion support verified: Block +{amount}, client block {block_before}->{client_block_now}, "
+                  f"native head shield visible text={shield_ui['avatars'][0].get('head_block_text')}")
+
+        # 3.5 Diagnostic probe snapshot export contains gift/ui/dump_snapshot events
+        diag_dump = cmd_json("coop_dump_diag", port=ports["host"])
+        require(diag_dump.get("ok") is True, f"coop_dump_diag failed: {diag_dump}")
+        diag_path = ROOT / ".local" / "game" / "UserData" / "DitdCoop_Diagnostics.jsonl"
+        require(diag_path.exists(), f"diagnostics file missing: {diag_path}")
+        diag_cats = set()
+        diag_evs = set()
+        for line in diag_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            parsed = json.loads(line)
+            diag_cats.add(parsed.get("cat"))
+            diag_evs.add(parsed.get("ev"))
+            for key in ("ts_ms", "cat", "ev", "role", "battle_id", "turn", "rev", "data"):
+                require(key in parsed, f"diagnostics line missing {key}: {line[:200]}")
+        require("gift" in diag_cats, f"diagnostics missing gift category: {sorted(diag_cats)}")
+        require("ui" in diag_cats, f"diagnostics missing ui category: {sorted(diag_cats)}")
+        require("dump_snapshot" in diag_evs, f"diagnostics missing dump_snapshot event: {sorted(diag_evs)}")
+        log(True, f"diagnostics probe verified: path={diag_path} cats={sorted(diag_cats)} events={len(diag_evs)}")
+        record("stage3_attached_interactions", {"gift_a": gift_a, "gift_b": gift_b, "select": sel_a, "highlight": ui_hl,
+                                                "moved": moved, "returned": returned, "viewer_on": viewer_on,
+                                                "viewer_ui": viewer_ui, "potion": used, "potion_applied": potion_applied,
+                                                "shield_ui": shield_ui, "diag_dump": diag_dump})
         log(True, "Stage 3 PASS")
 
         # Stage 4: battle rejoin
@@ -493,9 +669,10 @@ def main():
         for tag in ports:
             st = cmd_json("coop_status", port=ports[tag])
             hand_now = st.get("local_hand") or []
+            hand_sorted = sorted(hand_now, key=lambda d: 0 if "attack" in str(d.get("dice_type", "")).lower() else 1)
             placed = False
             last_place = None
-            for d in hand_now[:3]:
+            for d in hand_sorted:
                 idx = int(d["hand_index"])
                 try:
                     resp = send(f"place {idx}", timeout=8, port=ports[tag])
@@ -509,6 +686,16 @@ def main():
                     break
             if not placed:
                 log(False, f"{tag}: no placeable hand die: {last_place}")
+        host_pre_finish = cmd_json("coop_status", port=ports["host"])
+        client_pre_finish = cmd_json("coop_status", port=ports["client"])
+        host_pre_discard = int((host_pre_finish.get("local_piles") or {}).get("discard", 0))
+        host_pre_board = int((host_pre_finish.get("local_piles") or {}).get("board", 0))
+        client_pre_discard = int((client_pre_finish.get("local_piles") or {}).get("discard", 0))
+        client_pre_board = int((client_pre_finish.get("local_piles") or {}).get("board", 0))
+        require(host_pre_board >= 1 and client_pre_board >= 1,
+                f"board dice missing before finish host_board={host_pre_board} client_board={client_pre_board}")
+        log(True, f"pre-finish piles host={host_pre_finish.get('local_piles')} total={host_pre_finish.get('local_total_dice')} "
+                  f"client={client_pre_finish.get('local_piles')} total={client_pre_finish.get('local_total_dice')}")
         require(cmd_json("finish", port=ports["host"]).get("ok") is True, "host finish failed")
         require(cmd_json("finish", port=ports["client"]).get("ok") is True, "client finish failed")
         turn2 = wait_both("Turn 2 SelectDice after partial damage", "status",
@@ -520,6 +707,12 @@ def main():
                                and d["host"].get("state_hash") == d["client"].get("state_hash")
                                and len(d["host"].get("enemies") or []) >= 1,
                                stage_budget(SYNC_TIMEOUT))
+        turn2_coop = wait_both("Turn 2 gift ownership cleanup applied", "coop_status",
+                               lambda d: int((d["host"].get("gift_lifecycle") or {}).get("sent_to_discard", 0)) >= 1
+                               and int((d["client"].get("gift_lifecycle") or {}).get("received_purged", 0)) >= 1
+                               and len(d["host"].get("sent_gifts") or []) == 0
+                               and len(d["client"].get("received_gifts") or []) == 0,
+                               stage_budget(SYNC_TIMEOUT))
         enemy_h = turn2_coop["host"]["enemies"][0]
         enemy_c = turn2_coop["client"]["enemies"][0]
         target_hp = int(enemy_h.get("hp"))
@@ -529,6 +722,28 @@ def main():
         revision_before = int(turn2_coop["host"].get("revision", 0))
         token_before = str(turn2_coop["host"].get("session_token", ""))
         require(bool(token_before), "host session_token empty after run start")
+        host_pre_total = int(host_pre_finish.get("local_total_dice", 0))
+        client_pre_total = int(client_pre_finish.get("local_total_dice", 0))
+        host_post_total = int(turn2_coop["host"].get("local_total_dice", 0))
+        client_post_total = int(turn2_coop["client"].get("local_total_dice", 0))
+        host_lifecycle = turn2_coop["host"].get("gift_lifecycle") or {}
+        client_lifecycle = turn2_coop["client"].get("gift_lifecycle") or {}
+        require(host_post_total == host_baseline_total and host_post_total == host_pre_total + 1,
+                f"host total dice should regain played gift: baseline={host_baseline_total} pre={host_pre_total} post={host_post_total}")
+        require(client_post_total == client_baseline_total and client_post_total == client_pre_total - 1,
+                f"client total dice polluted by gifted die after purge: baseline={client_baseline_total} pre={client_pre_total} post={client_post_total}")
+        require(int(host_lifecycle.get("sent_to_discard", 0)) >= 1,
+                f"host gift sent_to_discard counter missing: {host_lifecycle}")
+        require(str(host_lifecycle.get("last_returned_pile")) == "discard",
+                f"played gift should be returned to discard pile, got {host_lifecycle.get('last_returned_pile')}")
+        require(int(client_lifecycle.get("received_purged", 0)) >= 1,
+                f"client received_purged counter missing: {client_lifecycle}")
+        require(len(turn2_coop["host"].get("sent_gifts") or []) == 0
+                and len(turn2_coop["client"].get("received_gifts") or []) == 0,
+                f"gift maps not cleared at next turn: host={turn2_coop['host'].get('sent_gifts')} client={turn2_coop['client'].get('received_gifts')}")
+        log(True, f"played gift ownership verified: host total {host_pre_total}+1={host_post_total} pile={host_lifecycle.get('last_returned_pile')}, "
+                  f"client total {client_pre_total}-1={client_post_total}, discard_piles host={turn2_coop['host'].get('local_piles')} "
+                  f"client={turn2_coop['client'].get('local_piles')}")
         log(True, f"partial battle state: enemy hp={target_hp}/{enemy_max} revision={revision_before} token={token_before}")
 
         coop_files = snapshot_coop_saves(ROOT / ".local" / "prefix-client")
@@ -593,8 +808,19 @@ def main():
                              stage_budget(REJOIN_TIMEOUT))
         require(int(restored["host"].get("revision", 0)) >= revision_before, f"revision regressed: {restored['host'].get('revision')}")
         require(restored["host"].get("session_token") == token_before, "session token changed across rejoin")
+        rejoin_ui = wait_one("client", "rejoined client native head and HUD ready", "coop_ui_status",
+                             lambda u: u.get("native_hud_active") is True
+                             and int(u.get("avatar_count", 0)) >= 1
+                             and all(a.get("head_canvas_clone") is True and a.get("head_heart_mode") == "native_canvas"
+                                     for a in u.get("avatars") or [])
+                             and int(u.get("missing_cjk_count", -1)) == 0,
+                             stage_budget(SYNC_TIMEOUT))
+        require(int(rejoin_ui.get("native_entity_canvas_count", -1)) == int(ui_before["client"].get("native_entity_canvas_count", -2)),
+                f"client native_entity_canvas_count changed after rejoin: "
+                f"{ui_before['client'].get('native_entity_canvas_count')}->{rejoin_ui.get('native_entity_canvas_count')}")
         log(True, f"rejoin state restored: enemy hp={target_hp} hash={restored['host'].get('state_hash')} "
-                  f"local_hash_equal=true disconnected={restored['host'].get('disconnected_players')}")
+                  f"local_hash_equal=true disconnected={restored['host'].get('disconnected_players')} "
+                  f"head={rejoin_ui['avatars'][0].get('head_heart_mode')} hp_text={rejoin_ui['avatars'][0].get('head_hp_text')}")
 
         # Down client -> finish battle -> victory revive 1 HP -> donation bar visible on host
         down = cmd_json("coop_down_self", port=ports["client"])

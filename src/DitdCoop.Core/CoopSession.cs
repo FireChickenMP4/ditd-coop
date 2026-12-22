@@ -1000,7 +1000,36 @@ public sealed class CoopSession
     public void RegisterPlayerHealth(TeammateStatusMessage status)
     {
         ArgumentNullException.ThrowIfNull(status);
-        _teammates[status.PlayerId] = status;
+        _teammates[status.PlayerId] = PreserveBoardSnapshots(status);
+    }
+
+    /// <summary>仅更新血量等基础字段时保留最近一次棋盘/手牌快照，避免旧端纯血量状态清空透视数据。</summary>
+    private TeammateStatusMessage PreserveBoardSnapshots(TeammateStatusMessage status)
+    {
+        if (status.BoardSlots != null && status.BoardSlots.Count > 64)
+            status = status with { BoardSlots = status.BoardSlots.Take(64).ToList() };
+        if (status.HandDice != null && status.HandDice.Count > 32)
+            status = status with { HandDice = status.HandDice.Take(32).ToList() };
+        if (!_teammates.TryGetValue(status.PlayerId, out TeammateStatusMessage? existing) || existing == null)
+            return status;
+        List<BoardSlotSyncDto>? slots = status.BoardSlots ?? existing.BoardSlots;
+        List<HandDiceSyncDto>? hand = status.HandDice ?? existing.HandDice;
+        string visualName = string.IsNullOrEmpty(status.BoardVisualName) ? existing.BoardVisualName : status.BoardVisualName;
+        float vpW = status.BoardViewportWidth > 0f ? status.BoardViewportWidth : existing.BoardViewportWidth;
+        float vpH = status.BoardViewportHeight > 0f ? status.BoardViewportHeight : existing.BoardViewportHeight;
+        if (ReferenceEquals(slots, status.BoardSlots)
+            && ReferenceEquals(hand, status.HandDice)
+            && string.Equals(visualName, status.BoardVisualName, StringComparison.Ordinal)
+            && vpW == status.BoardViewportWidth && vpH == status.BoardViewportHeight)
+            return status;
+        return status with
+        {
+            BoardSlots = slots,
+            HandDice = hand,
+            BoardVisualName = visualName,
+            BoardViewportWidth = vpW,
+            BoardViewportHeight = vpH,
+        };
     }
 
     /// <summary>请求 Host 重发权威敌人快照与最近一次已释放屏障，用于丢包或状态卡死恢复。</summary>
@@ -1036,6 +1065,7 @@ public sealed class CoopSession
     public void PublishLocalStatus(TeammateStatusMessage status)
     {
         ArgumentNullException.ThrowIfNull(status);
+        status = PreserveBoardSnapshots(status);
         _teammates[status.PlayerId] = status;
         SendEnvelope(MessageTypes.TeammateStatus, EnvelopeCodec.EncodePayload(status));
     }
@@ -2230,6 +2260,7 @@ public sealed class CoopSession
             }
             status = status with { PlayerId = senderId.Value };
         }
+        status = PreserveBoardSnapshots(status);
         _teammates[status.PlayerId] = status;
         TeammateStatusReceived?.Invoke(status);
     }

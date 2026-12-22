@@ -91,6 +91,35 @@ public sealed record TurnBarrierReleaseMessage(
     string StateHash,
     long Revision = 0);
 
+public sealed record BoardSlotSyncDto(
+    int X,
+    int Y,
+    bool Active,
+    bool Locked,
+    bool Occupied,
+    string CompressedDice = "",
+    string DiceType = "",
+    int FaceIndex = 0,
+    int FaceValue = 0,
+    int EffectiveValue = 0,
+    List<string>? Properties = null,
+    int FromPlayerId = 0,
+    float VisualX = 0f,
+    float VisualY = 0f,
+    bool HasVisualPos = false,
+    float VisualWidth = 0f,
+    float VisualHeight = 0f);
+
+public sealed record HandDiceSyncDto(
+    int HandIndex,
+    string CompressedDice,
+    string DiceType,
+    int FaceIndex,
+    int FaceValue,
+    int EnergyCost,
+    List<string>? Properties = null);
+
+// 新增字段全部放在末尾并保持可选默认值，保证协议 0.4.0 旧端 JSON 兼容。
 public sealed record TeammateStatusMessage(
     int PlayerId,
     int Hp,
@@ -100,7 +129,12 @@ public sealed record TeammateStatusMessage(
     int HandCount,
     int BoardCount,
     bool IsDowned,
-    bool IsReady);
+    bool IsReady,
+    List<BoardSlotSyncDto>? BoardSlots = null,
+    List<HandDiceSyncDto>? HandDice = null,
+    string BoardVisualName = "",
+    float BoardViewportWidth = 0f,
+    float BoardViewportHeight = 0f);
 
 // Client 主动请求 Host 重发权威快照与最近一次已释放屏障，用于丢包或状态卡死时恢复。
 public sealed record ResyncRequestMessage(int BattleId, int TurnNumber, string Reason);

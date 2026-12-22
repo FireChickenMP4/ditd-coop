@@ -105,6 +105,7 @@ public sealed class CoopBattleAdapter : System.IDisposable
         public int BattleId;
         public int TurnNumber;
         public string DiceType = string.Empty;
+        public string CompressedDice = string.Empty;
         public int FaceValue;
         public string Status = "Placed";
     }
@@ -118,10 +119,28 @@ public sealed class CoopBattleAdapter : System.IDisposable
 
     private readonly Dictionary<string, SentGiftEntry> _sentGiftedDice = new();
     private readonly Dictionary<string, ReceivedGiftEntry> _receivedGiftedDice = new();
+    private readonly HashSet<string> _receivedGiftCompressedHistory = new();
+    private readonly HashSet<IntPtr> _preGiftLocalPointers = new();
     private readonly Dictionary<IntPtr, string> _receivedGiftBySlot = new();
     private readonly Dictionary<IntPtr, string> _receivedGiftByDice = new();
     private readonly Dictionary<string, PendingSupportPotion> _pendingSupportPotions = new();
     private int _supportPotionAckCount;
+    private const long BoardSnapshotPushIntervalMs = 120;
+    private string _lastBoardSnapshotHash = string.Empty;
+    private long _lastBoardSnapshotCheckMs;
+    private int _giftSentToDiscardCount;
+    private int _giftRefundedToHandCount;
+    private int _giftReturnedOutOfBoardCount;
+    private int _giftOverwrittenByReceiverCount;
+    private int _giftMovedOnBoardCount;
+    private int _receivedGiftPurgedCount;
+    private string _lastReturnedGiftPile = string.Empty;
+    private bool _barrierWait8sLogged;
+    private bool _pendingNextTurnCleanup;
+    private long _pendingNextTurnCleanupSinceMs;
+    private int _lastEnemyPhaseLoggedTurn;
+    private int _lastEnemyPhaseLoggedBattle;
+    private string _lastEnemyPhaseLoggedName = string.Empty;
 
     public CoopBattleAdapter(CoopSession session)
     {
@@ -145,6 +164,9 @@ public sealed class CoopBattleAdapter : System.IDisposable
         GameEventHub.BoardSlotCanPlaceChecking += OnBoardSlotCanPlaceChecking;
         GameEventHub.BoardDicePlacing += OnBoardDicePlacing;
         GameEventHub.PotionClicking += OnPotionClicking;
+        GameEventHub.BoardDiceReturningToHand += OnBoardDiceReturningToHand;
+        GameEventHub.ActiveDiceReturningToHand += OnActiveDiceReturningToHand;
+        GameEventHub.DiceEnergyReturning += OnDiceEnergyReturning;
 
         _session.RunStartReceived += OnRunStartReceived;
         _session.BattleInitialized += OnBattleInitialized;
@@ -291,6 +313,11 @@ public sealed class CoopBattleAdapter : System.IDisposable
             SetLocalReadyInternal(ready);
             int turn = ResolveCurrentTurn();
             _session.SetTurnReady(_session.CurrentBattleId, turn, _localReady);
+            CoopDiagnosticsProbe.Record("barrier", ready ? "turn_ready" : "turn_ready_cancel", new
+            {
+                turn,
+                local_ready = _localReady,
+            }, _session.CurrentBattleId, turn, _session.LatestEnemySnapshot?.Revision ?? 0);
             return _localReady;
         }
         catch (Exception ex)
@@ -361,6 +388,10 @@ public sealed class CoopBattleAdapter : System.IDisposable
             _lastEnemyPhaseWatchdogMs = long.MinValue;
             _lastHashResyncMs = long.MinValue;
             _lastModifierTurnsLogMs = long.MinValue;
+            _pendingNextTurnCleanup = false;
+            _pendingNextTurnCleanupSinceMs = 0;
+            _receivedGiftCompressedHistory.Clear();
+            _preGiftLocalPointers.Clear();
             _isLocalDowned = false;
             _teamDefeated = false;
             _victoryNotifiedBattleId = 0;
@@ -465,6 +496,24 @@ public sealed class CoopBattleAdapter : System.IDisposable
                 }
             }
 
+            if (next == BattleSystem.TurnState.EnemyPhaseBeforePlayer || next == BattleSystem.TurnState.EnemyPhaseAfterPlayer)
+            {
+                int phaseBattle = ResolveCurrentBattleId();
+                int phaseTurn = ResolveCurrentTurn();
+                string phaseName = PhaseNameForState(next);
+                if (_lastEnemyPhaseLoggedBattle != phaseBattle || _lastEnemyPhaseLoggedTurn != phaseTurn
+                    || !string.Equals(_lastEnemyPhaseLoggedName, phaseName, StringComparison.Ordinal))
+                {
+                    _lastEnemyPhaseLoggedBattle = phaseBattle;
+                    _lastEnemyPhaseLoggedTurn = phaseTurn;
+                    _lastEnemyPhaseLoggedName = phaseName;
+                    CoopDiagnosticsProbe.Record("combat", "enemy_phase_switch", new
+                    {
+                        phase = phaseName,
+                        active_defender = _session.ActiveEnemyPhaseDefenderId,
+                    }, phaseBattle, phaseTurn, _session.LatestEnemySnapshot?.Revision ?? 0);
+                }
+            }
             if (next == BattleSystem.TurnState.EndTurn)
                 _localTurnEnded = true;
         }
@@ -1015,6 +1064,16 @@ public sealed class CoopBattleAdapter : System.IDisposable
 
         _lastHashResyncMs = now;
         MelonLogger.Warning($"[CoopBattleAdapter] state hash mismatch local={localHash} authoritative={delta.StateHash}, requesting resync");
+        CoopDiagnosticsProbe.Record("combat", "hash_mismatch", new
+        {
+            local_hash = localHash,
+            authoritative_hash = delta.StateHash,
+            local_revision = _session.LatestEnemySnapshot?.Revision ?? 0,
+            delta_revision = delta.Revision,
+            battle_id = delta.BattleId,
+            local_enemies = localDtos,
+            authoritative_enemies = delta.Enemies,
+        }, delta.BattleId, ResolveCurrentTurn(), delta.Revision);
         try { _session.RequestResync("hash_mismatch"); }
         catch (Exception ex) { MelonLogger.Warning($"[CoopBattleAdapter] hash_mismatch resync failed: {ex.Message}"); }
     }
@@ -1492,6 +1551,11 @@ public sealed class CoopBattleAdapter : System.IDisposable
     {
         try
         {
+            CoopDiagnosticsProbe.Record("barrier", "select_ready_release", new
+            {
+                next_turn = msg.NextTurnNumber,
+                state_hash = msg.StateHash ?? string.Empty,
+            }, msg.BattleId, msg.TurnNumber, msg.Revision);
             SetLocalReadyInternal(false);
             EnqueueSceneAction(() =>
             {
@@ -1575,7 +1639,11 @@ public sealed class CoopBattleAdapter : System.IDisposable
             SetWaitingEndTurn(false);
             SetLocalReadyInternal(false);
             _pendingNextTurnReleaseForTurn = -1;
-            EnqueueCleanupSupportState("next_turn");
+            CoopDiagnosticsProbe.Record("barrier", "next_turn_release", new
+            {
+                next_turn = msg.NextTurnNumber,
+                state_hash = msg.StateHash ?? string.Empty,
+            }, msg.BattleId, msg.TurnNumber, _session.LatestEnemySnapshot?.Revision ?? 0);
 
             EnqueueSceneAction(() =>
             {
@@ -1609,6 +1677,9 @@ public sealed class CoopBattleAdapter : System.IDisposable
                     MelonLogger.Warning($"[CoopBattleAdapter] deferred next turn release failed: {ex.Message}");
                 }
             });
+            // 真正进入下一回合 SelectDice 后由看门狗结算赠骰归属，避免早到释放时在 EndTurn 前误清理
+            _pendingNextTurnCleanup = true;
+            _pendingNextTurnCleanupSinceMs = Environment.TickCount64;
         }
         catch (Exception ex)
         {
@@ -1890,7 +1961,7 @@ public sealed class CoopBattleAdapter : System.IDisposable
         }
     }
 
-    private void PublishLocalStatusNow()
+    private void PublishLocalStatusNow(bool includeBoardSnapshot = true)
     {
         try
         {
@@ -1904,6 +1975,11 @@ public sealed class CoopBattleAdapter : System.IDisposable
             int energy = 0;
             int handCount = 0;
             int boardCount = 0;
+            List<BoardSlotSyncDto>? boardSlots = null;
+            List<HandDiceSyncDto>? handDice = null;
+            string boardVisualName = string.Empty;
+            float boardViewportW = 0f;
+            float boardViewportH = 0f;
             if (!downed && _session.State == CoopSessionState.InBattle)
             {
                 try
@@ -1920,6 +1996,22 @@ public sealed class CoopBattleAdapter : System.IDisposable
                 {
                     MelonLogger.Warning($"[CoopBattleAdapter] read DiceManager for status failed: {ex.Message}");
                 }
+                if (includeBoardSnapshot)
+                {
+                    try
+                    {
+                        boardSlots = SafeGameApi.ReadBoardSnapshot(bs, BuildGiftedSlotOwners());
+                        handDice = SafeGameApi.ReadHandSnapshot(bs);
+                        SafeGameApi.ReadBoardVisualInfo(out boardVisualName, out boardViewportW, out boardViewportH);
+                        string sig = BuildBoardSnapshotSignature(boardSlots, handDice, energy, boardVisualName);
+                        _lastBoardSnapshotHash = sig;
+                        _lastBoardSnapshotCheckMs = Environment.TickCount64;
+                    }
+                    catch (Exception ex)
+                    {
+                        MelonLogger.Warning($"[CoopBattleAdapter] build board snapshot failed: {ex.Message}");
+                    }
+                }
             }
 
             _session.RegisterPlayerHealth(localId, hp, Math.Max(0, maxHp));
@@ -1932,12 +2024,124 @@ public sealed class CoopBattleAdapter : System.IDisposable
                 handCount,
                 boardCount,
                 downed,
-                _localReady));
+                _localReady,
+                boardSlots,
+                handDice,
+                boardVisualName,
+                boardViewportW,
+                boardViewportH));
         }
         catch (Exception ex)
         {
             MelonLogger.Warning($"[CoopBattleAdapter] PublishLocalStatusNow failed: {ex.Message}");
         }
+    }
+
+    private Dictionary<IntPtr, int> BuildGiftedSlotOwners()
+    {
+        var map = new Dictionary<IntPtr, int>();
+        foreach (KeyValuePair<string, ReceivedGiftEntry> pair in _receivedGiftedDice)
+        {
+            ReceivedGiftEntry entry = pair.Value;
+            if (entry == null) continue;
+            IntPtr slotPtr = IntPtr.Zero;
+            try
+            {
+                if (entry.Go != null && entry.Go.Pointer != IntPtr.Zero && entry.Go.CurrentBoardSlot != null)
+                    slotPtr = entry.Go.CurrentBoardSlot.Pointer;
+            }
+            catch { }
+            if (slotPtr == IntPtr.Zero && entry.Slot != null) slotPtr = entry.Slot.Pointer;
+            if (slotPtr != IntPtr.Zero)
+                map[slotPtr] = entry.FromPlayerId;
+        }
+        return map;
+    }
+
+    private static string BuildBoardSnapshotSignature(List<BoardSlotSyncDto>? slots, List<HandDiceSyncDto>? hand, int energy, string? boardVisualName = null)
+    {
+        int hash = 17;
+        unchecked
+        {
+            hash = hash * 31 + energy;
+            hash = hash * 31 + (boardVisualName ?? string.Empty).GetHashCode(StringComparison.Ordinal);
+            if (slots != null)
+            {
+                foreach (BoardSlotSyncDto s in slots)
+                {
+                    if (s == null) continue;
+                    hash = hash * 31 + s.X;
+                    hash = hash * 31 + s.Y;
+                    hash = hash * 31 + (s.Active ? 1 : 0);
+                    hash = hash * 31 + (s.Locked ? 1 : 0);
+                    hash = hash * 31 + (s.Occupied ? 1 : 0);
+                    hash = hash * 31 + s.FaceIndex;
+                    hash = hash * 31 + s.FaceValue;
+                    hash = hash * 31 + s.EffectiveValue;
+                    hash = hash * 31 + s.FromPlayerId;
+                    hash = hash * 31 + (s.HasVisualPos ? 1 : 0);
+                    hash = hash * 31 + s.VisualX.GetHashCode();
+                    hash = hash * 31 + s.VisualY.GetHashCode();
+                    hash = hash * 31 + s.VisualWidth.GetHashCode();
+                    hash = hash * 31 + s.VisualHeight.GetHashCode();
+                    hash = hash * 31 + (s.CompressedDice ?? string.Empty).GetHashCode(StringComparison.Ordinal);
+                    hash = hash * 31 + (s.DiceType ?? string.Empty).GetHashCode(StringComparison.Ordinal);
+                }
+            }
+            if (hand != null)
+            {
+                foreach (HandDiceSyncDto h in hand)
+                {
+                    if (h == null) continue;
+                    hash = hash * 31 + h.HandIndex;
+                    hash = hash * 31 + h.FaceIndex;
+                    hash = hash * 31 + h.FaceValue;
+                    hash = hash * 31 + h.EnergyCost;
+                    hash = hash * 31 + (h.CompressedDice ?? string.Empty).GetHashCode(StringComparison.Ordinal);
+                    hash = hash * 31 + (h.DiceType ?? string.Empty).GetHashCode(StringComparison.Ordinal);
+                }
+            }
+        }
+        return hash.ToString("X8", CultureInfo.InvariantCulture);
+    }
+
+    private void CheckBoardSnapshotPush()
+    {
+        if (_session.State != CoopSessionState.InBattle) return;
+        long now = Environment.TickCount64;
+        if (_lastBoardSnapshotCheckMs != 0 && now - _lastBoardSnapshotCheckMs < BoardSnapshotPushIntervalMs) return;
+        _lastBoardSnapshotCheckMs = now;
+        try
+        {
+            BattleSystem? bs = SafeGameApi.FindBattleSystem();
+            if (bs == null) return;
+            List<BoardSlotSyncDto> slots = SafeGameApi.ReadBoardSnapshot(bs, BuildGiftedSlotOwners());
+            List<HandDiceSyncDto> hand = SafeGameApi.ReadHandSnapshot(bs);
+            SafeGameApi.ReadBoardVisualInfo(out string boardVisualName, out _, out _);
+            int energy = 0;
+            try { DiceManager? dm = DiceManager.Instance; if (dm != null) energy = dm.currentEnergy; } catch { }
+            string sig = BuildBoardSnapshotSignature(slots, hand, energy, boardVisualName);
+            if (string.Equals(sig, _lastBoardSnapshotHash, StringComparison.Ordinal)) return;
+            PublishLocalStatusNow(includeBoardSnapshot: true);
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopBattleAdapter] CheckBoardSnapshotPush failed: {ex.Message}");
+        }
+    }
+
+    public Dictionary<string, object?> GetGiftLifecycleStats()
+    {
+        return new Dictionary<string, object?>
+        {
+            ["sent_to_discard"] = _giftSentToDiscardCount,
+            ["refunded_to_hand"] = _giftRefundedToHandCount,
+            ["returned_out_of_board"] = _giftReturnedOutOfBoardCount,
+            ["overwritten_by_receiver"] = _giftOverwrittenByReceiverCount,
+            ["moved_on_board"] = _giftMovedOnBoardCount,
+            ["received_purged"] = _receivedGiftPurgedCount,
+            ["last_returned_pile"] = _lastReturnedGiftPile,
+        };
     }
 
     /// <summary>
@@ -1954,6 +2158,9 @@ public sealed class CoopBattleAdapter : System.IDisposable
             CheckAllEnemiesDefeatedWhileSelectDice();
             CheckEnemyPhaseWatchdog();
             CheckHostSlowWaitWarning();
+            ProcessPendingNextTurnCleanup();
+            CheckBoardSnapshotPush();
+            CheckReceivedGiftInHandGuard();
 
             long waitStart = -1;
             if (_localReady && _localReadyWaitStartMs >= 0)
@@ -1961,10 +2168,30 @@ public sealed class CoopBattleAdapter : System.IDisposable
             if (_waitingEndTurnBarrier && _endTurnWaitStartMs >= 0
                 && (waitStart < 0 || _endTurnWaitStartMs < waitStart))
                 waitStart = _endTurnWaitStartMs;
-            if (waitStart < 0) return;
+            if (waitStart < 0)
+            {
+                _barrierWait8sLogged = false;
+                return;
+            }
 
             long now = Environment.TickCount64;
             double waitedSec = (now - waitStart) / 1000.0;
+            if (waitedSec >= 8.0 && !_barrierWait8sLogged)
+            {
+                _barrierWait8sLogged = true;
+                CoopDiagnosticsProbe.Record("barrier", "wait_8s", new
+                {
+                    wait_sec = Math.Round(waitedSec, 2),
+                    local_ready = _localReady,
+                    waiting_end_turn = _waitingEndTurnBarrier,
+                    waiting_enemy_phase = _waitingEnemyPhaseName ?? string.Empty,
+                    remote_connected = _session.RemoteConnected,
+                    remote_players = _session.Teammates.Keys.ToArray(),
+                    state_hash = ComputeLocalHash(),
+                    authoritative_hash = _session.LatestEnemySnapshot?.StateHash ?? string.Empty,
+                    revision = _session.LatestEnemySnapshot?.Revision ?? 0,
+                }, _session.CurrentBattleId, ResolveCurrentTurn(), _session.LatestEnemySnapshot?.Revision ?? 0);
+            }
             if (waitedSec < BarrierWatchdogDelaySeconds) return;
             if (_lastWatchdogActionMs != long.MinValue
                 && (now - _lastWatchdogActionMs) / 1000.0 < BarrierWatchdogIntervalSeconds)
@@ -2015,6 +2242,29 @@ public sealed class CoopBattleAdapter : System.IDisposable
 
         _hostSlowWaitWarned = true;
         MelonLogger.Warning("[CoopBattleAdapter][WATCHDOG] host waiting EndTurn/EnemyPhase over 12s, check peer state");
+    }
+
+    private void ProcessPendingNextTurnCleanup()
+    {
+        if (!_pendingNextTurnCleanup) return;
+        try
+        {
+            BattleSystem? bs = SafeGameApi.FindBattleSystem();
+            if (bs == null) return;
+            BattleSystem.TurnState state = bs.CurrentTurnState;
+            bool reached = state == BattleSystem.TurnState.SelectDice || state == BattleSystem.TurnState.StartTurn;
+            bool timedFallback = _pendingNextTurnCleanupSinceMs > 0
+                && Environment.TickCount64 - _pendingNextTurnCleanupSinceMs > 4000
+                && state != BattleSystem.TurnState.EndTurn;
+            if (!reached && !timedFallback) return;
+            _pendingNextTurnCleanup = false;
+            _pendingNextTurnCleanupSinceMs = 0;
+            EnqueueCleanupSupportState("next_turn");
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopBattleAdapter] ProcessPendingNextTurnCleanup failed: {ex.Message}");
+        }
     }
 
     /// <summary>手动逃生阀：请求 Host 重发权威状态，并将当前快照补刷到场景。</summary>
@@ -2308,6 +2558,8 @@ public sealed class CoopBattleAdapter : System.IDisposable
                 _executingEnemyPhaseBattleId = 0;
                 _allowFinishTurnOnce = false;
                 _allowNextTurnOnce = false;
+                _pendingNextTurnCleanup = false;
+                _pendingNextTurnCleanupSinceMs = 0;
                 _lastEndTurnReportedTurn = -1;
                 _localTurnEnded = false;
                 _pendingNextTurnReleaseForTurn = -1;
@@ -2564,6 +2816,10 @@ public sealed class CoopBattleAdapter : System.IDisposable
 
     private void ResetBattleSceneState()
     {
+        _pendingNextTurnCleanup = false;
+        _pendingNextTurnCleanupSinceMs = 0;
+        _receivedGiftCompressedHistory.Clear();
+        _preGiftLocalPointers.Clear();
         _battleRegisteredForCurrentScene = false;
         _enemyLogicalToPointer.Clear();
         _handledEnemyPhaseKeys.Clear();
@@ -2795,6 +3051,17 @@ public sealed class CoopBattleAdapter : System.IDisposable
             }
             giftId = id;
             message = "sent";
+            CoopDiagnosticsProbe.Record("gift", "sent", new
+            {
+                gift_id = id,
+                from = localId,
+                to = target,
+                dice_type = snapshot.DiceType,
+                face_value = snapshot.FaceValue,
+                energy_cost = snapshot.EnergyCost,
+                pref_x = prefX,
+                pref_y = prefY,
+            }, battleId, turn);
             PublishLocalStatusNow();
             return true;
         }
@@ -2874,6 +3141,13 @@ public sealed class CoopBattleAdapter : System.IDisposable
             }
             supportId = id;
             message = "sent";
+            CoopDiagnosticsProbe.Record("gift", "potion_support_sent", new
+            {
+                support_id = id,
+                from = localId,
+                to = target,
+                potion = potionTitle,
+            }, battleId, turn);
             PublishLocalStatusNow();
             return true;
         }
@@ -2960,10 +3234,45 @@ public sealed class CoopBattleAdapter : System.IDisposable
         }
     }
 
+    private void CapturePreGiftLocalPointers()
+    {
+        if (_preGiftLocalPointers.Count > 0) return;
+        try
+        {
+            DiceManager? dm = DiceManager.Instance;
+            if (dm == null) return;
+            Il2Cpp.DiceManager.DiceList?[] lists =
+            {
+                dm.diceInDrawPile,
+                dm.diceInHand,
+                dm.diceInDiscardPile,
+                dm.diceOnBoard,
+                dm.diceInExilePile,
+            };
+            foreach (Il2Cpp.DiceManager.DiceList? list in lists)
+            {
+                if (list == null) continue;
+                try
+                {
+                    Il2CppSystem.Collections.Generic.List<ActiveDice> all = list.AllDice;
+                    if (all == null) continue;
+                    for (int i = 0; i < all.Count; i++)
+                    {
+                        ActiveDice d = all[i];
+                        if (d != null && d.Pointer != IntPtr.Zero) _preGiftLocalPointers.Add(d.Pointer);
+                    }
+                }
+                catch { }
+            }
+        }
+        catch { }
+    }
+
     private void HandleGiftDicePlaceDeferred(GiftDicePlaceMessage msg)
     {
         try
         {
+            CapturePreGiftLocalPointers();
             if (msg.ToPlayerId != _session.LocalPlayerId.Value) return;
             if (_receivedGiftedDice.TryGetValue(msg.GiftId, out ReceivedGiftEntry? existing) && existing != null)
             {
@@ -3009,14 +3318,25 @@ public sealed class CoopBattleAdapter : System.IDisposable
                 BattleId = msg.BattleId,
                 TurnNumber = msg.TurnNumber,
                 DiceType = msg.DiceType,
+                CompressedDice = msg.CompressedDice,
                 FaceValue = msg.FaceValue,
                 Status = "Placed",
             };
             _receivedGiftedDice[msg.GiftId] = entry;
+            if (!string.IsNullOrWhiteSpace(msg.CompressedDice)) _receivedGiftCompressedHistory.Add(msg.CompressedDice);
             if (slot.Pointer != IntPtr.Zero) _receivedGiftBySlot[slot.Pointer] = msg.GiftId;
             if (go.Pointer != IntPtr.Zero) _receivedGiftByDice[go.Pointer] = msg.GiftId;
             _session.AckGiftDice(msg.GiftId, msg.BattleId, msg.TurnNumber, msg.FromPlayerId, actualX, actualY);
             MelonLogger.Msg($"[CoopBattleAdapter] received gift placed id={msg.GiftId} slot=({actualX},{actualY}) type={msg.DiceType} face={msg.FaceValue}");
+            CoopDiagnosticsProbe.Record("gift", "placed", new
+            {
+                gift_id = msg.GiftId,
+                from = msg.FromPlayerId,
+                to = msg.ToPlayerId,
+                slot = new[] { actualX, actualY },
+                dice_type = msg.DiceType,
+                face_value = msg.FaceValue,
+            }, msg.BattleId, msg.TurnNumber);
             PublishLocalStatusNow();
         }
         catch (Exception ex)
@@ -3040,6 +3360,11 @@ public sealed class CoopBattleAdapter : System.IDisposable
             entry.SlotX = msg.ActualSlotX;
             entry.SlotY = msg.ActualSlotY;
             MelonLogger.Msg($"[CoopBattleAdapter] gift acked id={msg.GiftId} slot=({msg.ActualSlotX},{msg.ActualSlotY})");
+            CoopDiagnosticsProbe.Record("gift", "acked", new
+            {
+                gift_id = msg.GiftId,
+                slot = new[] { msg.ActualSlotX, msg.ActualSlotY },
+            }, msg.BattleId, msg.TurnNumber);
         }
         catch (Exception ex)
         {
@@ -3081,7 +3406,14 @@ public sealed class CoopBattleAdapter : System.IDisposable
                             SafeGameApi.RefundGiftedDiceToHand(SafeGameApi.FindBattleSystem(), entry.Dice, entry.EnergyCost);
                         }
                         entry.Refunded = true;
+                        _giftRefundedToHandCount++;
                         MelonLogger.Msg($"[CoopBattleAdapter] gift rejected/refunded id={giftId} reason={msg.Reason} energy+={entry.EnergyCost}");
+                        CoopDiagnosticsProbe.Record("gift", "refunded_to_hand", new
+                        {
+                            gift_id = giftId,
+                            reason = msg.Reason,
+                            energy_refund = entry.EnergyCost,
+                        }, entry.BattleId, entry.TurnNumber);
                         PublishLocalStatusNow();
                     }
                     catch (Exception ex)
@@ -3184,44 +3516,173 @@ public sealed class CoopBattleAdapter : System.IDisposable
 
     private void OnBoardSlotClicking(object? sender, BoardSlotClickEventArgs e)
     {
-        try
-        {
-            if (e.IsApplyingRemote || SyncGuard.IsApplyingRemote) return;
-            if (!IsInSelectDicePhase()) return;
-            if (e.Slot == null) return;
-            IntPtr pointer = e.Slot.Pointer;
-            if (pointer == IntPtr.Zero) return;
-            if (!_receivedGiftBySlot.TryGetValue(pointer, out string? giftId) || string.IsNullOrEmpty(giftId)) return;
-            e.Cancel = true;
-            EnqueueSceneAction(() => RemoveReceivedGiftCore(giftId, "rejected_by_receiver", notifySender: true));
-        }
-        catch (Exception ex)
-        {
-            MelonLogger.Warning($"[CoopBattleAdapter] OnBoardSlotClicking failed: {ex.Message}");
-        }
+        // 受赠骰子允许接收方像自己骰子一样自由拿取/换格，不再一碰即退回。
     }
 
     private void OnBoardDiceSelecting(object? sender, BoardDiceSelectEventArgs e)
     {
+        // 同上：保留原生选骰流程，能量白嫖由 DiceEnergyReturning 钩子阻断。
+    }
+
+    private bool TryFindReceivedGiftIdByGo(GameObjectDice? dice, out string giftId)
+    {
+        giftId = string.Empty;
+        if (dice == null || dice.Pointer == IntPtr.Zero) return false;
+        if (_receivedGiftByDice.TryGetValue(dice.Pointer, out string? byGo) && !string.IsNullOrEmpty(byGo))
+        {
+            giftId = byGo;
+            return true;
+        }
         try
         {
-            if (e.IsApplyingRemote || SyncGuard.IsApplyingRemote) return;
+            ActiveDice? active = SafeGameApi.TryGetActiveDice(dice);
+            if (active != null && active.Pointer != IntPtr.Zero
+                && TryFindReceivedGiftIdByActiveDice(active, out string byActive))
+            {
+                giftId = byActive;
+                return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private bool TryFindReceivedGiftIdByActiveDice(ActiveDice? active, out string giftId)
+    {
+        giftId = string.Empty;
+        if (active == null || active.Pointer == IntPtr.Zero) return false;
+        foreach (KeyValuePair<string, ReceivedGiftEntry> pair in _receivedGiftedDice)
+        {
+            ReceivedGiftEntry entry = pair.Value;
+            if (entry == null) continue;
+            if (entry.Dice != null && entry.Dice.Pointer == active.Pointer)
+            {
+                giftId = pair.Key;
+                return true;
+            }
+            try
+            {
+                ActiveDice? goActive = SafeGameApi.TryGetActiveDice(entry.Go);
+                if (goActive != null && goActive.Pointer == active.Pointer)
+                {
+                    giftId = pair.Key;
+                    return true;
+                }
+            }
+            catch { }
+        }
+        return false;
+    }
+
+    private void OnBoardDiceReturningToHand(object? sender, BoardDiceReturningToHandEventArgs e)
+    {
+        try
+        {
+            if (e == null || e.IsApplyingRemote || SyncGuard.IsApplyingRemote) return;
             if (!IsInSelectDicePhase()) return;
-            if (e.Dice == null) return;
-            IntPtr dicePtr = e.Dice.Pointer;
-            string? giftId = null;
-            if (dicePtr != IntPtr.Zero) _receivedGiftByDice.TryGetValue(dicePtr, out giftId);
-            if (string.IsNullOrEmpty(giftId) && e.Slot != null && e.Slot.Pointer != IntPtr.Zero)
-                _receivedGiftBySlot.TryGetValue(e.Slot.Pointer, out giftId);
-            if (string.IsNullOrEmpty(giftId)) return;
+            if (!TryFindReceivedGiftIdByGo(e.Dice, out string giftId)) return;
             e.Cancel = true;
+            MelonLogger.Msg($"[CoopBattleAdapter] blocked PlaceInHand for received gift {giftId}");
             string captured = giftId;
-            EnqueueSceneAction(() => RemoveReceivedGiftCore(captured, "rejected_by_receiver", notifySender: true));
+            EnqueueSceneAction(() => RemoveReceivedGiftCore(captured, "returned_out_of_board", notifySender: true));
         }
         catch (Exception ex)
         {
-            MelonLogger.Warning($"[CoopBattleAdapter] OnBoardDiceSelecting failed: {ex.Message}");
+            MelonLogger.Warning($"[CoopBattleAdapter] OnBoardDiceReturningToHand failed: {ex.Message}");
         }
+    }
+
+    private void OnActiveDiceReturningToHand(object? sender, ActiveDiceReturningToHandEventArgs e)
+    {
+        try
+        {
+            if (e == null || e.IsApplyingRemote || SyncGuard.IsApplyingRemote) return;
+            if (!IsInSelectDicePhase()) return;
+            if (!TryFindReceivedGiftIdByActiveDice(e.ActiveDice, out string giftId)) return;
+            e.Cancel = true;
+            MelonLogger.Msg($"[CoopBattleAdapter] blocked MoveDiceFromBoardToHand for received gift {giftId}");
+            string captured = giftId;
+            EnqueueSceneAction(() => RemoveReceivedGiftCore(captured, "returned_out_of_board", notifySender: true));
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopBattleAdapter] OnActiveDiceReturningToHand failed: {ex.Message}");
+        }
+    }
+
+    private void OnDiceEnergyReturning(object? sender, DiceEnergyReturningEventArgs e)
+    {
+        try
+        {
+            if (e == null || e.IsApplyingRemote || SyncGuard.IsApplyingRemote) return;
+            if (!IsInSelectDicePhase()) return;
+            bool matched = TryFindReceivedGiftIdByGo(e.Dice, out string giftId);
+            if (!matched) return;
+            // 阻断受赠骰子被拿起/移出时给受赠方白嫖能量
+            e.Cancel = true;
+            MelonLogger.Msg($"[CoopBattleAdapter] blocked ReturnAttachedEnergyCost for received gift {giftId}");
+            CoopDiagnosticsProbe.Record("gift", "energy_refund_blocked", new { gift_id = giftId });
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopBattleAdapter] OnDiceEnergyReturning failed: {ex.Message}");
+        }
+    }
+
+    private void CheckReceivedGiftInHandGuard()
+    {
+        if (_receivedGiftedDice.Count == 0) return;
+        if (!IsInSelectDicePhase()) return;
+        try
+        {
+            DiceManager? dm = DiceManager.Instance;
+            if (dm == null) return;
+            bool foundInHand = false;
+            string foundGiftId = string.Empty;
+            void CheckActive(ActiveDice? ad)
+            {
+                if (foundInHand || ad == null) return;
+                if (TryFindReceivedGiftIdByActiveDice(ad, out string gid))
+                {
+                    foundInHand = true;
+                    foundGiftId = gid;
+                }
+            }
+            try
+            {
+                var hand = dm.GetAllGODicesOnHand();
+                if (hand != null)
+                {
+                    for (int i = 0; i < hand.Length && !foundInHand; i++)
+                    {
+                        GameObjectDice go = hand[i];
+                        if (go == null) continue;
+                        if (TryFindReceivedGiftIdByGo(go, out string gid)) { foundInHand = true; foundGiftId = gid; break; }
+                        CheckActive(SafeGameApi.TryGetActiveDice(go));
+                    }
+                }
+            }
+            catch { }
+            if (!foundInHand)
+            {
+                try
+                {
+                    var all = dm.diceInHand?.AllDice;
+                    if (all != null)
+                    {
+                        for (int i = 0; i < all.Count && !foundInHand; i++)
+                            CheckActive(all[i]);
+                    }
+                }
+                catch { }
+            }
+            if (foundInHand && !string.IsNullOrEmpty(foundGiftId))
+            {
+                string captured = foundGiftId;
+                EnqueueSceneAction(() => RemoveReceivedGiftCore(captured, "returned_out_of_board", notifySender: true));
+            }
+        }
+        catch { }
     }
 
     private void OnBoardSlotCanPlaceChecking(object? sender, BoardSlotCanPlaceEventArgs e)
@@ -3250,37 +3711,130 @@ public sealed class CoopBattleAdapter : System.IDisposable
             if (e.Slot == null || e.Dice == null) return;
             IntPtr slotPtr = e.Slot.Pointer;
             if (slotPtr == IntPtr.Zero) return;
+
+            // 受赠骰子在接收方自己棋盘内自由换格：不驱逐、不扣能量，更新槽位映射后立即推送状态
+            if (TryFindReceivedGiftIdByGo(e.Dice, out string movingGiftId)
+                && _receivedGiftedDice.TryGetValue(movingGiftId, out ReceivedGiftEntry? movingEntry)
+                && movingEntry != null)
+            {
+                int energyBefore = 0;
+                try { DiceManager? dm = DiceManager.Instance; if (dm != null) energyBefore = dm.currentEnergy; } catch { }
+                int oldX = movingEntry.SlotX;
+                int oldY = movingEntry.SlotY;
+                BoardSlot? oldSlot = movingEntry.Slot;
+                int newX = oldX;
+                int newY = oldY;
+                try { newX = e.Slot.coord.x; newY = e.Slot.coord.y; } catch { }
+                if (_receivedGiftBySlot.TryGetValue(slotPtr, out string? occupantGift)
+                    && !string.IsNullOrEmpty(occupantGift)
+                    && occupantGift != movingGiftId)
+                {
+                    EvictReceivedGiftBeforePlacement(occupantGift, "overwritten_by_receiver");
+                }
+                RemoveReverseGiftMaps(movingEntry, movingGiftId);
+                movingEntry.Slot = e.Slot;
+                movingEntry.Go = e.Dice;
+                movingEntry.SlotX = newX;
+                movingEntry.SlotY = newY;
+                _receivedGiftBySlot[slotPtr] = movingGiftId;
+                if (e.Dice.Pointer != IntPtr.Zero) _receivedGiftByDice[e.Dice.Pointer] = movingGiftId;
+                string capturedMoveGift = movingGiftId;
+                int capturedSlotX = newX;
+                int capturedSlotY = newY;
+                int capturedEnergy = energyBefore;
+                long capturedSlotPtr = slotPtr.ToInt64();
+                BoardSlot? capturedOldSlot = oldSlot;
+                EnqueueSceneAction(() =>
+                {
+                    try
+                    {
+                        IntPtr actualSlotPtr = IntPtr.Zero;
+                        try { if (movingEntry.Go != null && movingEntry.Go.CurrentBoardSlot != null) actualSlotPtr = movingEntry.Go.CurrentBoardSlot.Pointer; } catch { }
+                        if (actualSlotPtr == IntPtr.Zero || actualSlotPtr.ToInt64() != capturedSlotPtr)
+                        {
+                            RemoveReverseGiftMaps(movingEntry, capturedMoveGift);
+                            movingEntry.Slot = capturedOldSlot;
+                            movingEntry.SlotX = oldX;
+                            movingEntry.SlotY = oldY;
+                            if (capturedOldSlot != null && capturedOldSlot.Pointer != IntPtr.Zero)
+                                _receivedGiftBySlot[capturedOldSlot.Pointer] = capturedMoveGift;
+                            if (movingEntry.Go != null && movingEntry.Go.Pointer != IntPtr.Zero)
+                                _receivedGiftByDice[movingEntry.Go.Pointer] = capturedMoveGift;
+                            PublishLocalStatusNow();
+                            return;
+                        }
+                        DiceManager? dm = DiceManager.Instance;
+                        if (dm != null && capturedEnergy > dm.currentEnergy)
+                            dm.AddEnergy(capturedEnergy - dm.currentEnergy);
+                        _giftMovedOnBoardCount++;
+                        CoopDiagnosticsProbe.Record("gift", "moved_on_board", new
+                        {
+                            gift_id = capturedMoveGift,
+                            from_slot = new[] { oldX, oldY },
+                            to_slot = new[] { capturedSlotX, capturedSlotY },
+                        });
+                        PublishLocalStatusNow();
+                    }
+                    catch (Exception ex)
+                    {
+                        MelonLogger.Warning($"[CoopBattleAdapter] move gift deferred failed: {ex.Message}");
+                    }
+                });
+                return;
+            }
+
             if (!_receivedGiftBySlot.TryGetValue(slotPtr, out string? giftId) || string.IsNullOrEmpty(giftId)) return;
             if (!_receivedGiftedDice.TryGetValue(giftId, out ReceivedGiftEntry? entry) || entry == null) return;
             // 自己放置赠骰本身时不触发驱逐
             if (entry.Go != null && entry.Go.Pointer != IntPtr.Zero && e.Dice.Pointer == entry.Go.Pointer) return;
 
-            // 必须在原版落子前同步清空该槽，网络 Reject 延后到帧边界发送
-            _receivedGiftedDice.Remove(giftId);
-            RemoveReverseGiftMaps(entry, giftId);
-            SafeGameApi.DestroyGiftedDiceFromBoard(null, entry.Slot, entry.Go);
-            SafeGameApi.PurgeGiftedDiceFromAllPiles(entry.Dice);
-            int battleId = entry.BattleId;
-            int turn = entry.TurnNumber;
-            int from = entry.FromPlayerId;
-            EnqueueSceneAction(() =>
-            {
-                try
-                {
-                    _session.RejectGiftDice(giftId, battleId, turn, from, "overwritten_by_receiver");
-                    MelonLogger.Msg($"[CoopBattleAdapter] gifted die overwritten by receiver id={giftId}");
-                    PublishLocalStatusNow();
-                }
-                catch (Exception ex)
-                {
-                    MelonLogger.Warning($"[CoopBattleAdapter] overwritten gift reject failed: {ex.Message}");
-                }
-            });
+            EvictReceivedGiftBeforePlacement(giftId, "overwritten_by_receiver");
         }
         catch (Exception ex)
         {
             MelonLogger.Warning($"[CoopBattleAdapter] OnBoardDicePlacing failed: {ex.Message}");
         }
+    }
+
+    private int PurgeReceivedGiftCopies(ReceivedGiftEntry? entry, ActiveDice? goActive)
+    {
+        if (entry == null) return 0;
+        int removed = 0;
+        IntPtr primaryPtr = entry.Dice != null ? entry.Dice.Pointer : IntPtr.Zero;
+        removed += SafeGameApi.PurgeGiftedDiceFromAllPiles(entry.Dice, includeRunDeck: true);
+        if (goActive != null && goActive.Pointer != IntPtr.Zero && goActive.Pointer != primaryPtr)
+            removed += SafeGameApi.PurgeGiftedDiceFromAllPiles(goActive, includeRunDeck: true);
+        return removed;
+    }
+
+    private void EvictReceivedGiftBeforePlacement(string giftId, string reason)
+    {
+        if (!_receivedGiftedDice.TryGetValue(giftId, out ReceivedGiftEntry? entry) || entry == null) return;
+        // 必须在原版落子前同步清空该槽，网络 Reject 延后到帧边界发送
+        _receivedGiftedDice.Remove(giftId);
+        RemoveReverseGiftMaps(entry, giftId);
+        ActiveDice? goActive = SafeGameApi.TryGetActiveDice(entry.Go);
+        SafeGameApi.DestroyGiftedDiceFromBoard(null, entry.Slot, entry.Go);
+        PurgeReceivedGiftCopies(entry, goActive);
+        _receivedGiftPurgedCount++;
+        int battleId = entry.BattleId;
+        int turn = entry.TurnNumber;
+        int from = entry.FromPlayerId;
+        EnqueueSceneAction(() =>
+        {
+            try
+            {
+                _giftOverwrittenByReceiverCount++;
+                _session.RejectGiftDice(giftId, battleId, turn, from, reason);
+                MelonLogger.Msg($"[CoopBattleAdapter] gifted die overwritten by receiver id={giftId}");
+                CoopDiagnosticsProbe.Record("gift", "overwritten", new { gift_id = giftId, reason }, battleId, turn);
+                PublishLocalStatusNow();
+            }
+            catch (Exception ex)
+            {
+                MelonLogger.Warning($"[CoopBattleAdapter] overwritten gift reject failed: {ex.Message}");
+            }
+        });
     }
 
     private void RemoveReceivedGiftCore(string giftId, string reason, bool notifySender)
@@ -3290,11 +3844,26 @@ public sealed class CoopBattleAdapter : System.IDisposable
             if (!_receivedGiftedDice.TryGetValue(giftId, out ReceivedGiftEntry? entry) || entry == null) return;
             _receivedGiftedDice.Remove(giftId);
             RemoveReverseGiftMaps(entry, giftId);
+            ActiveDice? goActive = SafeGameApi.TryGetActiveDice(entry.Go);
+            MelonLogger.Msg($"[CoopBattleAdapter] RemoveReceivedGiftCore {giftId} entryPtr={(entry.Dice != null ? entry.Dice.Pointer.ToInt64() : 0):X} goPtr={(goActive != null ? goActive.Pointer.ToInt64() : 0):X}");
             SafeGameApi.DestroyGiftedDiceFromBoard(null, entry.Slot, entry.Go);
-            SafeGameApi.PurgeGiftedDiceFromAllPiles(entry.Dice);
+            int purged = PurgeReceivedGiftCopies(entry, goActive);
+            if (_receivedGiftCompressedHistory.Count > 0)
+                purged += SafeGameApi.PurgeForeignGiftCopiesFromMainPiles(_receivedGiftCompressedHistory, _preGiftLocalPointers);
+            MelonLogger.Msg($"[CoopBattleAdapter] RemoveReceivedGiftCore {giftId} purged={purged} piles={SafeGameApi.ReadDicePileCounts()["draw"]}/{SafeGameApi.ReadDicePileCounts()["hand"]}/{SafeGameApi.ReadDicePileCounts()["discard"]}/{SafeGameApi.ReadDicePileCounts()["board"]}/{SafeGameApi.ReadDicePileCounts()["exile"]}");
+            _receivedGiftPurgedCount++;
+            if (string.Equals(reason, "returned_out_of_board", StringComparison.OrdinalIgnoreCase))
+                _giftReturnedOutOfBoardCount++;
             if (notifySender)
                 _session.RejectGiftDice(giftId, entry.BattleId, entry.TurnNumber, entry.FromPlayerId, reason);
             MelonLogger.Msg($"[CoopBattleAdapter] received gift removed id={giftId} reason={reason} notify={notifySender}");
+            CoopDiagnosticsProbe.Record("gift", "received_removed", new
+            {
+                gift_id = giftId,
+                reason,
+                notify_sender = notifySender,
+                from = entry.FromPlayerId,
+            }, entry.BattleId, entry.TurnNumber);
             PublishLocalStatusNow();
         }
         catch (Exception ex)
@@ -3335,11 +3904,57 @@ public sealed class CoopBattleAdapter : System.IDisposable
                 try
                 {
                     bool wasPlaced = entry.Status == "Placed";
-                    SafeGameApi.PurgeGiftedDiceFromAllPiles(entry.Dice);
-                    SafeGameApi.RefundGiftedDiceToHand(bs, entry.Dice, wasPlaced ? 0 : entry.EnergyCost);
-                    entry.Refunded = true;
-                    if (!wasPlaced) entry.Status = "Rejected";
-                    MelonLogger.Msg($"[CoopBattleAdapter] cleanup returned gift id={pair.Key} wasPlaced={wasPlaced} energyRefund={(wasPlaced ? 0 : entry.EnergyCost)} reason={reason}");
+                    if (wasPlaced && string.Equals(reason, "next_turn", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // 留在队友棋盘并打出的赠骰：归还赠出方弃牌堆，绝不塞回手牌多占一张
+                        SafeGameApi.ReturnPlayedGiftedDiceToDiscardPile(entry.Dice);
+                        entry.Refunded = true;
+                        entry.Status = "Discarded";
+                        _giftSentToDiscardCount++;
+                        _lastReturnedGiftPile = SafeGameApi.GetDicePileLocation(entry.Dice);
+                        MelonLogger.Msg($"[CoopBattleAdapter] cleanup returned played gift to discard id={pair.Key} reason={reason} pile={_lastReturnedGiftPile}");
+                        CoopDiagnosticsProbe.Record("gift", "returned_to_discard", new
+                        {
+                            gift_id = pair.Key,
+                            dice_type = entry.DiceType,
+                            face_value = entry.FaceValue,
+                            reason,
+                        }, entry.BattleId, entry.TurnNumber);
+                    }
+                    else
+                    {
+                        if (!wasPlaced)
+                        {
+                            SafeGameApi.PurgeGiftedDiceFromAllPiles(entry.Dice);
+                            SafeGameApi.RefundGiftedDiceToHand(bs, entry.Dice, entry.EnergyCost);
+                            entry.Refunded = true;
+                            entry.Status = "Rejected";
+                            _giftRefundedToHandCount++;
+                            CoopDiagnosticsProbe.Record("gift", "refunded_to_hand", new
+                            {
+                                gift_id = pair.Key,
+                                reason,
+                                was_placed = false,
+                                energy_refund = entry.EnergyCost,
+                            }, entry.BattleId, entry.TurnNumber);
+                        }
+                        else
+                        {
+                            // 战斗结束/场景重置时已打出的赠骰只清理临时副本，绝不塞回赠出方手牌；
+                            // 整局 CurrentRunDeck 保留，后续战斗牌堆自然重建。
+                            SafeGameApi.PurgeGiftedDiceFromAllPiles(entry.Dice);
+                            entry.Refunded = true;
+                            entry.Status = "Discarded";
+                            _giftSentToDiscardCount++;
+                            _lastReturnedGiftPile = SafeGameApi.GetDicePileLocation(entry.Dice);
+                            CoopDiagnosticsProbe.Record("gift", "played_cleared_on_reset", new
+                            {
+                                gift_id = pair.Key,
+                                reason,
+                            }, entry.BattleId, entry.TurnNumber);
+                        }
+                    }
+                    MelonLogger.Msg($"[CoopBattleAdapter] cleanup gift id={pair.Key} wasPlaced={wasPlaced} reason={reason}");
                 }
                 catch (Exception ex)
                 {
@@ -3358,29 +3973,146 @@ public sealed class CoopBattleAdapter : System.IDisposable
                     MelonLogger.Warning($"[CoopBattleAdapter] cleanup refund potion {pair.Key} failed: {ex.Message}");
                 }
             }
+            var receivedCompressed = new List<string>(_receivedGiftCompressedHistory);
             foreach (KeyValuePair<string, ReceivedGiftEntry> pair in _receivedGiftedDice.ToList())
             {
                 ReceivedGiftEntry entry = pair.Value;
                 try
                 {
+                    if (!string.IsNullOrWhiteSpace(entry.CompressedDice)) receivedCompressed.Add(entry.CompressedDice);
+                    ActiveDice? goActive = SafeGameApi.TryGetActiveDice(entry.Go);
                     SafeGameApi.DestroyGiftedDiceFromBoard(null, entry.Slot, entry.Go);
-                    SafeGameApi.PurgeGiftedDiceFromAllPiles(entry.Dice);
+                    PurgeReceivedGiftCopies(entry, goActive);
+                    _receivedGiftPurgedCount++;
+                    CoopDiagnosticsProbe.Record("gift", "receiver_purged", new
+                    {
+                        gift_id = pair.Key,
+                        reason,
+                    }, entry.BattleId, entry.TurnNumber);
                 }
                 catch (Exception ex)
                 {
                     MelonLogger.Warning($"[CoopBattleAdapter] cleanup gift {pair.Key} failed: {ex.Message}");
                 }
             }
+            try
+            {
+                int foreignRemoved = SafeGameApi.PurgeForeignGiftCopiesFromMainPiles(receivedCompressed, _preGiftLocalPointers);
+                if (foreignRemoved > 0)
+                    CoopDiagnosticsProbe.Record("gift", "receiver_foreign_copies_purged", new { count = foreignRemoved, reason });
+            }
+            catch { }
             _receivedGiftedDice.Clear();
             _receivedGiftBySlot.Clear();
             _receivedGiftByDice.Clear();
+            _receivedGiftCompressedHistory.Clear();
+            _preGiftLocalPointers.Clear();
             _sentGiftedDice.Clear();
             _pendingSupportPotions.Clear();
+            _lastBoardSnapshotHash = string.Empty;
             MelonLogger.Msg($"[CoopBattleAdapter] support state cleaned reason={reason}");
+            try { PublishLocalStatusNow(); } catch { }
         }
         catch (Exception ex)
         {
             MelonLogger.Warning($"[CoopBattleAdapter] CleanupSupportStateNow failed: {ex.Message}");
+        }
+    }
+
+    /// <summary>DevBridge 测试辅助：模拟原生 PlaceInHand / MoveDiceFromBoardToHand 触发受赠骰退还。</summary>
+    public bool TryTestReturnReceivedGift(string giftId, string mode, out string message)
+    {
+        message = string.Empty;
+        if (string.IsNullOrWhiteSpace(giftId) || !_receivedGiftedDice.TryGetValue(giftId, out ReceivedGiftEntry? entry) || entry == null)
+        {
+            message = "received_gift_not_found";
+            return false;
+        }
+        try
+        {
+            bool useMove = string.Equals(mode, "move", StringComparison.OrdinalIgnoreCase);
+            int energyBefore = 0;
+            try { DiceManager? dmNow = DiceManager.Instance; if (dmNow != null) energyBefore = dmNow.currentEnergy; } catch { }
+            if (useMove)
+            {
+                DiceManager? dm = DiceManager.Instance;
+                if (dm == null) { message = "dice_manager_missing"; return false; }
+                ActiveDice? active = entry.Dice ?? SafeGameApi.TryGetActiveDice(entry.Go);
+                if (active == null) { message = "gift_active_dice_missing"; return false; }
+                dm.MoveDiceFromBoardToHand(active);
+            }
+            else
+            {
+                if (entry.Go == null || entry.Go.Pointer == IntPtr.Zero) { message = "gift_go_missing"; return false; }
+                entry.Go.PlaceInHand(true);
+            }
+            int energyAfter = 0;
+            try { DiceManager? dmAfter = DiceManager.Instance; if (dmAfter != null) energyAfter = dmAfter.currentEnergy; } catch { }
+            MelonLogger.Msg($"[CoopBattleAdapter] test return gift {giftId} mode={mode} energy {energyBefore}->{energyAfter}");
+            message = "triggered";
+            return true;
+        }
+        catch (Exception ex)
+        {
+            message = ex.Message;
+            return false;
+        }
+    }
+
+    /// <summary>DevBridge 测试辅助：把受赠骰子移动到接收方棋盘另一个空位。</summary>
+    public bool TryTestMoveReceivedGiftToEmptySlot(string giftId, out int newX, out int newY, out string message)
+    {
+        newX = -1;
+        newY = -1;
+        message = string.Empty;
+        if (string.IsNullOrWhiteSpace(giftId) || !_receivedGiftedDice.TryGetValue(giftId, out ReceivedGiftEntry? entry) || entry == null)
+        {
+            message = "received_gift_not_found";
+            return false;
+        }
+        try
+        {
+            BattleBoard? board = SafeGameApi.FindBattleBoard();
+            BattleSystem? bs = SafeGameApi.FindBattleSystem();
+            if (board == null || bs == null) { message = "board_or_battle_missing"; return false; }
+            Player? player = SafeGameApi.FindActivePlayer(bs);
+            if (player == null) { message = "player_missing"; return false; }
+            BoardSlot? target = null;
+            var slots = board.boardSlots;
+            if (slots != null)
+            {
+                for (int i = 0; i < slots.Count; i++)
+                {
+                    BoardSlot s = slots[i];
+                    if (s == null || s.Pointer == IntPtr.Zero) continue;
+                    if (entry.Slot != null && s.Pointer == entry.Slot.Pointer) continue;
+                    if (!s.IsSlotActive) continue;
+                    bool locked = false;
+                    try { locked = s.Locked; } catch { }
+                    if (locked) continue;
+                    bool empty = false;
+                    try { empty = s.IsEmptyAndAvailable(); } catch { }
+                    if (empty) { target = s; break; }
+                }
+            }
+            if (target == null) { message = "no_empty_slot"; return false; }
+            if (entry.Go == null || entry.Go.Pointer == IntPtr.Zero) { message = "gift_go_missing"; return false; }
+            int energyBefore = 0;
+            try { DiceManager? dm = DiceManager.Instance; if (dm != null) energyBefore = dm.currentEnergy; } catch { }
+            MelonLogger.Msg($"[CoopBattleAdapter] test move gift {giftId} energyBefore={energyBefore} from=({entry.SlotX},{entry.SlotY}) target=({target.coord.x},{target.coord.y})");
+            board.PlaceDiceOnBoard(target, entry.Go, player, BattleBoard.PlaceDiceContext.Player);
+            int energyAfter = 0;
+            try { DiceManager? dm2 = DiceManager.Instance; if (dm2 != null) energyAfter = dm2.currentEnergy; } catch { }
+            MelonLogger.Msg($"[CoopBattleAdapter] test move gift {giftId} after place energy={energyAfter} trackedSlot=({entry.SlotX},{entry.SlotY}) goSlot={(entry.Go.CurrentBoardSlot != null ? entry.Go.CurrentBoardSlot.coord.ToString() : "null")}");
+            newX = entry.SlotX;
+            newY = entry.SlotY;
+            message = "triggered";
+            return true;
+        }
+        catch (Exception ex)
+        {
+            message = ex.Message;
+            return false;
         }
     }
 
@@ -3408,6 +4140,9 @@ public sealed class CoopBattleAdapter : System.IDisposable
         GameEventHub.BoardSlotCanPlaceChecking -= OnBoardSlotCanPlaceChecking;
         GameEventHub.BoardDicePlacing -= OnBoardDicePlacing;
         GameEventHub.PotionClicking -= OnPotionClicking;
+        GameEventHub.BoardDiceReturningToHand -= OnBoardDiceReturningToHand;
+        GameEventHub.ActiveDiceReturningToHand -= OnActiveDiceReturningToHand;
+        GameEventHub.DiceEnergyReturning -= OnDiceEnergyReturning;
 
         _session.RunStartReceived -= OnRunStartReceived;
         _session.BattleInitialized -= OnBattleInitialized;
@@ -3430,6 +4165,8 @@ public sealed class CoopBattleAdapter : System.IDisposable
         _receivedGiftedDice.Clear();
         _receivedGiftBySlot.Clear();
         _receivedGiftByDice.Clear();
+        _receivedGiftCompressedHistory.Clear();
+        _preGiftLocalPointers.Clear();
         _pendingSupportPotions.Clear();
     }
 }

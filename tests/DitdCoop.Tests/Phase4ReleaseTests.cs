@@ -15,7 +15,7 @@ public class Phase4ProtocolTests
     public void VersionConstants_KeepProtocol040AndBumpCoop041()
     {
         Assert.Equal("0.4.0", ProtocolVersions.ProtocolVersion);
-        Assert.Equal("0.4.1", ProtocolVersions.CoopVersion);
+        Assert.Equal("0.4.2", ProtocolVersions.CoopVersion);
         Assert.Equal("120.0f2", ProtocolVersions.TargetGameVersion);
     }
 
@@ -1425,9 +1425,9 @@ public class Phase41HudStringsTests
     [Fact]
     public void PartyCollapsedSummary_CompactsRemoteHp()
     {
-        Assert.Equal("[队伍 P2:18/20 >]", CoopHudStrings.FormatPartyCollapsed(2, 18, 20, CoopHudLanguage.ZhCN));
+        Assert.Equal("[队友 P2:18/20 >]", CoopHudStrings.FormatPartyCollapsed(2, 18, 20, CoopHudLanguage.ZhCN));
         Assert.Equal("[Party P2:18/20 >]", CoopHudStrings.FormatPartyCollapsed(2, 18, 20, CoopHudLanguage.EnUS));
-        Assert.Equal("[队伍 P2:18/20 v]", CoopHudStrings.FormatPartyCollapsed(2, 18, 20, CoopHudLanguage.ZhCN, true));
+        Assert.Equal("[队友 P2:18/20 v]", CoopHudStrings.FormatPartyCollapsed(2, 18, 20, CoopHudLanguage.ZhCN, true));
         Assert.Equal("[Party >]", CoopHudStrings.FormatPartyCollapsed(0, 0, 0, CoopHudLanguage.EnUS));
     }
 
@@ -1452,7 +1452,7 @@ public class Phase41HudStringsTests
         Assert.True(CoopHudStrings.GiftedToast("Heal", 3, 2, CoopHudLanguage.ZhCN).Contains("已赠送"));
         Assert.True(CoopHudStrings.GiftedToast("Heal", 3, 2, CoopHudLanguage.EnUS).Contains("Gifted"));
         Assert.True(CoopHudStrings.GiftFailedToast("busy", CoopHudLanguage.ZhCN).Contains("赠骰失败"));
-        Assert.True(CoopHudStrings.DonatedToast(1, 2, CoopHudLanguage.ZhCN).Contains("匀血"));
+        Assert.True(CoopHudStrings.DonatedToast(1, 2, CoopHudLanguage.ZhCN).Contains("分血"));
         Assert.False(string.IsNullOrWhiteSpace(CoopHudStrings.SwapRequestedToast(CoopHudLanguage.ZhCN)));
         Assert.False(string.IsNullOrWhiteSpace(CoopHudStrings.TopDowned(CoopHudLanguage.EnUS)));
     }
