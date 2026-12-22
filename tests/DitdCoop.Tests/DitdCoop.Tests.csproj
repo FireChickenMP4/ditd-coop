@@ -17,4 +17,10 @@
     <ProjectReference Include="..\..\src\DitdCoop.Core\DitdCoop.Core.csproj" />
     <ProjectReference Include="..\..\src\DitdCoop.Transport.Lan\DitdCoop.Transport.Lan.csproj" />
   </ItemGroup>
+
+  <!-- 仅链接框架层纯 .NET 策略/存档继承源码做离线 L1 单测，不引入 Unity/IL2CPP 依赖 -->
+  <ItemGroup>
+    <Compile Include="..\..\src\DitdFramework\IsolatedSaveSeedCore.cs" Link="Framework\IsolatedSaveSeedCore.cs" />
+    <Compile Include="..\..\src\DitdFramework\CompliancePolicyCore.cs" Link="Framework\CompliancePolicyCore.cs" />
+  </ItemGroup>
 </Project>

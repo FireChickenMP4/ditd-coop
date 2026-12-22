@@ -128,10 +128,7 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
     private bool _localSortingCached;
     private int _localAppliedOrderIndex = -1;
     private bool _localReachedSlot;
-    private bool _giftHighlightActive;
-    private int _selectedGiftHandIndex = -1;
-    private string _selectedDiceType = string.Empty;
-    private int _selectedFaceValue;
+    private readonly GiftPointerTracker _giftTracker = new();
     private int _localOrderIndex;
     private bool _disposed;
 
@@ -168,10 +165,13 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
     }
 
     public bool IsActive => _hasLocalOrigin || _avatars.Count > 0;
-    public bool GiftHighlightActive => _giftHighlightActive;
-    public int SelectedGiftHandIndex => _selectedGiftHandIndex;
-    public string SelectedDiceType => _selectedDiceType;
-    public int SelectedFaceValue => _selectedFaceValue;
+    public bool GiftHighlightActive => _giftTracker.GiftHighlightActive;
+    public int SelectedGiftHandIndex => _giftTracker.SelectedHandIndex;
+    public string SelectedDiceType => _giftTracker.SelectedDiceType;
+    public int SelectedFaceValue => _giftTracker.SelectedFaceValue;
+    public int PreviousSelectedGiftHandIndex => _giftTracker.PreviousSelectedHandIndex;
+    public bool GiftDragActive => _giftTracker.DragActive;
+    public int LastReleaseGiftHandIndex => _giftTracker.LastReleaseHandIndex;
     public int LocalOrderIndex => _localOrderIndex;
     public int AvatarCount => _avatars.Count;
     public Sprite? NativeHealthSprite => _localHealthSprite;
@@ -240,7 +240,7 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
                 FootScreenY = fy,
                 OrderIndex = entry.OrderIndex,
                 IsDowned = entry.IsDowned,
-                IsHighlighted = _giftHighlightActive,
+                IsHighlighted = _giftTracker.GiftHighlightActive,
                 OnScreen = onScreen && footOnScreen,
                 HeadCanvasClone = entry.HeadCanvasClone,
                 HeadHeartMode = entry.HeadHeartMode,
@@ -1658,10 +1658,36 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
         string diceType = string.Empty;
         int faceValue = 0;
         bool hasSelected = selectDice && SafeGameApi.TryGetSelectedHandDice(out handIndex, out diceType, out faceValue, out _);
-        _giftHighlightActive = hasSelected && handIndex >= 0 && _avatars.Count > 0;
-        _selectedGiftHandIndex = _giftHighlightActive ? handIndex : -1;
-        _selectedDiceType = _giftHighlightActive ? diceType : string.Empty;
-        _selectedFaceValue = _giftHighlightActive ? faceValue : 0;
+        bool pointerDown = false;
+        bool pointerHeld = false;
+        bool pointerUp = false;
+        try
+        {
+            pointerDown = Input.GetMouseButtonDown(0);
+            pointerHeld = Input.GetMouseButton(0);
+            pointerUp = Input.GetMouseButtonUp(0);
+        }
+        catch { }
+        _giftTracker.Update(
+            selectDice,
+            hasSelected,
+            handIndex,
+            diceType,
+            faceValue,
+            _avatars.Count > 0,
+            pointerDown,
+            pointerHeld,
+            pointerUp,
+            Time.frameCount);
+    }
+
+    /// <summary>
+    /// 返回本帧左键松手可赠出的手牌索引与骰子元数据：优先使用上一帧选中缓存，
+    /// 其次回退当前仍选中态，供 BoardViewer / NativeHud 在同一帧做屏幕命中检测。
+    /// </summary>
+    public bool TryGetGiftReleaseHand(out int handIndex, out string diceType, out int faceValue)
+    {
+        return _giftTracker.TryGetReleaseHand(Time.frameCount, out handIndex, out diceType, out faceValue);
     }
 
     private void UpdateAvatarStatus(CoopSession session)
@@ -1752,7 +1778,7 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
                     color = new Color(1f, 0.45f, 0.45f, 1f);
                 else if (now < entry.HighlightUntil)
                     color = Color.Lerp(Color.white, entry.HighlightColor, 0.55f);
-                else if (_giftHighlightActive)
+                else if (_giftTracker.GiftHighlightActive)
                 {
                     float pulse = 0.5f + 0.5f * (float)Math.Sin(now * 6.0);
                     Color giftTint = new Color(0.55f, 0.95f, 1f, 1f);
@@ -2019,8 +2045,7 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
         _sourceSpritePath = Array.Empty<string>();
         _headScreenOffset = new Vector2(0f, 120f);
         _headOffsetCaptured = false;
-        _giftHighlightActive = false;
-        _selectedGiftHandIndex = -1;
+        _giftTracker.Reset();
         _localOrderIndex = 0;
         _localAppliedOrderIndex = -1;
         _localReachedSlot = false;

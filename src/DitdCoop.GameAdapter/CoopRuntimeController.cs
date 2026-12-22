@@ -43,6 +43,9 @@ public sealed class CoopRuntimeController
     private string _lastPersistedRejoinTarget = string.Empty;
     private string _lastPersistedRejoinToken = string.Empty;
     private int _lastPersistedRejoinPlayerId;
+    private readonly UiGiftTriggerGate _uiGiftGate = new();
+    private bool _forceAllUnlockedDebug;
+    private bool _allowCoopAchievements;
 
     private sealed class RejoinCredentialFile
     {
@@ -57,6 +60,11 @@ public sealed class CoopRuntimeController
 
     public CoopRuntimeController()
     {
+        _forceAllUnlockedDebug = CoopPreferences.Read("ForceAllUnlockedDebug", false, "Force unlock all (debug watermark)");
+        if (string.Equals(Environment.GetEnvironmentVariable("DITD_COOP_FORCE_UNLOCK"), "1", StringComparison.Ordinal))
+            _forceAllUnlockedDebug = true;
+        _allowCoopAchievements = CoopPreferences.Read("AllowCoopAchievements", false, "Allow co-op achievements (leaderboards/stats stay blocked)");
+
         CommandBridgeRegistry.Register("coop_host", args => SafeCommand(() => HostCommand(args)));
         CommandBridgeRegistry.Register("coop_join", args => SafeCommand(() => JoinCommand(args)));
         CommandBridgeRegistry.Register("coop_start", args => SafeCommand(() => StartCommand(args)));
@@ -99,6 +107,11 @@ public sealed class CoopRuntimeController
         CommandBridgeRegistry.Register("coop_dump_diag", _ => SafeCommand(DumpDiagnosticsCommand));
         CommandBridgeRegistry.Register("coop_test_gift_return", args => SafeCommand(() => TestGiftReturnCommand(args)));
         CommandBridgeRegistry.Register("coop_test_gift_move", args => SafeCommand(() => TestGiftMoveCommand(args)));
+        CommandBridgeRegistry.Register("coop_set_allow_achievements", args => SafeCommand(() => SetAllowAchievementsCommand(args)));
+        CommandBridgeRegistry.Register("coop_set_force_unlock", args => SafeCommand(() => SetForceUnlockCommand(args)));
+        CommandBridgeRegistry.Register("coop_compliance_status", _ => SafeCommand(ComplianceStatusCommand));
+        CommandBridgeRegistry.Register("compliance_status", _ => SafeCommand(ComplianceStatusCommand));
+        CommandBridgeRegistry.Register("coop_test_ui_drag_release", args => SafeCommand(() => TestUiDragReleaseCommand(args)));
         _teammateVisual = new CoopTeammateVisualManager(this);
         _nativeHud = new CoopNativeHud(this);
         CoopDiagnosticsProbe.Initialize();
@@ -121,6 +134,45 @@ public sealed class CoopRuntimeController
     public string HudLanguageMode => NativeHud.HudLanguageMode;
     public string HudLanguageResolved => NativeHud.HudLanguageResolved;
     public bool PartyPanelExpanded => NativeHud.PartyPanelExpanded;
+    public bool ForceAllUnlockedDebug => ProfileAndComplianceService.IsIsolationEnabled
+        ? ProfileAndComplianceService.ForceAllUnlocked
+        : _forceAllUnlockedDebug;
+    public bool AllowCoopAchievements => ProfileAndComplianceService.IsIsolationEnabled
+        ? ProfileAndComplianceService.AllowAchievementsInCoop
+        : _allowCoopAchievements;
+
+    public bool IsPointerOverOverlayPanel(UnityEngine.Vector2 screenPoint)
+    {
+        if (!OverlayExpanded) return false;
+        const float panelWidth = 420f;
+        float maxHeight = Math.Max(260f, UnityEngine.Screen.height - 48f);
+        float panelHeight = Math.Min(600f, maxHeight);
+        float guiX = screenPoint.x;
+        float guiY = UnityEngine.Screen.height - screenPoint.y;
+        float panelX = Math.Max(8f, UnityEngine.Screen.width - panelWidth - 8f);
+        return guiX >= panelX && guiX <= panelX + panelWidth
+            && guiY >= 38f && guiY <= 38f + panelHeight;
+    }
+
+    public bool SetForceAllUnlockedDebug(bool enabled)
+    {
+        _forceAllUnlockedDebug = enabled;
+        CoopPreferences.Write("ForceAllUnlockedDebug", enabled, false, "Force unlock all (debug watermark)");
+        ProfileAndComplianceService.SetForceAllUnlocked(enabled);
+        return enabled;
+    }
+
+    public bool ToggleForceAllUnlockedDebug() => SetForceAllUnlockedDebug(!_forceAllUnlockedDebug);
+
+    public bool SetAllowCoopAchievements(bool allow)
+    {
+        _allowCoopAchievements = allow;
+        CoopPreferences.Write("AllowCoopAchievements", allow, false, "Allow co-op achievements (leaderboards/stats stay blocked)");
+        ProfileAndComplianceService.SetAllowAchievements(allow);
+        return allow;
+    }
+
+    public bool ToggleAllowCoopAchievements() => SetAllowCoopAchievements(!_allowCoopAchievements);
 
     public string ToggleHudFontMode()
     {
@@ -226,8 +278,8 @@ public sealed class CoopRuntimeController
         StopActiveSession(waitForStop: true);
         ProfileAndComplianceService.EnableProfileIsolation(
             "COOP",
-            forceAllUnlocked: true,
-            blockAchievementsAndLeaderboards: true);
+            forceAllUnlocked: _forceAllUnlockedDebug,
+            allowAchievements: _allowCoopAchievements);
 
         LanTcpTransport? transport = null;
         CoopSession? session = null;
@@ -286,8 +338,8 @@ public sealed class CoopRuntimeController
         StopActiveSession(waitForStop: true);
         ProfileAndComplianceService.EnableProfileIsolation(
             "COOP",
-            forceAllUnlocked: true,
-            blockAchievementsAndLeaderboards: true);
+            forceAllUnlocked: _forceAllUnlockedDebug,
+            allowAchievements: _allowCoopAchievements);
 
         string targetHost = host.Trim();
         string credentialTarget = $"lan:{targetHost.ToLowerInvariant()}:{port}";
@@ -368,8 +420,8 @@ public sealed class CoopRuntimeController
         StopActiveSession(waitForStop: true);
         ProfileAndComplianceService.EnableProfileIsolation(
             "COOP",
-            forceAllUnlocked: true,
-            blockAchievementsAndLeaderboards: true);
+            forceAllUnlocked: _forceAllUnlockedDebug,
+            allowAchievements: _allowCoopAchievements);
 
         SteamP2PTransport? transport = null;
         CoopSession? session = null;
@@ -445,8 +497,8 @@ public sealed class CoopRuntimeController
         StopActiveSession(waitForStop: true);
         ProfileAndComplianceService.EnableProfileIsolation(
             "COOP",
-            forceAllUnlocked: true,
-            blockAchievementsAndLeaderboards: true);
+            forceAllUnlocked: _forceAllUnlockedDebug,
+            allowAchievements: _allowCoopAchievements);
 
         SteamP2PTransport? transport = null;
         CoopSession? session = null;
@@ -976,6 +1028,14 @@ public sealed class CoopRuntimeController
             ["peer_disconnected_reason"] = session?.PeerDisconnectedReason ?? string.Empty,
             ["isolation_enabled"] = ProfileAndComplianceService.IsIsolationEnabled,
             ["isolation_sticky"] = ProfileAndComplianceService.IsStickyUntilRestart,
+            ["force_all_unlocked"] = ProfileAndComplianceService.ForceAllUnlocked,
+            ["allow_achievements_in_coop"] = ProfileAndComplianceService.AllowAchievementsInCoop,
+            ["block_achievements"] = ProfileAndComplianceService.BlockAchievements,
+            ["block_leaderboards_and_stats"] = ProfileAndComplianceService.BlockLeaderboardsAndStats,
+            ["seeded_from_vanilla"] = ProfileAndComplianceService.SeededFromVanilla,
+            ["seeded_source_path"] = ProfileAndComplianceService.SeededSourcePath,
+            ["seeded_target_path"] = ProfileAndComplianceService.SeededTargetPath,
+            ["compliance_status"] = BuildComplianceStatusDictionary(),
             ["unlock_force_mode"] = forceMode,
             ["available_characters"] = availableCharacters,
             ["last_error"] = lastError,
@@ -1226,7 +1286,17 @@ public sealed class CoopRuntimeController
     {
         CoopBattleAdapter? adapter = _battleAdapter;
         if (adapter == null) { message = "no_active_battle_adapter"; return false; }
-        return adapter.TrySendGiftDice(handIndex, toPlayerId, slotX, slotY, out _, out message);
+        if (handIndex < 0) { message = "invalid_hand_index"; return false; }
+        if (!_uiGiftGate.TryAcquire(handIndex, Environment.TickCount64, toPlayerId ?? 0, slotX, slotY))
+        {
+            message = "duplicate_suppressed";
+            CoopDiagnosticsProbe.Record("gift", "ui_trigger_duplicate", new { hand_index = handIndex, target = toPlayerId ?? 0, slot_x = slotX, slot_y = slotY });
+            return false;
+        }
+        bool ok = adapter.TrySendGiftDice(handIndex, toPlayerId, slotX, slotY, out _, out message);
+        if (!ok) _uiGiftGate.Release(handIndex);
+        else CoopDiagnosticsProbe.Record("gift", "ui_gift", new { hand_index = handIndex, target = toPlayerId ?? 0, slot_x = slotX, slot_y = slotY, ok = true });
+        return ok;
     }
 
     private string ToggleTeammateBoardCommand(string[] args)
@@ -1349,20 +1419,20 @@ public sealed class CoopRuntimeController
         return list;
     }
 
-    private List<BoardSlotSyncDto> BuildDiagnosticsLocalBoard()
+    private List<BoardSlotSnapshot> BuildDiagnosticsLocalBoard()
     {
         try
         {
             BattleSystem? bs = SafeGameApi.FindBattleSystem();
             return SafeGameApi.ReadBoardSnapshot(bs, null);
         }
-        catch { return new List<BoardSlotSyncDto>(); }
+        catch { return new List<BoardSlotSnapshot>(); }
     }
 
-    private List<HandDiceSyncDto> BuildDiagnosticsLocalHand()
+    private List<HandDiceSnapshot> BuildDiagnosticsLocalHand()
     {
         try { return SafeGameApi.ReadHandSnapshot(SafeGameApi.FindBattleSystem()); }
-        catch { return new List<HandDiceSyncDto>(); }
+        catch { return new List<HandDiceSnapshot>(); }
     }
 
     private string TestGiftReturnCommand(string[] args)
@@ -1394,6 +1464,131 @@ public sealed class CoopRuntimeController
             ["new_slot_x"] = newX,
             ["new_slot_y"] = newY,
             ["message"] = message,
+        });
+    }
+
+    private static bool ParseToggleOnOff(string[] args, out bool enabled)
+    {
+        string raw = args != null && args.Length > 0 ? args[0].Trim().ToLowerInvariant() : string.Empty;
+        if (raw == "on" || raw == "true" || raw == "1" || raw == "allow" || raw == "yes")
+        {
+            enabled = true;
+            return true;
+        }
+        if (raw == "off" || raw == "false" || raw == "0" || raw == "block" || raw == "no")
+        {
+            enabled = false;
+            return true;
+        }
+        enabled = false;
+        return false;
+    }
+
+    private string SetAllowAchievementsCommand(string[] args)
+    {
+        if (!ParseToggleOnOff(args, out bool allow))
+            return ErrorJson("usage: coop_set_allow_achievements <on|off>");
+        bool applied = SetAllowCoopAchievements(allow);
+        return Json(new Dictionary<string, object?>
+        {
+            ["ok"] = true,
+            ["allow_coop_achievements"] = applied,
+            ["allow_achievements_in_coop"] = ProfileAndComplianceService.AllowAchievementsInCoop,
+            ["block_achievements"] = ProfileAndComplianceService.BlockAchievements,
+            ["block_leaderboards_and_stats"] = ProfileAndComplianceService.BlockLeaderboardsAndStats,
+        });
+    }
+
+    private string SetForceUnlockCommand(string[] args)
+    {
+        if (!ParseToggleOnOff(args, out bool enabled))
+            return ErrorJson("usage: coop_set_force_unlock <on|off>");
+        bool applied = SetForceAllUnlockedDebug(enabled);
+        string forceModeNow = string.Empty;
+        try { forceModeNow = Unlockables.ForceMode.ToString(); } catch { }
+        return Json(new Dictionary<string, object?>
+        {
+            ["ok"] = true,
+            ["force_all_unlocked_debug"] = applied,
+            ["force_all_unlocked"] = ProfileAndComplianceService.ForceAllUnlocked,
+            ["unlock_force_mode"] = forceModeNow,
+        });
+    }
+
+    private Dictionary<string, object?> BuildComplianceStatusDictionary()
+    {
+        (int blockedAchievements, int blockedLeaderboards, int blockedStats) = ProfileAndComplianceService.GetComplianceBlockedCounts();
+        string forceModeNow = string.Empty;
+        try { forceModeNow = Unlockables.ForceMode.ToString(); } catch { }
+        return new Dictionary<string, object?>
+        {
+            ["isolation_enabled"] = ProfileAndComplianceService.IsIsolationEnabled,
+            ["isolation_sticky"] = ProfileAndComplianceService.IsStickyUntilRestart,
+            ["allow_achievements_in_coop"] = ProfileAndComplianceService.AllowAchievementsInCoop,
+            ["block_achievements"] = ProfileAndComplianceService.BlockAchievements,
+            ["block_leaderboards_and_stats"] = ProfileAndComplianceService.BlockLeaderboardsAndStats,
+            ["force_all_unlocked"] = ProfileAndComplianceService.ForceAllUnlocked,
+            ["force_all_unlocked_debug_pref"] = _forceAllUnlockedDebug,
+            ["allow_coop_achievements_pref"] = _allowCoopAchievements,
+            ["seeded_from_vanilla"] = ProfileAndComplianceService.SeededFromVanilla,
+            ["seeded_source_path"] = ProfileAndComplianceService.SeededSourcePath,
+            ["seeded_target_path"] = ProfileAndComplianceService.SeededTargetPath,
+            ["unlock_force_mode"] = forceModeNow,
+            ["blocked_counts"] = new Dictionary<string, object?>
+            {
+                ["achievements"] = blockedAchievements,
+                ["leaderboards"] = blockedLeaderboards,
+                ["stats"] = blockedStats,
+            },
+        };
+    }
+
+    private string ComplianceStatusCommand()
+    {
+        Dictionary<string, object?> payload = BuildComplianceStatusDictionary();
+        payload["ok"] = true;
+        return Json(payload);
+    }
+
+    private string TestUiDragReleaseCommand(string[] args)
+    {
+        if (args == null || args.Length < 2
+            || !float.TryParse(args[0], out float sx) || !float.TryParse(args[1], out float sy))
+            return ErrorJson("usage: coop_test_ui_drag_release <screenX> <screenY> [handIndex]");
+        CoopTeammateVisualManager visual = TeammateVisual;
+        visual.Update();
+        int handIndex = visual.SelectedGiftHandIndex;
+        if (args.Length >= 3 && int.TryParse(args[2], out int explicitHand)) handIndex = explicitHand;
+        if (handIndex < 0) return ErrorJson("no_selected_dice");
+        UnityEngine.Vector2 screenPos = new UnityEngine.Vector2(sx, sy);
+        string message;
+        int targetId = 0;
+        int slotX = -1;
+        int slotY = -1;
+        bool ok;
+        string path;
+        string diceType = visual.SelectedDiceType;
+        int faceValue = visual.SelectedFaceValue;
+        CoopNativeHud hud = NativeHud;
+        if (hud.BoardViewer.IsOpen)
+        {
+            path = "board_viewer";
+            ok = hud.BoardViewer.TryHandleGiftReleaseAt(screenPos, handIndex, diceType, faceValue, out targetId, out slotX, out slotY, out message);
+        }
+        else
+        {
+            path = "native_hud";
+            ok = hud.TryHandleGiftReleaseAt(screenPos, handIndex, diceType, faceValue, out targetId, out message);
+        }
+        return Json(new Dictionary<string, object?>
+        {
+            ["ok"] = ok,
+            ["flow"] = path,
+            ["hand_index"] = handIndex,
+            ["to_player_id"] = targetId,
+            ["slot_x"] = slotX,
+            ["slot_y"] = slotY,
+            ["message"] = message ?? string.Empty,
         });
     }
 
@@ -1469,6 +1664,11 @@ public sealed class CoopRuntimeController
             ["gift_highlight_visible_count"] = _nativeHud?.GiftHighlightVisibleCount ?? 0,
             ["selected_gift_hand_index"] = visual?.SelectedGiftHandIndex ?? -1,
             ["selected_dice_type"] = visual?.SelectedDiceType ?? string.Empty,
+            ["gift_drag_active"] = visual?.GiftDragActive ?? false,
+            ["gift_previous_hand_index"] = visual?.PreviousSelectedGiftHandIndex ?? -1,
+            ["gift_release_hand_index"] = visual?.LastReleaseGiftHandIndex ?? -1,
+            ["gift_hotzones"] = _nativeHud?.BuildHotZoneScreenRects() ?? new List<Dictionary<string, object?>>(),
+            ["teammate_board_slot_hits"] = _nativeHud?.BoardViewer.BuildSlotHitScreenRects() ?? new List<Dictionary<string, object?>>(),
             ["supportable_potion_count"] = supportablePotions,
             ["donate_bar_visible"] = _nativeHud?.DonateBarVisible ?? false,
             ["local_order_index"] = visual?.LocalOrderIndex ?? 0,
@@ -2199,7 +2399,17 @@ public sealed class CoopRuntimeController
     {
         CoopBattleAdapter? adapter = _battleAdapter;
         if (adapter == null) { message = "no_active_battle_adapter"; return false; }
-        return adapter.TrySendGiftDice(handIndex, toPlayerId, -1, -1, out _, out message);
+        if (handIndex < 0) { message = "invalid_hand_index"; return false; }
+        if (!_uiGiftGate.TryAcquire(handIndex, Environment.TickCount64, toPlayerId ?? 0, -1, -1))
+        {
+            message = "duplicate_suppressed";
+            CoopDiagnosticsProbe.Record("gift", "ui_trigger_duplicate", new { hand_index = handIndex, target = toPlayerId ?? 0 });
+            return false;
+        }
+        bool ok = adapter.TrySendGiftDice(handIndex, toPlayerId, -1, -1, out _, out message);
+        if (!ok) _uiGiftGate.Release(handIndex);
+        else CoopDiagnosticsProbe.Record("gift", "ui_gift", new { hand_index = handIndex, target = toPlayerId ?? 0, ok = true });
+        return ok;
     }
 
     public bool TryRejectGiftFromUi(string giftId, out string message)
@@ -2311,6 +2521,9 @@ public sealed class CoopRuntimeController
             ["achievements_delta"] = delta.AchievementsDelta,
             ["leaderboards_delta"] = delta.LeaderboardsDelta,
             ["stats_delta"] = delta.StatsDelta,
+            ["allow_achievements_in_coop"] = ProfileAndComplianceService.AllowAchievementsInCoop,
+            ["block_achievements"] = ProfileAndComplianceService.BlockAchievements,
+            ["block_leaderboards_and_stats"] = ProfileAndComplianceService.BlockLeaderboardsAndStats,
             ["counts"] = new Dictionary<string, object?>
             {
                 ["achievements"] = a,

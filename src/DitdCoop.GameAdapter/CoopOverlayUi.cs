@@ -320,6 +320,29 @@ public sealed class CoopOverlayUi
                 return expanded ? "party_panel=expanded" : "party_panel=collapsed";
             });
 
+        GUILayout.Label("--- Settings ---");
+        string achLabel = zhResolved
+            ? $"联机成就: {(_controller.AllowCoopAchievements ? "允许" : "禁用 (默认)")}"
+            : $"Co-op Achievements: {(_controller.AllowCoopAchievements ? "Allowed" : "Blocked (Default)")}";
+        if (GUILayout.Button(achLabel))
+            _lastResult = RunSafely(() =>
+            {
+                bool allow = _controller.ToggleAllowCoopAchievements();
+                return allow
+                    ? "co-op achievements allowed; leaderboards/stats still blocked"
+                    : "co-op achievements blocked (default)";
+            });
+
+        string unlockLabel = zhResolved
+            ? $"全解锁 (调试): {(_controller.ForceAllUnlockedDebug ? "开" : "关")}"
+            : $"Unlock All (Debug): {(_controller.ForceAllUnlockedDebug ? "On" : "Off")}";
+        if (GUILayout.Button(unlockLabel))
+            _lastResult = RunSafely(() =>
+            {
+                bool on = _controller.ToggleForceAllUnlockedDebug();
+                return on ? "unlock_all_debug=on" : "unlock_all_debug=off";
+            });
+
         GUILayout.Label("--- Status ---");
         GUILayout.Label(BuildCompactStatusSummary());
         if (DitdFramework.ProfileAndComplianceService.IsStickyUntilRestart)

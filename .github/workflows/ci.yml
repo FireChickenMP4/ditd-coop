@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  clean-room-and-arch:
+    name: Clean-Room and architecture
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run clean-room, dependency-direction and privacy scan
+        run: bash scripts/check-clean-room.sh
+
+  dotnet-core-and-tests:
+    name: .NET 6 core build and L1 tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 6.0.x
+      - name: Build pure .NET core projects
+        run: |
+          dotnet build src/DitdCoop.Protocol/DitdCoop.Protocol.csproj -c Release --nologo
+          dotnet build src/DitdCoop.Core/DitdCoop.Core.csproj -c Release --nologo
+          dotnet build src/DitdCoop.Transport.Lan/DitdCoop.Transport.Lan.csproj -c Release --nologo
+      - name: Run L1 tests (no game IL2CPP assemblies required)
+        run: dotnet run --project tests/DitdCoop.Tests/DitdCoop.Tests.csproj -c Release

@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using DitdCoop.Protocol;
 using Il2Cpp;
 using Il2CppCollections = Il2CppSystem.Collections.Generic;
 using MelonLoader;
@@ -2188,9 +2187,9 @@ public static class SafeGameApi
     }
 
     /// <summary>采集当前棋盘活动格位与骰子快照，供队友棋盘只读透视与诊断导出使用。</summary>
-    public static List<BoardSlotSyncDto> ReadBoardSnapshot(BattleSystem? bs, IReadOnlyDictionary<IntPtr, int>? giftedSlotOwners = null)
+    public static List<BoardSlotSnapshot> ReadBoardSnapshot(BattleSystem? bs, IReadOnlyDictionary<IntPtr, int>? giftedSlotOwners = null)
     {
-        var result = new List<BoardSlotSyncDto>();
+        var result = new List<BoardSlotSnapshot>();
         try
         {
             BattleBoard? board = FindBattleBoard();
@@ -2270,7 +2269,7 @@ public static class SafeGameApi
                 {
                     MelonLogger.Warning($"[SafeGameApi] ReadBoardSnapshot slot failed: {ex.Message}");
                 }
-                result.Add(new BoardSlotSyncDto(
+                result.Add(new BoardSlotSnapshot(
                     x, y, active, locked, occupied, compressed, diceType, faceIndex, faceValue, effective, props, fromPlayerId,
                     visualX, visualY, hasVisualPos, visualW, visualH));
             }
@@ -2406,14 +2405,14 @@ public static class SafeGameApi
         return name;
     }
 
-    public static List<HandDiceSyncDto> ReadHandSnapshot(BattleSystem? bs)
+    public static List<HandDiceSnapshot> ReadHandSnapshot(BattleSystem? bs)
     {
-        var result = new List<HandDiceSyncDto>();
+        var result = new List<HandDiceSnapshot>();
         try
         {
             foreach (HandDiceSummary die in ReadHandDice(bs))
             {
-                result.Add(new HandDiceSyncDto(
+                result.Add(new HandDiceSnapshot(
                     die.HandIndex,
                     die.CompressedDice,
                     die.DiceType,

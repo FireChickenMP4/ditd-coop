@@ -300,6 +300,8 @@ public sealed class CoopNativeHud : System.IDisposable
             DonateBarVisible = false;
             UpdatePartyCards(session);
             UpdateWorldWidgets(session);
+            // 松手检测必须先于热区按当前选中态重算，避免同帧清空选中态时旧热区提前隐藏
+            TryHandleGiftDragRelease();
             UpdateHotZones(session);
             UpdateTopStatus(session);
             UpdateToast();
@@ -960,16 +962,119 @@ public sealed class CoopNativeHud : System.IDisposable
         string diceType = visual.SelectedDiceType;
         int faceValue = visual.SelectedFaceValue;
         if (handIndex < 0) return;
-        bool ok = _controller.TryGiftDiceFromUi(handIndex, playerId, out string message);
+        TriggerGiftToPlayer(playerId, handIndex, diceType, faceValue, out _);
+    }
+
+    private bool TriggerGiftToPlayer(int playerId, int handIndex, string diceType, int faceValue, out string message)
+    {
+        bool ok = _controller.TryGiftDiceFromUi(handIndex, playerId, out message);
         if (ok)
         {
             SafeGameApi.ClearSelectedHandDice();
             ShowToast(CoopHudStrings.GiftedToast(diceType, faceValue, playerId, _resolvedLang), true);
         }
-        else
+        else if (!string.Equals(message, "duplicate_suppressed", StringComparison.Ordinal))
         {
             ShowToast(CoopHudStrings.GiftFailedToast(message, _resolvedLang), false);
         }
+        return ok;
+    }
+
+    private void TryHandleGiftDragRelease()
+    {
+        try
+        {
+            if (BoardViewer.IsOpen) return;
+            if (_controller.BattleAdapter == null || !_controller.BattleAdapter.IsInSelectDicePhase()) return;
+            CoopTeammateVisualManager visual = _controller.TeammateVisual;
+            if (!visual.TryGetGiftReleaseHand(out int handIndex, out string diceType, out int faceValue)) return;
+            Vector2 mouse = Input.mousePosition;
+            if (TryHandleGiftReleaseAt(mouse, handIndex, diceType, faceValue, out int playerId, out _))
+            {
+                CoopDiagnosticsProbe.Record("gift", "ui_drag_release", new
+                {
+                    flow = "native_hud",
+                    hand_index = handIndex,
+                    to_player_id = playerId,
+                    ok = true,
+                });
+            }
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopNativeHud] TryHandleGiftDragRelease failed: {ex.Message}");
+        }
+    }
+
+    /// <summary>按屏幕坐标命中队友全身热区并触发赠骰，供拖拽松手与自动化验收共用。</summary>
+    public bool TryHandleGiftReleaseAt(Vector2 screenPoint, int handIndex, string diceType, int faceValue, out int targetPlayerId, out string message)
+    {
+        targetPlayerId = 0;
+        message = "no_hotzone_hit";
+        if (BoardViewer.IsOpen) { message = "board_viewer_open"; return false; }
+        try
+        {
+            if (_controller.BattleAdapter == null || !_controller.BattleAdapter.IsInSelectDicePhase())
+            {
+                message = "not_select_dice_phase";
+                return false;
+            }
+            if (_controller.IsPointerOverOverlayPanel(screenPoint))
+            {
+                message = "over_overlay_panel";
+                return false;
+            }
+            foreach (KeyValuePair<int, HotZoneWidget> pair in _hotZones.OrderBy(p => p.Key))
+            {
+                HotZoneWidget zone = pair.Value;
+                if (zone?.Root == null || !zone.Root.activeSelf) continue;
+                RectTransform rt = EnsureRect(zone.Root);
+                if (rt.Pointer == IntPtr.Zero) continue;
+                if (!RectTransformUtility.RectangleContainsScreenPoint(rt, screenPoint, null)) continue;
+                targetPlayerId = pair.Key;
+                message = string.Empty;
+                return TriggerGiftToPlayer(pair.Key, handIndex, diceType, faceValue, out message);
+            }
+            return false;
+        }
+        catch (Exception ex)
+        {
+            message = $"hit_test_failed: {ex.Message}";
+            MelonLogger.Warning($"[CoopNativeHud] TryHandleGiftReleaseAt failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    public List<Dictionary<string, object?>> BuildHotZoneScreenRects()
+    {
+        var list = new List<Dictionary<string, object?>>();
+        try
+        {
+            foreach (KeyValuePair<int, HotZoneWidget> pair in _hotZones.OrderBy(p => p.Key))
+            {
+                HotZoneWidget zone = pair.Value;
+                if (zone?.Root == null) continue;
+                RectTransform rt = EnsureRect(zone.Root);
+                if (rt.Pointer == IntPtr.Zero) continue;
+                Rect rect = rt.rect;
+                Vector3 world = rt.TransformPoint(new Vector3(rect.center.x, rect.center.y, 0f));
+                Vector2 screen = RectTransformUtility.WorldToScreenPoint(null, world);
+                list.Add(new Dictionary<string, object?>
+                {
+                    ["player_id"] = pair.Key,
+                    ["screen_x"] = Math.Round(screen.x, 1),
+                    ["screen_y"] = Math.Round(screen.y, 1),
+                    ["width"] = Math.Round(rect.width * Math.Abs(rt.lossyScale.x), 1),
+                    ["height"] = Math.Round(rect.height * Math.Abs(rt.lossyScale.y), 1),
+                    ["active"] = zone.Root.activeSelf,
+                });
+            }
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopNativeHud] BuildHotZoneScreenRects failed: {ex.Message}");
+        }
+        return list;
     }
 
     private void UpdateWorldWidgets(CoopSession session)

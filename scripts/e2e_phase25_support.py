@@ -276,9 +276,12 @@ def main():
             cs = lobby[tag]
             require(cs.get("patch_failed") == 0, f"{tag}: patch_failed={cs.get('patch_failed')} failures={cs.get('patch_failures')}")
             require(cs.get("patch_succeeded", 0) >= 29, f"{tag}: patch_succeeded={cs.get('patch_succeeded')}")
-            require(cs.get("unlock_force_mode") == "ForceAllUnlockedAndSeen",
+            require(cs.get("unlock_force_mode") in ("Default", "ForceAllUnlockedAndSeen"),
                     f"{tag}: unlock_force_mode={cs.get('unlock_force_mode')}")
-            require(cs.get("unlockables_verified") is True, f"{tag}: unlockables_verified={cs.get('unlockables_verified')}")
+            if cs.get("unlock_force_mode") == "ForceAllUnlockedAndSeen":
+                require(cs.get("unlockables_verified") is True, f"{tag}: unlockables_verified={cs.get('unlockables_verified')}")
+            else:
+                require(cs.get("force_all_unlocked") is False, f"{tag}: force_all_unlocked should be false in default mode")
             log(True,
                 f"{tag}: patches ok={cs.get('patch_succeeded')} failed=0 "
                 f"unlockables_verified={cs.get('unlockables_verified')} unlocked_chars={cs.get('unlocked_characters')}")

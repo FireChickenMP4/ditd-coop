@@ -1,9 +1,8 @@
 # Die in the Dungeon Mod 引擎与双人联机：技术方案与工程量评估（定稿 v1.1）
 
-> **文档状态**：需求对齐定稿（基于 `HANDOFF.md`、`Assembly-CSharp.dll` / `Steamworks.NET` 实测签名及玩法讨论定稿）  
+> **文档状态**：架构与玩法设计定稿（基于游戏公开程序集与 Steamworks.NET 实测签名及玩法讨论整理）  
 > **目标游戏版本**：Windows x64 IL2CPP `120.0f2`（UI 显示 `5.2.0 (120.0f2)`），MelonLoader `v0.7.4`，.NET `6.0.36`  
-> **开源协议**：MIT License（仓库根目录 `LICENSE`，非官方开源社区项目）  
-> **研发模式**：Neon (High) 总架构与总调度 + 外部 `pi`（默认 `ollama-cloud / deepseek-v4.1-flash:1214`）主力编码与测试
+> **开源协议**：MIT License（仓库根目录 `LICENSE`，非官方开源社区项目）
 
 ---
 
@@ -39,8 +38,8 @@
 | `Enemy` & `ActiveEntity` | `Enemy` 有 **42 个子类**；`FinalMaxHealth()` 为虚方法；血量/格挡底层存储于 `Entity.activeEntity` (`ActiveEntity`) | 在 `BattleInfo.SpawnEnemy` / `SpawnSummonEnemy` 出口统一操作 `ActiveEntity` 设血量 `N*n+1`，穿透全部 42 个子类与召唤物 |
 | `BattleSystem` 状态机 | 含 `PerformFlashDice`、`UseRunestones`、`EnemyPhaseBeforePlayer`、`ExecuteDice`、`EnemyPhaseAfterPlayer` 等 24 个 `TurnState`，执行流大量使用 MEC `IEnumerator<float>` 协程 | 瞬发骰子/符石/药水在放置阶段即可伤敌，因此对敌效果走实时 Delta 同步；协程 Patch 须做安全包装 |
 | `SeedSystem` | `First_Seed_Value = 999`（全新存档首局固定种子）；`ForceSeed(ref int)` 可覆写 | Host 生成非 999 真随机 `sessionSeed`，通过 `InitSeed`/`StartRun` Postfix 强锁定，保证全员初始随机源一致 |
-| `Unlockables` & `SaveDataManager` | `Unlockables.ForceMode` 内置 `DebugForceMode.ForceAllUnlockedAndSeen`；`SaveDataManager` 暴露 `GetSaveFileName(int)` / `GetSavePath(int)` | 联机态零污染一键全解锁 + 独立 `SaveData_COOP_slot{n}.bytes` 存档隔离 |
-| `Steamworks.NET` & 排行榜 | `Il2Cppcom.rlabrecque.steamworks.net.dll` 未被剥离（保留 `SteamMatchmaking`、`SteamNetworkingMessages`、`SteamNetworkingSockets`、`SteamFriends`）；游戏含 `SteamLeaderboard` / `SteamStats` / `AchievementTracker` | Phase 4 直接复用原生 Steam P2P + Lobby；联机态全局拦截成就与排行榜上传 |
+| `Unlockables` & `SaveDataManager` | `Unlockables.ForceMode` 内置 `DebugForceMode`；`SaveDataManager` 暴露 `GetSaveFileName(int)` / `GetSavePath(int)` | 首次进入联机只读继承原版存档 + 独立 `SaveData_COOP_slot{n}.bytes` 存档隔离；默认关闭 ForceAllUnlocked 消除 Debug 水印，F9 可选开启 |
+| `Steamworks.NET` & 排行榜 | `Il2Cppcom.rlabrecque.steamworks.net.dll` 未被剥离（保留 `SteamMatchmaking`、`SteamNetworkingMessages`、`SteamNetworkingSockets`、`SteamFriends`）；游戏含 `SteamLeaderboard` / `SteamStats` / `AchievementTracker` | Phase 4 直接复用原生 Steam P2P + Lobby；联机成就默认拦截且 F9 可选，排行榜/统计始终强制拦截 |
 
 ---
 
@@ -68,7 +67,7 @@
 
 - **地图选路**：同 `sessionSeed` 生成一致地图；Host 领队点击选路，广播 `MapMove(coord)` 驱动全员同步移动；
 - **非战斗节点（Reward / Shop / Event / Loot / Upgrade / Rest）**：各自独立操作自己的卡组、金币与奖励，离开节点时进入 **Node-Exit Barrier**，全员完成后一起返回地图；
-- **解锁与存档**：联机态自动切换至 `SaveData_COOP_slot{n}.bytes` + 开启 `Unlockables.ForceMode = ForceAllUnlockedAndSeen` + 拦截 `AchievementTracker` 与 `SteamLeaderboard` / `SteamStats` 写入。
+- **解锁与存档**：联机态自动切换至 `SaveData_COOP_slot{n}.bytes`，首次只读继承原版存档；默认保持 `Unlockables.ForceMode = Default` 避免左上角 Debug 水印（F9 可手动开启调试全解锁）；成就默认拦截并可在 F9 手动允许，`SteamLeaderboard` / `SteamStats` 始终强制拦截。
 
 ---
 
@@ -76,7 +75,7 @@
 
 ### 4.1 仓库与六层程序集架构
 
-前期在当前仓库以单 `.sln`（`DitdMods.sln`）管理 6 个项目，Phase 3 稳定后可按目录拆为 `ditd-framework`（发布 NuGet 包）与 `ditd-coop`（`PackageReference` 引用），不使用 Git Submodule。
+当前仓库以单仓 Monorepo 呈现，`DitdMods.sln` 管理完整联机工程，`DitdFramework.sln` 仅包含可独立复用的 `DitdFramework.csproj`；`DitdFramework` 零反向依赖 `DitdCoop.*`，并随 Release 提供独立纯引擎包 `ditd-framework-v0.2.0.zip`。
 
 ```mermaid
 flowchart TB
@@ -106,6 +105,7 @@ flowchart TB
     FW --> Game
     Adapter --> Game
     Steam --> Game
+    %% 依赖铁律：FW 绝不依赖 DitdCoop.*；Protocol/Core 零 Unity/IL2CPP/MelonLoader/Steamworks 引用
 ```
 
 ### 4.2 核心工程不变量（硬边界）
@@ -146,15 +146,15 @@ flowchart TB
 
 ## 5. 关键 Harmony Hook 清单与 IL2CPP 避坑指南
 
-### 5.1 核心 Hook 清单（42 个挂载点）
+### 5.1 核心 Hook 清单（45 个挂载点）
 
 | 模块 | 目标类与方法 | Hook 类型 | 用途 | 风险 |
 |---|---|---|---|---|
-| **存档与防污染** | `SaveDataManager.GetSaveFileName(int)` / `GetSavePath(int)` | Prefix | 联机模式重定向至 `SaveData_COOP_slot{n}.bytes` | 低 |
-| **成就与榜单屏蔽** | `AchievementTracker.AddCompleteTitle`、`SteamLeaderboard` / `SteamStats` 上传入口 | Prefix | 联机态阻断写入原版成就、Steam 统计与排行榜（合规红线） | 低 |
-| **解锁托管** | `Unlockables.ForceMode`（静态属性读写） | 运行时切换 | 联机设为 `ForceAllUnlockedAndSeen`，退出恢复 `Default` | 低 |
+| **存档与防污染** | `SaveDataManager.GetSaveFileName(int)` / `GetSavePath(int)` / `get_SavePath` / `get_GetSavedDataFilePath` | Postfix | 联机模式重定向至 `SaveData_COOP_slot{n}.bytes`，活动槽位首次只读继承原版存档 | 低 |
+| **成就与榜单合规** | `AchievementTracker.AddCompleteTitle`、`LeaderBoardData.UploadUserLeaderboardData` / `IntSteamStat.TrySetStatValue` | Prefix | 联机成就默认拦截（F9 可选允许），Steam 排行榜与统计始终强制拦截（合规红线） | 低 |
+| **解锁与存档继承** | `Unlockables.ForceMode`（静态属性读写）+ 存档路径 Postfix | 运行时切换 | 默认保持 `Default` 消除 Debug 水印；隔离档缺失时只读拷贝原版存档 | 低 |
 | **开局与种子** | `GameManager.StartRun`、`SeedSystem.InitSeed` / `StartRun` | Prefix/Postfix | 注入统一随机 `sessionSeed`，跳过联机教程 | 低（PoC 已验） |
-| **地图与节点** | `Map.ClickOnMapTile` / `Map.LandOnTile` / `Map.FinishTileAction` / `Map.FinishArea`、`BattleSystem.EndRewardSelection`、`GameManager.FinishShop/FinishEvent/FinishLoot`、`GameManager.OnEnterRunMap/OnEnterMapAreaFinish/OnEnterGameWin/OnEnterGameOver` | Prefix/Postfix | Host 领队选路、节点离场屏障、区域切换与通关/团灭结算广播（Phase 3 新增 12 个挂载点，总计 41 个） | 中 |
+| **地图与节点** | `Map.ClickOnMapTile` / `Map.LandOnTile` / `Map.FinishTileAction` / `Map.FinishArea`、`BattleSystem.EndRewardSelection`、`GameManager.FinishShop/FinishEvent/FinishLoot`、`GameManager.OnEnterRunMap/OnEnterMapAreaFinish/OnEnterGameWin/OnEnterGameOver` | Prefix/Postfix | Host 领队选路、节点离场屏障、区域切换与通关/团灭结算广播（Phase 3 新增 12 个挂载点，总计 45 个） | 中 |
 | **敌人 `N*n+1` 缩放** | `BattleInfo.SpawnEnemy` / `SpawnSummonEnemy` | Postfix | 统一改写 `enemy.activeEntity` 的 `MaxHealth` / `CurrentHealth` 并 `ForceHealthRefresh()` | 中 |
 | **对敌伤害与状态** | `Enemy._Damage(Hit, ...)`、`Entity.ChangeBlockValue`、`Entity.AddModifier` / `RemoveModifier`、`Enemy.Death` | Prefix/Postfix | 非 `ApplyingRemote` 时捕获对敌效果发往 Host；防客户端误触发本地终结/死亡连锁 | **高（协程）** |
 | **回合与受击顺序** | `FinishTurnUI.OnClickFinishTurnButton`、`BattleSystem.ChangeState(TurnState)` | Prefix | 拦截 `SelectDice` Ready 屏障、`EnemyPhase*` 顺序放行、`EndTurn -> StartTurn` 强对齐屏障 | **高** |
@@ -173,22 +173,27 @@ flowchart TB
 
 ---
 
-## 6. Mod 引擎（`DitdFramework`）开放边界与轻量设计
+## 6. Mod 引擎（`DitdFramework` v0.2.0）开放边界与轻量设计
 
-坚持“**开放游戏 Mod 所需绝大部分接口 + 保持单 DLL 轻量**”两大理念：
+坚持“**开放游戏 Mod 所需绝大部分接口 + 保持单 DLL 轻量 + 零反向依赖 DitdCoop**”三大理念：
 
 ### 6.1 开放给生态/其他 Mod 的核心接口
 
-1. **`DitdFramework.Lifecycle`（生命周期与事件总线）**：强类型 C# 事件覆盖 `GameBoot` / `RunStart` / `RunLoad` / `RunEnd` / `MapMove` / `TileEnter` / `TileFinish` / `BattleStart` / `TurnStateChanged` / `EnemySpawned` / `EntityDamaged` / `EntityDied` / `DicePlaced` / `DiceRemoved` / `RewardOpen` / `ShopOpen`；
-2. **`DitdFramework.Patching`（安全 Patch 托管）**：`SafePatchRegistry` 统一记录与诊断 Patch 成功率，提供版本校验 `GameVersionGuard`；
-3. **`DitdFramework.GameApi`（安全游戏读写层）**：封装易踩坑的 IL2CPP 访问（安全读写棋盘槽位、安全放/删临时骰子、安全修改 `ActiveEntity` 血量/格挡/Modifier、安全查询 `GameData` 中的骰子/圣物/药水/敌人元数据、安全 RNG 上下文读取）；
-4. **`DitdFramework.Profiles`（隔离与合规层）**：多存档 Profile 重定向、解锁模式托管（`Unlockables.ForceMode`）、一键屏蔽成就与 Steam 排行榜上报；
-5. **`DitdFramework.Threading & Diagnostics`**：`MainThreadDispatcher`、结构化日志、可开关的 `DevBridge` TCP 自动化控制桥。
+1. **`SafePatchRegistry`（安全 Patch 托管）**：统一封装 Harmony 注册、成功/失败计数与失败列表，配合 `GameVersionGuard` 做版本自检；
+2. **`GameEventHub`（事件总线）**：32 个强类型事件覆盖 `RunStarted` / `BattleStateChanging` / `BattleStateChanged` / `EnemiesSpawned` / `EnemySpawned` / `EnemyDamaging` / `EnemyDying` / `FinishTurnClicking` / `EnemyBlockChanged` / `EnemyModifierAdded` / `EnemyModifierRemoved` / `PlayerDeathCompleting` / `PlayerDamaging` / `BattleLoseEntering` / `BoardSlotClicking` / `BoardDiceSelecting` / `BoardSlotCanPlaceChecking` / `BoardDicePlacing` / `MapTileClicking` / `MapTileClicked` / `MapTileLanded` / `MapAreaFinishing` / `BattleRewardFinishing` / `ShopFinishing` / `EventFinishing` / `LootFinishing` / `TileActionFinishing` / `GameStateEntered` / `PotionClicking` / `BoardDiceReturningToHand` / `ActiveDiceReturningToHand` / `DiceEnergyReturning`（配套 45 个 Harmony 挂载点）；
+3. **`SafeGameApi`（IL2CPP 安全封装）**：安全读写敌人血量/格挡/Modifier、玩家血量/能量、手牌与棋盘通用快照（`BoardSlotSnapshot` / `HandDiceSnapshot`）、地图进度、运行进度、语言与场景查询；
+4. **`MainThreadDispatcher`**：后台线程回调通过 `Enqueue` 入队，主线程每帧 `Pump` 消费，防止 Unity 非主线程崩溃；
+5. **`SeedOverrideService`**：强制锁定 `SeedSystem` 种子（拒绝 999 固定首局种子）；
+6. **`ProfileAndComplianceService`**：多存档 Profile 重定向、首次只读继承原版存档、解锁模式托管、成就可选与排行榜/统计强制拦截、合规探针；
+7. **`CommandBridgeRegistry`**：全局命令桥注册表，测试桥/DevBridge 可透传各 Mod 控制指令而不产生编译耦合。
+
+开发者最小示例与独立引用方式见 `docs/FRAMEWORK_GUIDE.md`。
 
 ### 6.2 刻意保持轻量的底线（不做重型负担）
 
 - 不重写 MelonLoader 加载器与依赖解析；
-- 首版不做外部 Unity AssetBundle / 新 ScriptableObject 美术资产编译管线（如未来确需新增全新贴图/圣物内容，可作为独立可选扩展包 `DitdFramework.Content` 按需挂载，不拖累核心底座）。
+- 不引入 Unity AssetBundle / 新 ScriptableObject 美术资产编译管线；
+- `DitdFramework` 零引用 `DitdCoop.Protocol`/`DitdCoop.Core`，可单独以 `DitdFramework.sln` 构建与发布 `ditd-framework-v0.2.0.zip`。
 
 ---
 
@@ -197,7 +202,7 @@ flowchart TB
 | 层级 | 运行环境 | 耗时 | 核心覆盖 |
 |---|---|---|---|
 | **L1 纯逻辑单测 + 双端内存仿真** | 本机 `dotnet test`（无游戏进程） | < 3 秒 | 协议编解码、版本拒连、`EnemyLedger`（`N*n+1`、并发击杀、溢出顺延、Modifier）、受击顺序状态机、互塞骰子踢除退还逻辑、免费 1 HP 复活与 1:1 匀血边界（防扣死存活者）、`Transport.Lan` 回环 |
-| **L2 单实例 Proton 冒烟** | 单 `.local/prefix` + `DevBridge` | ~30 秒 | MelonLoader 加载、41 个 Patch 全绿、存档不写原档、`ForceAllUnlockedAndSeen` 解锁 4 角色、非 999 统一 Seed、屏蔽排行榜生效 |
+| **L2 单实例 Proton 冒烟** | 单 `.local/prefix` + `DevBridge` | ~30 秒 | MelonLoader 加载、45 个 Patch 全绿、隔离存档首次只读继承原版且原档零变动、非 999 统一 Seed、排行榜/统计始终拦截 |
 | **L3 双实例 Proton 联机 E2E** | `.local/prefix-host` + `.local/prefix-client`，端口 `17890`/`17891` | ~60-180 秒 | 全自动脚本驱动：双开 -> 建房/加入 -> 首战 Fly 血量 `17` -> 互塞骰子与踢除退还 -> 放骰伤害实时同步 -> 受击顺序结算 -> 击杀 -> 一方倒地后验证 1 HP 免费复活与匀血 -> 各自选奖励 -> 地图同步走下一步；Phase 3 的 `e2e_phase3_runloop.py` 进一步覆盖混搭 4 角色大厅、Host 领队选路、Shop/Event/Treasure/Elite/Boss 节点离场屏障、多波精英战、Area 1 -> Area 2 区域切换与 vanilla 存档零污染 |
 
 ---
@@ -212,7 +217,7 @@ flowchart TB
 | **Phase 2.5：核心合作特色玩法包（已落地）** | **玩家间互塞骰子**（`PlaceDiceContext.System` 落盘、`HighlightAsGroup` 视觉区分、接收方最高优先级点击/覆盖剔除并退还发送方手牌与能量、回合末销毁不污染卡组）+ **对队友使用药水**（`SupportPotionUse/Ack/Reject` 回执、F8 面板 Teammate Support 区、粘性存档隔离与合规拦截探针） | ~1,800 C# + ~600 测试 | 中 | L3 双开自动化 `scripts/e2e_phase25_support.py` 验证：29 Patch 全绿与合规拦截、Host 塞 Attack/Boost 到 Client 棋盘生效连锁、Client 退回退还 Host 手牌与能量并取消 Ready、跨玩家 Block/Energy 药水生效、停联机后粘性隔离不污染原版存档 |
 | **Phase 3：完整 Run 闭环 -> LAN MVP 交付（已落地）** | 同 Seed 地图与 Host 领队选路；奖励/商店/事件/强化/休息节点独立操作 + 离场屏障；区域切换与通关/团灭结算；全 4 角色大厅与清晰可读 IMGUI 队友 HUD；`F9` 热键迁移与 720p 自适应；LAN MVP 打包脚本与文档（协议 `0.3.0`，Hook 41 个） | ~3,200 C# + ~1,000 测试 | 中 | 双人通过 LAN / ZeroTier 完整打通一整张 Area（含商店、事件、精英、Boss）并同步进入 Area 2，零污染原版存档；`scripts/e2e_phase3_runloop.py` 与 `scripts/package-lan-mvp.sh` 全绿 |
 | **Phase 4：正式分发版（已落地，协议 0.4.0）** | `DitdCoop.Transport.Steam`（`SteamMatchmaking` + `SteamNetworkingMessages` + 好友邀请）；战斗内断线重连（`SaveActiveRun` + `BattleRejoinSnapshot`）；原生风格 Canvas/TMP HUD 与战场并排替身/附着交互；`BackToLobby` 场景复位；Vanilla/Co-op 一键切换脚本 | ~2,000 C# + ~400 测试 | 中高 | 协议 0.4.0；`SteamP2PTransportCore` 与 Fake 后端全流程 L1 仿真；战斗中强退 Client 自动重连恢复并继续结算；五套双开 E2E 全绿；Clean-Room `ditd-coop-v0.4.0.zip` 打包通过 |
-| **Phase 5（远期扩展）** | 拆分为独立 `ditd-framework`（NuGet）与 `ditd-coop` 双仓；基于 `IEnemyTargetPolicy` 实现**动态怪物 AI 选目标 + 意图更新博弈模式**；扩展 3~4 人联机测试 | 视需求 | 中 | 独立发包与扩展模式可切换 |
+| **Phase 5.0（已落地，v0.5.0 / DitdFramework v0.2.0）** | 拖放松手赠骰、首次只读继承原版存档与默认消除 Debug 水印、联机成就可选/排行榜始终拦截、解除 `DitdFramework` 对 `DitdCoop.Protocol` 反向依赖、`DitdFramework.sln` 与独立引擎包、Clean-Room 扫描脚本与 GitHub Actions CI | 已完成 | 中 | 0 Warning 构建、267+ L1 全绿、双开 E2E 与 3 张 720p 实拍通过、双 Clean-Room ZIP 发布 |
 
 **总规模汇总**：
 - **Phase 0 ~ Phase 3（含互塞骰子/药水/匀血的完整 LAN MVP）**：约 **8,000 行 C# + 3,000 行测试与脚本**（AI 协作约 **9 ~ 15 个聚焦会话**）；
@@ -237,18 +242,6 @@ flowchart TB
 
 ---
 
-## 10. 研发执行模式定稿（总调度 + 编码代理 + 独立只读审查）
+## 10. 研发与质量保障流程
 
-研发流程采用总调度拆解任务、编码代理按任务卡实现、独立只读审查代理复核 diff 的模式；具体本机代理配置与个人路径不写入仓库文档。
-
-### 10.1 明确分工流水线（不切 agy 内部 Orchestrator）
-
-1. **Neon (High)（总架构师 + 总调度 + IL2CPP 排坑兜底）**：
-   - 维护架构契约、接口定义与全局状态不变量；
-   - 查证 `Assembly-CSharp.dll` 精确方法签名，避免让编码模型盲猜 IL2CPP 类型；
-   - 将每个 Phase 拆成边界清晰、单文件/单模块粒度的任务卡派给 `pi`；
-   - 审核每次改动 diff，负责处理 `pi` 卡壳时的 IL2CPP 协程拦截、防重入与双开 Proton 真机排错；
-   - 把控每个 Milestone 的 git commit 与双开 E2E 终验。
-2. **外部 `pi`（`ollama-cloud / deepseek-v4.1-flash:1214`，主力编码与测试执行）**：
-   - 承担 **80%~90% 的代码编写与自测迭代**：工程骨架、`DitdFramework` 常规模块、`Protocol`、`Core`（含 `EnemyLedger`、受击顺序、互塞骰子状态机、复活匀血规则）、`Transport.Lan`、全部 L1 单元测试与内存双端仿真、IMGUI 联机界面、双开自动化脚本，以及按精确签名编写的 `GameAdapter` 初稿；
-   - 每次任务卡内附明确验收命令（`dotnet build` / `dotnet test`），要求 `pi` 自测全绿后交卷，极大节省 agy / Neon 额度。
+仓库遵循“先核对 IL2CPP 程序集签名 -> 实现功能 -> 离线 L1 单测 -> 双开 Proton E2E -> 独立只读代码审查 -> Clean-Room 打包”的质量流程；所有代码编辑与验证均在隔离的本地副本与 `.local/` 环境中进行，不修改原版游戏目录。提交前必须保证 `dotnet build DitdMods.sln -c Release` 与 `dotnet build DitdFramework.sln -c Release` 均为 0 Warning / 0 Error，L1 单测全过，且 `scripts/check-clean-room.sh` 通过。

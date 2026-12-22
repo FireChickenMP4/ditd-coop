@@ -2000,8 +2000,10 @@ public sealed class CoopBattleAdapter : System.IDisposable
                 {
                     try
                     {
-                        boardSlots = SafeGameApi.ReadBoardSnapshot(bs, BuildGiftedSlotOwners());
-                        handDice = SafeGameApi.ReadHandSnapshot(bs);
+                        List<BoardSlotSnapshot> boardFrames = SafeGameApi.ReadBoardSnapshot(bs, BuildGiftedSlotOwners());
+                        List<HandDiceSnapshot> handFrames = SafeGameApi.ReadHandSnapshot(bs);
+                        boardSlots = MapBoardSnapshots(boardFrames);
+                        handDice = MapHandSnapshots(handFrames);
                         SafeGameApi.ReadBoardVisualInfo(out boardVisualName, out boardViewportW, out boardViewportH);
                         string sig = BuildBoardSnapshotSignature(boardSlots, handDice, energy, boardVisualName);
                         _lastBoardSnapshotHash = sig;
@@ -2056,6 +2058,36 @@ public sealed class CoopBattleAdapter : System.IDisposable
                 map[slotPtr] = entry.FromPlayerId;
         }
         return map;
+    }
+
+    private static List<BoardSlotSyncDto> MapBoardSnapshots(List<BoardSlotSnapshot>? source)
+    {
+        var result = new List<BoardSlotSyncDto>();
+        if (source == null) return result;
+        foreach (BoardSlotSnapshot s in source)
+        {
+            if (s == null) continue;
+            result.Add(new BoardSlotSyncDto(
+                s.X, s.Y, s.Active, s.Locked, s.Occupied, s.CompressedDice, s.DiceType,
+                s.FaceIndex, s.FaceValue, s.EffectiveValue,
+                s.Properties != null ? new List<string>(s.Properties) : null,
+                s.FromPlayerId, s.VisualX, s.VisualY, s.HasVisualPos, s.VisualWidth, s.VisualHeight));
+        }
+        return result;
+    }
+
+    private static List<HandDiceSyncDto> MapHandSnapshots(List<HandDiceSnapshot>? source)
+    {
+        var result = new List<HandDiceSyncDto>();
+        if (source == null) return result;
+        foreach (HandDiceSnapshot h in source)
+        {
+            if (h == null) continue;
+            result.Add(new HandDiceSyncDto(
+                h.HandIndex, h.CompressedDice, h.DiceType, h.FaceIndex, h.FaceValue, h.EnergyCost,
+                h.Properties != null ? new List<string>(h.Properties) : null));
+        }
+        return result;
     }
 
     private static string BuildBoardSnapshotSignature(List<BoardSlotSyncDto>? slots, List<HandDiceSyncDto>? hand, int energy, string? boardVisualName = null)
@@ -2115,8 +2147,10 @@ public sealed class CoopBattleAdapter : System.IDisposable
         {
             BattleSystem? bs = SafeGameApi.FindBattleSystem();
             if (bs == null) return;
-            List<BoardSlotSyncDto> slots = SafeGameApi.ReadBoardSnapshot(bs, BuildGiftedSlotOwners());
-            List<HandDiceSyncDto> hand = SafeGameApi.ReadHandSnapshot(bs);
+            List<BoardSlotSnapshot> boardFrames = SafeGameApi.ReadBoardSnapshot(bs, BuildGiftedSlotOwners());
+            List<HandDiceSnapshot> handFrames = SafeGameApi.ReadHandSnapshot(bs);
+            List<BoardSlotSyncDto> slots = MapBoardSnapshots(boardFrames);
+            List<HandDiceSyncDto> hand = MapHandSnapshots(handFrames);
             SafeGameApi.ReadBoardVisualInfo(out string boardVisualName, out _, out _);
             int energy = 0;
             try { DiceManager? dm = DiceManager.Instance; if (dm != null) energy = dm.currentEnergy; } catch { }

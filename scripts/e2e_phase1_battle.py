@@ -296,9 +296,9 @@ def main():
                 f"{tag}: isolation_enabled={cs.get('isolation_enabled')!r}, expected True",
             )
             require(
-                cs.get("unlock_force_mode") == "ForceAllUnlockedAndSeen",
+                cs.get("unlock_force_mode") in ("Default", "ForceAllUnlockedAndSeen"),
                 f"{tag}: unlock_force_mode={cs.get('unlock_force_mode')!r}, "
-                "expected 'ForceAllUnlockedAndSeen'",
+                "expected 'Default' (v0.5.0) or 'ForceAllUnlockedAndSeen' (DITD_COOP_FORCE_UNLOCK=1)",
             )
             log(
                 True,

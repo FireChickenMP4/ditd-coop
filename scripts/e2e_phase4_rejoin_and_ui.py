@@ -13,6 +13,7 @@ Stages:
 import argparse
 import hashlib
 import json
+import re
 import pathlib
 import subprocess
 import sys
@@ -86,6 +87,10 @@ def snapshot_coop_saves(prefix):
                 st = p.stat()
                 files[p.name] = {"sha": sha256_file(p), "size": st.st_size, "mtime_ns": st.st_mtime_ns}
     return files
+
+
+def coop_prefs_path():
+    return ROOT / ".local" / "game" / "UserData" / "MelonPreferences.cfg"
 
 
 def tail_log(tag, lines=30):
@@ -309,9 +314,102 @@ def main():
         log(True, "Stage 2: mixed-character lobby, native HUD and avatar slot swap")
         require(cmd_json(f"coop_host {args.coop_port}", port=ports["host"]).get("ok") is True, "coop_host failed")
         require(cmd_json(f"coop_join 127.0.0.1 {args.coop_port}", port=ports["client"]).get("ok") is True, "coop_join failed")
-        wait_both("lobby connected", "coop_status",
+        lobby_connected = wait_both("lobby connected", "coop_status",
                   lambda d: all(d[t].get("state") == "Lobby" and d[t].get("remote_connected") is True for t in ports),
                   stage_budget(LOBBY_TIMEOUT))
+
+        # 2.0 首次进入联机：自动只读拷贝原版存档继承进度、默认无全解锁水印、合规默认拦截
+        for tag in ports:
+            cs = lobby_connected[tag]
+            require(cs.get("seeded_from_vanilla") is True,
+                    f"{tag}: first co-op entry must seed isolated save from vanilla: {cs}")
+            require(bool(cs.get("seeded_source_path")) and bool(cs.get("seeded_target_path")),
+                    f"{tag}: seed source/target path missing: {cs.get('seeded_source_path')} / {cs.get('seeded_target_path')}")
+            require(cs.get("isolation_enabled") is True, f"{tag}: isolation should be enabled: {cs}")
+            require(cs.get("force_all_unlocked") is False,
+                    f"{tag}: ForceAllUnlocked must default false (no debug watermark): {cs}")
+            require(cs.get("unlock_force_mode") == "Default",
+                    f"{tag}: unlock_force_mode should default Default: {cs.get('unlock_force_mode')}")
+            require(cs.get("allow_achievements_in_coop") is False and cs.get("block_achievements") is True,
+                    f"{tag}: co-op achievements must default blocked: {cs}")
+            require(cs.get("block_leaderboards_and_stats") is True,
+                    f"{tag}: leaderboards/stats must always be blocked in isolation: {cs}")
+            coop_files = snapshot_coop_saves(ROOT / ".local" / f"prefix-{tag}")
+            require(set(coop_files.keys()) == {"SaveData_COOP_slot1.bytes"},
+                    f"{tag}: expected only active slot1 seeded save, got {sorted(coop_files.keys())}")
+            save_dir = ROOT / ".local" / f"prefix-{tag}" / SAVE_REL
+            tmp_leftovers = [p.name for p in save_dir.glob("*.seed.tmp")] if save_dir.is_dir() else []
+            require(not tmp_leftovers, f"{tag}: seed temp files left behind: {tmp_leftovers}")
+            seeded_hashes = {info["sha"] for info in coop_files.values()}
+            vanilla_hashes = set(vanilla_before[tag].values())
+            require(bool(seeded_hashes & vanilla_hashes),
+                    f"{tag}: seeded COOP file does not match any vanilla save hash: coop={seeded_hashes} vanilla={vanilla_hashes}")
+            require(snapshot_vanilla_saves(ROOT / ".local" / f"prefix-{tag}") == vanilla_before[tag],
+                    f"{tag}: vanilla save changed immediately after seeding")
+            log(True, f"{tag}: seeded isolated save from vanilla (read-only, vanilla SHA unchanged) "
+                      f"force_mode=Default allow_achievements=false")
+
+        # 2.0b 合规开关拆分：默认成就/排行榜/统计均拦截；允许成就后排行榜与统计仍拦截且不写真实成就
+        probe_default = cmd_json("coop_test_compliance", port=ports["host"])
+        require(probe_default.get("ok") is True, f"default compliance probe failed: {probe_default}")
+        require(int(probe_default.get("achievements_delta", 0)) == 1
+                and int(probe_default.get("leaderboards_delta", 0)) == 1
+                and int(probe_default.get("stats_delta", 0)) == 1,
+                f"default compliance probe should block all three: {probe_default}")
+        counts_before_allow = probe_default.get("counts") or {}
+        allow_on = cmd_json("coop_set_allow_achievements on", port=ports["host"])
+        require(allow_on.get("ok") is True
+                and allow_on.get("allow_achievements_in_coop") is True
+                and allow_on.get("block_achievements") is False
+                and allow_on.get("block_leaderboards_and_stats") is True,
+                f"coop_set_allow_achievements on failed: {allow_on}")
+        prefs_after_allow = coop_prefs_path().read_text(encoding="utf-8", errors="replace") if coop_prefs_path().exists() else ""
+        require(re.search(r"AllowCoopAchievements\s*=\s*true", prefs_after_allow, re.IGNORECASE) is not None,
+                f"AllowCoopAchievements=true not persisted to MelonPreferences: {prefs_after_allow[:400]}")
+        comp_status = cmd_json("coop_compliance_status", port=ports["host"])
+        require(comp_status.get("ok") is True
+                and comp_status.get("allow_achievements_in_coop") is True
+                and comp_status.get("block_achievements") is False
+                and comp_status.get("block_leaderboards_and_stats") is True,
+                f"compliance_status mismatch after allow: {comp_status}")
+        legacy_status = cmd_json("compliance_status", port=ports["host"])
+        require(legacy_status.get("ok") is True and legacy_status.get("block_leaderboards_and_stats") is True,
+                f"legacy compliance_status command failed: {legacy_status}")
+        probe_allow = cmd_json("coop_test_compliance", port=ports["host"])
+        require(probe_allow.get("ok") is True, f"allow-achievements compliance probe failed: {probe_allow}")
+        require(int(probe_allow.get("achievements_delta", 0)) == 0,
+                f"allow-achievements probe must skip real achievement write: {probe_allow}")
+        require(int(probe_allow.get("leaderboards_delta", 0)) == 1 and int(probe_allow.get("stats_delta", 0)) == 1,
+                f"leaderboards/stats must remain blocked when achievements allowed: {probe_allow}")
+        require(int((probe_allow.get("counts") or {}).get("achievements", -1))
+                == int(counts_before_allow.get("achievements", -2)),
+                f"achievement blocked count changed while allowed: {counts_before_allow} -> {probe_allow.get('counts')}")
+        allow_off = cmd_json("coop_set_allow_achievements off", port=ports["host"])
+        require(allow_off.get("ok") is True
+                and allow_off.get("allow_achievements_in_coop") is False
+                and allow_off.get("block_achievements") is True
+                and allow_off.get("block_leaderboards_and_stats") is True,
+                f"coop_set_allow_achievements off failed: {allow_off}")
+        prefs_after_off = coop_prefs_path().read_text(encoding="utf-8", errors="replace") if coop_prefs_path().exists() else ""
+        require(re.search(r"AllowCoopAchievements\s*=\s*false", prefs_after_off, re.IGNORECASE) is not None,
+                f"AllowCoopAchievements=false not persisted: {prefs_after_off[:400]}")
+        # 调试全解锁开关默认关闭且可持久化切换，切换后需恢复 Off 保持默认无水印
+        unlock_on = cmd_json("coop_set_force_unlock on", port=ports["host"])
+        require(unlock_on.get("ok") is True
+                and unlock_on.get("force_all_unlocked") is True
+                and unlock_on.get("unlock_force_mode") == "ForceAllUnlockedAndSeen",
+                f"coop_set_force_unlock on failed: {unlock_on}")
+        prefs_unlock_on = coop_prefs_path().read_text(encoding="utf-8", errors="replace") if coop_prefs_path().exists() else ""
+        require(re.search(r"ForceAllUnlockedDebug\s*=\s*true", prefs_unlock_on, re.IGNORECASE) is not None,
+                f"ForceAllUnlockedDebug=true not persisted: {prefs_unlock_on[:400]}")
+        unlock_off = cmd_json("coop_set_force_unlock off", port=ports["host"])
+        require(unlock_off.get("ok") is True
+                and unlock_off.get("force_all_unlocked") is False
+                and unlock_off.get("unlock_force_mode") == "Default",
+                f"coop_set_force_unlock off failed: {unlock_off}")
+        log(True, "compliance split verified: default blocks a/l/s; allow skips achievement probe while "
+                  "leaderboards/stats stay blocked; prefs persisted; unlock toggle default Off and persisted")
+
         require(cmd_json("coop_select_char Cinder", port=ports["host"]).get("ok") is True, "host select Cinder failed")
         require(cmd_json("coop_select_char Lisver", port=ports["client"]).get("ok") is True, "client select Lisver failed")
         wait_both("mixed characters in lobby", "coop_status",
@@ -556,6 +654,83 @@ def main():
         require(int((refunded["client"].get("gift_lifecycle") or {}).get("returned_out_of_board", 0)) >= 1,
                 f"client returned_out_of_board counter not incremented: {refunded['client'].get('gift_lifecycle')}")
         log(True, f"gift A returned out-of-board: no client hand/energy leak, host hand+energy refunded")
+
+        # 3.2b Drag-release gift path: both board viewer slot and native HUD hotzone
+        def drag_release_gift(flow_name):
+            pick, hand_idx, _ = pick_host_hand_die(prefer_attack=False)
+            sel = cmd_json(f"coop_select_hand_dice {hand_idx}", port=ports["host"])
+            require(sel.get("ok") is True, f"drag {flow_name}: select hand die failed: {sel}")
+            wait_one("host", f"drag {flow_name} highlight active", "coop_ui_status",
+                     lambda u: u.get("gift_highlight") is True and int(u.get("selected_gift_hand_index", -1)) >= 0,
+                     stage_budget(SYNC_TIMEOUT))
+            sent_before = {g.get("gift_id") for g in (cmd_json("coop_status", port=ports["host"]).get("sent_gifts") or [])}
+            if flow_name == "board_viewer":
+                viewer_open = cmd_json("coop_toggle_teammate_board on", port=ports["host"])
+                require(viewer_open.get("teammate_board_open") is True, f"open viewer failed: {viewer_open}")
+                ui = wait_one("host", "viewer slot hits ready", "coop_ui_status",
+                              lambda u: u.get("teammate_board_open") is True
+                              and len(u.get("teammate_board_slot_hits") or []) >= 1,
+                              stage_budget(SYNC_TIMEOUT))
+                hits = [h for h in (ui.get("teammate_board_slot_hits") or []) if int(h.get("player_id", 0)) == 2]
+                require(len(hits) >= 1, f"drag board_viewer: no client slot hit rects: {ui.get('teammate_board_slot_hits')}")
+                hit = hits[0]
+                rel = cmd_json(f"coop_test_ui_drag_release {hit['screen_x']} {hit['screen_y']}", port=ports["host"])
+                require(rel.get("ok") is True and rel.get("flow") == "board_viewer"
+                        and int(rel.get("to_player_id", 0)) == 2
+                        and int(rel.get("slot_x", -99)) == int(hit.get("slot_x"))
+                        and int(rel.get("slot_y", -99)) == int(hit.get("slot_y")),
+                        f"drag board_viewer release failed: {rel} hit={hit}")
+                # 短窗内同手牌/同目标/同槽位二次触发必须被去重门静默抑制，绝不连送两颗骰子
+                dup = cmd_json(f"coop_test_ui_drag_release {hit['screen_x']} {hit['screen_y']} {rel['hand_index']}",
+                               port=ports["host"])
+                require(dup.get("ok") is False and dup.get("message") == "duplicate_suppressed",
+                        f"drag board_viewer duplicate trigger not suppressed: {dup}")
+                expected_slot = (int(hit.get("slot_x")), int(hit.get("slot_y")))
+                cmd_json("coop_toggle_teammate_board off", port=ports["host"])
+            else:
+                viewer = cmd_json("coop_toggle_teammate_board", port=ports["host"])
+                if viewer.get("teammate_board_open") is True:
+                    cmd_json("coop_toggle_teammate_board off", port=ports["host"])
+                ui = wait_one("host", "gift hotzone ready", "coop_ui_status",
+                              lambda u: u.get("teammate_board_open") is False
+                              and any(int(h.get("player_id", 0)) == 2 and h.get("active") is True
+                                      for h in (u.get("gift_hotzones") or [])),
+                              stage_budget(SYNC_TIMEOUT))
+                zones = [h for h in (ui.get("gift_hotzones") or []) if int(h.get("player_id", 0)) == 2]
+                require(len(zones) >= 1, f"drag native_hud: no hotzone for P2: {ui.get('gift_hotzones')}")
+                zone = zones[0]
+                rel = cmd_json(f"coop_test_ui_drag_release {zone['screen_x']} {zone['screen_y']}", port=ports["host"])
+                require(rel.get("ok") is True and rel.get("flow") == "native_hud"
+                        and int(rel.get("to_player_id", 0)) == 2,
+                        f"drag native_hud release failed: {rel} zone={zone}")
+                expected_slot = None
+
+            placed = wait_both(f"drag {flow_name} gift placed on client board", "coop_status",
+                               lambda d: any(g.get("gift_id") not in sent_before and g.get("status") == "Placed"
+                                             for g in (d["host"].get("sent_gifts") or []))
+                               and any(g.get("gift_id") not in sent_before
+                                       for g in (d["client"].get("received_gifts") or [])),
+                               stage_budget(SYNC_TIMEOUT))
+            new_gifts = [g for g in (placed["host"].get("sent_gifts") or []) if g.get("gift_id") not in sent_before]
+            require(len(new_gifts) == 1, f"drag {flow_name}: expected exactly 1 new gift, got {new_gifts}")
+            new_id = new_gifts[0].get("gift_id")
+            client_gift = next(g for g in (placed["client"].get("received_gifts") or []) if g.get("gift_id") == new_id)
+            if expected_slot is not None:
+                require(int(client_gift.get("slot_x", -9)) == expected_slot[0]
+                        and int(client_gift.get("slot_y", -9)) == expected_slot[1],
+                        f"drag board_viewer placed into wrong slot: {client_gift} expected={expected_slot}")
+            # Return out-of-board to keep later played-gift accounting deterministic
+            ret = cmd_json(f"coop_test_gift_return {new_id} hand", port=ports["client"])
+            require(ret.get("ok") is True, f"drag {flow_name}: return gift failed: {ret}")
+            wait_both(f"drag {flow_name} gift refunded after return", "coop_status",
+                      lambda d: not any(g.get("gift_id") == new_id for g in (d["client"].get("received_gifts") or []))
+                      and any(g.get("gift_id") == new_id and g.get("status") == "Rejected" and g.get("refunded") is True
+                              for g in (d["host"].get("sent_gifts") or [])),
+                      stage_budget(SYNC_TIMEOUT))
+            log(True, f"drag-release gift verified via {flow_name}: {new_id} slot={expected_slot} -> refunded on return")
+
+        drag_release_gift("board_viewer")
+        drag_release_gift("native_hud")
 
         # 3.2 Gift B -> leave on client board until turn end (played ownership test)
         pick_b, hand_index_b, _ = pick_host_hand_die(prefer_attack=False)

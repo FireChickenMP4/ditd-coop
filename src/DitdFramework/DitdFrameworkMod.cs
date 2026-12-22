@@ -2,7 +2,7 @@ using System;
 using HarmonyLib;
 using MelonLoader;
 
-[assembly: MelonInfo(typeof(DitdFramework.DitdFrameworkMod), "DITD Framework", "0.1.0", "DITD Mod Contributors")]
+[assembly: MelonInfo(typeof(DitdFramework.DitdFrameworkMod), "DITD Framework", "0.2.0", "DITD Mod Contributors")]
 [assembly: MelonGame("ATICO", "Die in the Dungeon")]
 [assembly: MelonPriority(-100)]
 
@@ -50,8 +50,9 @@ public class DitdFrameworkMod : MelonMod
         {
             if (string.Equals(Environment.GetEnvironmentVariable("DITD_COOP_ISOLATION"), "1", StringComparison.Ordinal))
             {
-                ProfileAndComplianceService.EnableProfileIsolation("COOP", forceAllUnlocked: true, blockAchievementsAndLeaderboards: true);
-                LoggerInstance.Msg("DITD_COOP_ISOLATION=1 detected: profile isolation enabled");
+                bool forceUnlock = string.Equals(Environment.GetEnvironmentVariable("DITD_COOP_FORCE_UNLOCK"), "1", StringComparison.Ordinal);
+                ProfileAndComplianceService.EnableProfileIsolation("COOP", forceAllUnlocked: forceUnlock, allowAchievements: false);
+                LoggerInstance.Msg($"DITD_COOP_ISOLATION=1 detected: profile isolation enabled forceAllUnlocked={forceUnlock}");
             }
         }
         catch (Exception ex)
