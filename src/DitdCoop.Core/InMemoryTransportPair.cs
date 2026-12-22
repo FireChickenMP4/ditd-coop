@@ -22,6 +22,21 @@ public sealed class InMemoryTransportPair
 
     public InMemoryTransport HostEnd { get; }
     public InMemoryTransport ClientEnd { get; }
+
+    /// <summary>模拟 Client 断线重连：丢弃旧客户端端点并创建可重新建连的新端点，Host 端保持不变。</summary>
+    public InMemoryTransport CreateFreshClientEnd()
+    {
+        lock (_link.Gate)
+        {
+            _link.Started[1] = false;
+            _link.Connected = false;
+            while (_link.Inbox[0].TryDequeue(out _)) { }
+            while (_link.Inbox[1].TryDequeue(out _)) { }
+            var fresh = new InMemoryTransport(_link, 1);
+            _link.Ends[1] = fresh;
+            return fresh;
+        }
+    }
 }
 
 internal sealed class InMemoryTransportLink

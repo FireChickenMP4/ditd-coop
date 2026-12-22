@@ -92,12 +92,33 @@ public sealed class CoopSession
     private volatile bool _pendingDisconnect;
     private volatile string? _pendingDisconnectReason;
 
+    // Phase 4: 断线重连状态（Host 在局内保留权威状态，Client 通过快照恢复）
+    private string _sessionToken = string.Empty;
+    private readonly HashSet<int> _disconnectedPlayers = new();
+    private bool _lastJoinWasRejoin;
+    private bool _isRejoining;
+    private int? _requestedPlayerId;
+    private string? _requestedRejoinToken;
+    private int _runCoordX;
+    private int _runCoordY;
+    private int _battlesWon;
+    private RunRejoinSnapshotMessage? _lastRejoinSnapshot;
+    private int _lastRejoinLocalHp;
+    private int _lastRejoinLocalMaxHp;
+    private int _lastRejoinLocalBlock;
+    private int _rejoinSnapshotSentForPlayerId;
+    private readonly Dictionary<int, int> _rejoinHashMismatchCounts = new();
+    private int _lastAppliedRevision;
+    private string _lastAppliedStateHash = string.Empty;
+
     public CoopSession(
         ITransport transport,
         bool isHost,
         string localPlayerName,
         string localCharacter = "Cinder",
-        int maxPlayers = 2)
+        int maxPlayers = 2,
+        string? rejoinToken = null,
+        int? requestedPlayerId = null)
     {
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
         if (maxPlayers < 2)
@@ -115,6 +136,8 @@ public sealed class CoopSession
         _maxPlayers = maxPlayers;
         // Host 固定 1 号；Client 握手分配前为默认 0
         _localPlayerId = isHost ? new PlayerId(1) : default;
+        _requestedRejoinToken = rejoinToken;
+        _requestedPlayerId = requestedPlayerId;
 
         _transport.Disconnected += OnTransportDisconnected;
     }
@@ -133,6 +156,15 @@ public sealed class CoopSession
     public string? LastError => _lastError;
     public string? PeerDisconnectedReason => _peerDisconnectedReason;
     public int MaxPlayers => _maxPlayers;
+    public IReadOnlyList<int> DisconnectedPlayerIds => _disconnectedPlayers.OrderBy(id => id).ToArray();
+    public bool HasDisconnectedPeer => _disconnectedPlayers.Count > 0 || (!IsHost && _state != CoopSessionState.Lobby && !_remoteConnected);
+    public string SessionToken => _sessionToken;
+    public bool LastJoinWasRejoin => _lastJoinWasRejoin;
+    public bool IsRejoining => _isRejoining;
+    public RunRejoinSnapshotMessage? LastRejoinSnapshot => _lastRejoinSnapshot;
+    public int LastRejoinLocalHp => _lastRejoinLocalHp;
+    public int LastRejoinLocalMaxHp => _lastRejoinLocalMaxHp;
+    public int LastRejoinLocalBlock => _lastRejoinLocalBlock;
     public IReadOnlyList<int> AttackOrder =>
         _lobbyState != null && _lobbyState.AttackOrder.Count > 0
             ? new List<int>(_lobbyState.AttackOrder)
@@ -202,6 +234,9 @@ public sealed class CoopSession
     public event Action<NodeBarrierReleaseMessage>? NodeBarrierReleased;
     public event Action<AreaTransitionMessage>? AreaTransitionReceived;
     public event Action<RunFinishedMessage>? RunFinishedReceived;
+    public event Action<string>? PeerRejoined;
+    public event Action<RunRejoinSnapshotMessage>? RunRejoinSnapshotReceived;
+    public event Action<RejoinCompleteMessage>? RejoinCompleted;
 
     public async Task StartAsync(CancellationToken ct = default)
     {
@@ -274,6 +309,21 @@ public sealed class CoopSession
         _currentAreaIndex = 0;
         _currentAreaTitle = string.Empty;
         _lastRunSummary = null;
+        _sessionToken = string.Empty;
+        _disconnectedPlayers.Clear();
+        _lastJoinWasRejoin = false;
+        _isRejoining = false;
+        _runCoordX = 0;
+        _runCoordY = 0;
+        _battlesWon = 0;
+        _lastRejoinSnapshot = null;
+        _lastRejoinLocalHp = 0;
+        _lastRejoinLocalMaxHp = 0;
+        _lastRejoinLocalBlock = 0;
+        _rejoinSnapshotSentForPlayerId = 0;
+        _rejoinHashMismatchCounts.Clear();
+        _lastAppliedRevision = 0;
+        _lastAppliedStateHash = string.Empty;
         _localPlayerId = IsHost ? new PlayerId(1) : default;
     }
 
@@ -367,6 +417,8 @@ public sealed class CoopSession
     /// <summary>Host 领队选路：在 InRun 态单调递增 MoveSeq 并广播 MapMove，Client 禁止调用。</summary>
     public void RequestMapMove(int areaIndex, int targetX, int targetY, string tileType)
     {
+        if (IsHost) { _runCoordX = targetX; _runCoordY = targetY; }
+
         if (!IsHost) throw new InvalidOperationException("only host can request map move");
         if (_state != CoopSessionState.InRun)
             throw new InvalidOperationException("map move is only allowed in run state");
@@ -492,6 +544,18 @@ public sealed class CoopSession
             throw new ArgumentException("difficulty is required", nameof(difficulty));
 
         _sessionSeed = sessionSeed;
+        // Host 局内重连 Token 在 Lobby 初始化时生成并通过 HelloAck 下发给 Client，
+        // 同一 Host 会话跨多局保持稳定，避免 Client 重启后无法证明原槽位身份。
+        if (string.IsNullOrEmpty(_sessionToken))
+            _sessionToken = Guid.NewGuid().ToString("N").Substring(0, 8);
+        _disconnectedPlayers.Clear();
+        _runCoordX = 0;
+        _runCoordY = 0;
+        _battlesWon = 0;
+        _lastRejoinSnapshot = null;
+        _rejoinHashMismatchCounts.Clear();
+        _lastAppliedRevision = 0;
+        _lastAppliedStateHash = string.Empty;
 
         List<LobbyPlayerInfo> players = _lobbyState != null
             ? new List<LobbyPlayerInfo>(_lobbyState.Players)
@@ -976,12 +1040,88 @@ public sealed class CoopSession
         SendEnvelope(MessageTypes.TeammateStatus, EnvelopeCodec.EncodePayload(status));
     }
 
+    /// <summary>Host 侧由适配层同步当前地图坐标/已胜场数，供重连快照恢复局内进度。</summary>
+    public void HostReportRunProgress(int coordX, int coordY, int battlesWon)
+    {
+        if (!IsHost) return;
+        _runCoordX = coordX;
+        _runCoordY = coordY;
+        _battlesWon = Math.Max(0, battlesWon);
+    }
+
+    /// <summary>请求切换受击顺序：Host 直接轮转，Client 发请求交由 Host 裁决并广播。</summary>
+    public bool RequestAttackOrderSwap()
+    {
+        if (_state != CoopSessionState.Lobby && _state != CoopSessionState.InRun && _state != CoopSessionState.InBattle)
+            return false;
+        if (IsHost)
+        {
+            IReadOnlyList<int> current = AttackOrder;
+            if (current.Count < 2) return false;
+            List<int> rotated = current.Skip(1).Concat(current.Take(1)).ToList();
+            SetAttackOrder(rotated);
+            return true;
+        }
+        SendEnvelope(MessageTypes.AttackOrderSwapRequest, EnvelopeCodec.EncodePayload(
+            new AttackOrderSwapRequestMessage(_localPlayerId.Value)));
+        return true;
+    }
+
+    /// <summary>Client 完成本地场景/战斗对齐后向 Host 回报，Host 据此清除掉线标记并补发权威状态。</summary>
+    public void SendRejoinComplete(int battleId, long appliedRevision, string? stateHash, bool usedLocalSave)
+    {
+        if (IsHost) return;
+        var message = new RejoinCompleteMessage(
+            _localPlayerId.Value,
+            battleId,
+            (int)Math.Min(int.MaxValue, Math.Max(0, appliedRevision)),
+            stateHash ?? string.Empty,
+            usedLocalSave);
+        _lastAppliedRevision = (int)Math.Min(int.MaxValue, Math.Max(0, appliedRevision));
+        _lastAppliedStateHash = stateHash ?? string.Empty;
+        SendEnvelope(MessageTypes.RejoinComplete, EnvelopeCodec.EncodePayload(message));
+        _isRejoining = false;
+        Log($"rejoin complete sent battle={battleId} revision={appliedRevision} usedLocalSave={usedLocalSave}");
+    }
+
+    /// <summary>客户端/主机由 UI 触发的回大厅复位：清空局内瞬态并把状态切回 Lobby（连接保持）。</summary>
+    public void ReturnToLobby()
+    {
+        ResetRunTransientState();
+        _disconnectedPlayers.Clear();
+        _peerDisconnectNotified = false;
+        _peerDisconnectedReason = null;
+        _battlesWon = 0;
+        _isRejoining = false;
+        _lastJoinWasRejoin = false;
+        _lastRejoinSnapshot = null;
+        _lastRejoinLocalHp = 0;
+        _lastRejoinLocalMaxHp = 0;
+        _lastRejoinLocalBlock = 0;
+        _rejoinHashMismatchCounts.Clear();
+        if (IsHost || _remoteConnected) _state = CoopSessionState.Lobby;
+        RaiseLobbyUpdated();
+        Log("session returned to lobby state");
+    }
+
+    /// <summary>重连失败时清理本地重连瞬态，避免适配层永久停留在 IsRejoining。</summary>
+    public void AbortRejoin(string reason = "rejoin_failed")
+    {
+        _isRejoining = false;
+        _lastJoinWasRejoin = false;
+        _lastRejoinSnapshot = null;
+        _lastError = string.IsNullOrWhiteSpace(reason) ? "rejoin_failed" : reason;
+        Log($"rejoin aborted: {_lastError}");
+    }
+
     private void EnsureHostLobbyInitialized()
     {
         if (_hostLobbyInitialized) return;
         _hostLobbyInitialized = true;
         _state = CoopSessionState.Lobby;
         _remoteConnected = false;
+        if (string.IsNullOrEmpty(_sessionToken))
+            _sessionToken = Guid.NewGuid().ToString("N").Substring(0, 8);
         _lobbyState = new LobbyStateMessage(
             _maxPlayers,
             DefaultDifficulty,
@@ -1003,6 +1143,8 @@ public sealed class CoopSession
             FrameworkVersion = ProtocolVersions.FrameworkVersion,
             CoopVersion = ProtocolVersions.CoopVersion,
             PlayerName = _localPlayerName,
+            RejoinToken = _requestedRejoinToken,
+            RequestedPlayerId = _requestedPlayerId,
         };
         SendEnvelope(MessageTypes.Hello, EnvelopeCodec.EncodePayload(hello));
     }
@@ -1190,6 +1332,30 @@ public sealed class CoopSession
                 HandleRunFinishedOnClient(EnvelopeCodec.DecodePayload<RunFinishedMessage>(envelope.PayloadJson), envelope.SenderId);
                 break;
 
+            case MessageTypes.AttackOrderSwapRequest:
+                HandleAttackOrderSwapRequestOnHost(
+                    EnvelopeCodec.DecodePayload<AttackOrderSwapRequestMessage>(envelope.PayloadJson),
+                    envelope.SenderId);
+                break;
+
+            case MessageTypes.RejoinRequest:
+                HandleRejoinRequestOnHost(
+                    EnvelopeCodec.DecodePayload<RejoinRequestMessage>(envelope.PayloadJson),
+                    envelope.SenderId);
+                break;
+
+            case MessageTypes.RunRejoinSnapshot:
+                HandleRunRejoinSnapshotOnClient(
+                    EnvelopeCodec.DecodePayload<RunRejoinSnapshotMessage>(envelope.PayloadJson),
+                    envelope.SenderId);
+                break;
+
+            case MessageTypes.RejoinComplete:
+                HandleRejoinCompleteOnHost(
+                    EnvelopeCodec.DecodePayload<RejoinCompleteMessage>(envelope.PayloadJson),
+                    envelope.SenderId);
+                break;
+
             default:
                 Log($"unknown message type: {envelope.MsgType}");
                 break;
@@ -1206,6 +1372,20 @@ public sealed class CoopSession
             RejectHandshake(rejectReason);
             return;
         }
+
+        // 局内断线重连：保留原 Lobby/玩家槽位，不要求回到 Lobby 状态；
+        // 已有在线远端时拒绝新的 Hello，避免第二个客户端抢占槽位。
+        if (_state == CoopSessionState.InRun || _state == CoopSessionState.InBattle)
+        {
+            if (_remoteConnected)
+            {
+                RejectHandshake("session already has a remote player");
+                return;
+            }
+            HandleRejoinHello(hello);
+            return;
+        }
+
         if (_state != CoopSessionState.Lobby)
         {
             RejectHandshake("run already started");
@@ -1240,6 +1420,7 @@ public sealed class CoopSession
         _lobbyState = new LobbyStateMessage(_maxPlayers, _lobbyState?.Difficulty ?? DefaultDifficulty, players, attackOrder);
         MarkPeerConnected();
         _remotePlayerId = assignedId;
+        _disconnectedPlayers.Remove(assignedId);
 
         var ack = new HelloAckMessage
         {
@@ -1247,11 +1428,81 @@ public sealed class CoopSession
             AssignedPlayerId = assignedId,
             RejectReason = string.Empty,
             HostGameVersion = ProtocolVersions.TargetGameVersion,
+            IsRejoin = false,
+            SessionToken = _sessionToken,
         };
         SendEnvelope(MessageTypes.HelloAck, EnvelopeCodec.EncodePayload(ack));
         SendEnvelope(MessageTypes.LobbyState, EnvelopeCodec.EncodePayload(_lobbyState));
         RaiseLobbyUpdated();
         Log($"accepted client '{remoteName}' as player {assignedId}");
+    }
+
+    private void HandleRejoinHello(HelloMessage hello)
+    {
+        string expectedToken = _sessionToken;
+        if (string.IsNullOrEmpty(expectedToken)
+            || !string.Equals(hello.RejoinToken, expectedToken, StringComparison.Ordinal))
+        {
+            RejectHandshake("invalid rejoin token");
+            return;
+        }
+
+        List<LobbyPlayerInfo> players = _lobbyState?.Players != null
+            ? new List<LobbyPlayerInfo>(_lobbyState.Players)
+            : new List<LobbyPlayerInfo>
+            {
+                new(_localPlayerId.Value, _localPlayerName, _localCharacter, false),
+            };
+
+        int assignedId = ResolveRejoinPlayerId(hello, players);
+        if (assignedId <= 0)
+        {
+            RejectHandshake("no disconnected player slot available for rejoin");
+            return;
+        }
+
+        MarkPeerConnected();
+        _remotePlayerId = assignedId;
+        _lastJoinWasRejoin = true;
+        _rejoinSnapshotSentForPlayerId = 0;
+        _rejoinHashMismatchCounts.Remove(assignedId);
+
+        var ack = new HelloAckMessage
+        {
+            Accepted = true,
+            AssignedPlayerId = assignedId,
+            RejectReason = string.Empty,
+            HostGameVersion = ProtocolVersions.TargetGameVersion,
+            IsRejoin = true,
+            SessionToken = string.IsNullOrEmpty(_sessionToken)
+                ? (_sessionToken = Guid.NewGuid().ToString("N").Substring(0, 8))
+                : _sessionToken,
+        };
+        SendEnvelope(MessageTypes.HelloAck, EnvelopeCodec.EncodePayload(ack));
+        SendRunRejoinSnapshot(assignedId);
+        RaiseLobbyUpdated();
+        Log($"accepted rejoin client '{hello.PlayerName}' as player {assignedId} state={_state} token={_sessionToken}");
+    }
+
+    private int ResolveRejoinPlayerId(HelloMessage hello, List<LobbyPlayerInfo> players)
+    {
+        // 仅允许重连到当前确实处于掉线状态的非 Host 槽位；
+        // 显式请求了错误槽位时直接拒绝，防止抢占在线玩家。
+        if (hello.RequestedPlayerId.HasValue)
+        {
+            int requested = hello.RequestedPlayerId.Value;
+            if (requested == _localPlayerId.Value) return 0;
+            if (_disconnectedPlayers.Contains(requested)
+                && players.Any(p => p.PlayerId == requested))
+                return requested;
+            return 0;
+        }
+        foreach (int id in _disconnectedPlayers.OrderBy(id => id))
+        {
+            if (id != _localPlayerId.Value && players.Any(p => p.PlayerId == id))
+                return id;
+        }
+        return 0;
     }
 
     private void HandleHelloAck(HelloAckMessage ack)
@@ -1274,6 +1525,18 @@ public sealed class CoopSession
 
         _localPlayerId = new PlayerId(ack.AssignedPlayerId);
         MarkPeerConnected();
+        _lastJoinWasRejoin = ack.IsRejoin;
+        if (!string.IsNullOrWhiteSpace(ack.SessionToken))
+            _sessionToken = ack.SessionToken!;
+        if (ack.IsRejoin)
+        {
+            // 等待 Host 紧随 HelloAck 下发的权威快照；同时回发 RejoinRequest 便于 Host 幂等补发。
+            _state = CoopSessionState.Connecting;
+            SendEnvelope(MessageTypes.RejoinRequest, EnvelopeCodec.EncodePayload(
+                new RejoinRequestMessage(_localPlayerId.Value, _sessionToken, _currentBattleId, (int)Math.Min(int.MaxValue, _latestEnemySnapshot?.Revision ?? 0))));
+            Log($"rejoin handshake accepted, assigned player id={_localPlayerId.Value} token={_sessionToken}");
+            return;
+        }
         if (_state == CoopSessionState.Connecting) _state = CoopSessionState.Lobby;
         Log($"handshake accepted, assigned player id={_localPlayerId.Value}");
     }
@@ -1971,6 +2234,402 @@ public sealed class CoopSession
         TeammateStatusReceived?.Invoke(status);
     }
 
+    private void HandleAttackOrderSwapRequestOnHost(AttackOrderSwapRequestMessage message, int? senderId = null)
+    {
+        if (!IsHost) return;
+        if (senderId.HasValue && !IsExpectedPeerSender(senderId.Value))
+        {
+            Log($"ignore attack order swap request from unexpected sender {senderId.Value}");
+            return;
+        }
+        IReadOnlyList<int> current = AttackOrder;
+        if (current.Count < 2) return;
+        SetAttackOrder(current.Skip(1).Concat(current.Take(1)).ToList());
+    }
+
+    private void HandleRejoinRequestOnHost(RejoinRequestMessage message, int? senderId = null)
+    {
+        if (!IsHost) return;
+        if (senderId.HasValue && !IsExpectedPeerSender(senderId.Value))
+        {
+            Log($"ignore rejoin request from unexpected sender {senderId.Value}");
+            return;
+        }
+        if (_state != CoopSessionState.InRun && _state != CoopSessionState.InBattle) return;
+        if (string.IsNullOrEmpty(_sessionToken)
+            || !string.Equals(message.SessionToken, _sessionToken, StringComparison.Ordinal))
+        {
+            Log("ignore rejoin request with invalid session token");
+            return;
+        }
+        int playerId = message.PlayerId;
+        if (playerId <= 0 || playerId == LocalPlayerId.Value
+            || !_disconnectedPlayers.Contains(playerId)
+            || _lobbyState?.Players == null
+            || !_lobbyState.Players.Any(p => p.PlayerId == playerId))
+        {
+            Log($"ignore rejoin request for non-disconnected player={playerId}");
+            return;
+        }
+        if (_rejoinSnapshotSentForPlayerId == playerId)
+        {
+            Log($"rejoin request duplicate ignored player={playerId}");
+            return;
+        }
+        SendRunRejoinSnapshot(playerId);
+    }
+
+    private void HandleRunRejoinSnapshotOnClient(RunRejoinSnapshotMessage message, int? senderId = null)
+    {
+        if (IsHost) return;
+        if (senderId.HasValue && !IsExpectedPeerSender(senderId.Value))
+        {
+            Log($"ignore rejoin snapshot from unexpected sender {senderId.Value}");
+            return;
+        }
+        if (message == null) return;
+
+        _sessionToken = message.SessionToken ?? string.Empty;
+        _sessionSeed = message.SessionSeed;
+        _currentAreaIndex = message.AreaIndex;
+        _currentAreaTitle = message.AreaTitle ?? string.Empty;
+        _mapMoveSeq = message.MapMoveSeq;
+        _latestMapMove = new MapMoveMessage(message.MapMoveSeq, message.AreaIndex, message.CurrentCoordX, message.CurrentCoordY, "Rejoin");
+        _runCoordX = message.CurrentCoordX;
+        _runCoordY = message.CurrentCoordY;
+        _battlesWon = message.BattlesWon;
+        _lastRejoinLocalHp = message.ActiveBattle?.RejoiningPlayerLastHp ?? 0;
+        _lastRejoinLocalMaxHp = message.ActiveBattle?.RejoiningPlayerLastMaxHp ?? 0;
+        _lastRejoinLocalBlock = message.ActiveBattle?.RejoiningPlayerLastBlock ?? 0;
+
+        List<LobbyPlayerInfo> players = message.Players != null
+            ? new List<LobbyPlayerInfo>(message.Players)
+            : new List<LobbyPlayerInfo>();
+        List<int> order = message.AttackOrder != null && message.AttackOrder.Count > 0
+            ? new List<int>(message.AttackOrder)
+            : players.Select(p => p.PlayerId).ToList();
+        string difficulty = string.IsNullOrWhiteSpace(message.Difficulty) ? DefaultDifficulty : message.Difficulty;
+        _lobbyState = new LobbyStateMessage(_maxPlayers, difficulty, players, order);
+        foreach (LobbyPlayerInfo player in players)
+        {
+            if (player.PlayerId == _localPlayerId.Value && TryNormalizeCharacterName(player.CharacterName, out string normalized))
+            {
+                _localCharacter = normalized;
+                break;
+            }
+        }
+
+        _disconnectedPlayers.Clear();
+        _releasedKeys.Clear();
+        _releasedMessages.Clear();
+        _latestBarrierRelease = null;
+        _pendingBarrier = null;
+        _downedPlayers.Clear();
+        _support.ClearBattleState();
+        _processedGiftPlaceIds.Clear();
+        _processedGiftRejectIds.Clear();
+        _processedSupportRejectIds.Clear();
+        _processedDonationIds.Clear();
+        _seenEnemyPhaseGrants.Clear();
+        _enemyPhase.Reset();
+        _activeEnemyPhaseDefenderId = 0;
+        _activeEnemyPhaseName = null;
+        _latestEnemyPhaseGrant = null;
+        _teamDefeated = false;
+        _battleVictoryNotifiedId = 0;
+        _pendingNodeBarrier = null;
+        _latestNodeBarrierRelease = null;
+        if (!IsHost) _teammates.Clear();
+
+        if (message.PendingNodeBarrier != null)
+        {
+            NodeBarrierSnapshotDto pending = message.PendingNodeBarrier;
+            bool localReadyInBarrier = pending.ReadyPlayers != null
+                && pending.ReadyPlayers.Contains(_localPlayerId.Value);
+            _pendingNodeBarrier = new NodeBarrierMessage(
+                pending.NodeSeq,
+                pending.NodeType ?? "Unknown",
+                pending.CoordX,
+                pending.CoordY,
+                _localPlayerId.Value,
+                localReadyInBarrier);
+        }
+
+        if (message.ActiveBattle != null)
+        {
+            BattleRejoinSnapshot battle = message.ActiveBattle;
+            _state = CoopSessionState.InBattle;
+            _currentBattleId = battle.BattleId;
+            _currentTurnNumber = battle.TurnNumber;
+            _lastAppliedRevision = battle.EnemyRevision;
+            _lastAppliedStateHash = battle.StateHash ?? string.Empty;
+
+            List<EnemyStateDto> enemies = (battle.Enemies ?? new List<EnemySnapshotDto>())
+                .Select(ConvertEnemySnapshot)
+                .ToList();
+            bool allDead = enemies.Count > 0 && enemies.All(e => e.IsDead);
+            _latestEnemySnapshot = new EnemyStateDeltaMessage(
+                battle.BattleId,
+                battle.EnemyRevision,
+                enemies,
+                allDead,
+                battle.StateHash ?? string.Empty);
+
+            foreach (int id in battle.DownedPlayerIds ?? new List<int>()) _downedPlayers.Add(id);
+            TurnBarrierPhase phase = string.Equals(battle.TurnPhase, "SelectDice", StringComparison.OrdinalIgnoreCase)
+                ? TurnBarrierPhase.SelectReady
+                : TurnBarrierPhase.EndTurn;
+            _barrier.Reset(battle.BattleId, battle.TurnNumber, phase);
+            HashSet<int> readySet = new(battle.ReadyPlayerIds ?? new List<int>());
+            List<PlayerId> activePlayers = GetActivePlayerIds();
+            foreach (int id in readySet)
+                _barrier.SetPlayerReady(battle.BattleId, battle.TurnNumber, phase, new PlayerId(id), true, activePlayers);
+
+            foreach (GiftDiceSnapshotDto gift in battle.ActiveGifts ?? new List<GiftDiceSnapshotDto>())
+            {
+                var place = new GiftDicePlaceMessage(
+                    gift.GiftId,
+                    gift.BattleId,
+                    gift.TurnNumber,
+                    gift.FromPlayerId,
+                    gift.ToPlayerId,
+                    "snapshot",
+                    0,
+                    gift.DiceType ?? string.Empty,
+                    gift.FaceValue,
+                    gift.EnergyCost,
+                    gift.SlotX,
+                    gift.SlotY,
+                    gift.Properties);
+                if (_support.TryRegisterGiftPlace(place, out _) && gift.Status == (int)GiftDiceStatus.Placed)
+                {
+                    _support.TryMarkGiftPlaced(
+                        new GiftDiceAckMessage(gift.GiftId, gift.BattleId, gift.TurnNumber, gift.FromPlayerId, gift.ToPlayerId, gift.SlotX, gift.SlotY),
+                        out _);
+                }
+            }
+        }
+        else
+        {
+            _state = CoopSessionState.InRun;
+            _currentBattleId = 0;
+            _currentTurnNumber = 0;
+            _latestEnemySnapshot = null;
+            _barrier.Reset(0, 0, TurnBarrierPhase.SelectReady);
+        }
+
+        _lastRejoinSnapshot = message;
+        _lastJoinWasRejoin = true;
+        _isRejoining = true;
+        RaiseLobbyUpdated();
+        RunRejoinSnapshotReceived?.Invoke(message);
+        Log($"rejoin snapshot applied state={_state} seed={_sessionSeed} area={_currentAreaIndex} coord=({_runCoordX},{_runCoordY}) battle={(message.ActiveBattle?.BattleId ?? 0)}");
+    }
+
+    private void HandleRejoinCompleteOnHost(RejoinCompleteMessage message, int? senderId = null)
+    {
+        if (!IsHost) return;
+        if (senderId.HasValue && !IsExpectedPeerSender(senderId.Value))
+        {
+            Log($"ignore rejoin complete from unexpected sender {senderId.Value}");
+            return;
+        }
+        int playerId = message.PlayerId > 0 ? message.PlayerId : _remotePlayerId;
+        if (playerId <= 0 || playerId == LocalPlayerId.Value || !_disconnectedPlayers.Contains(playerId))
+        {
+            Log($"ignore rejoin complete for non-disconnected player={playerId}");
+            return;
+        }
+        if (_state == CoopSessionState.InBattle && message.BattleId != _currentBattleId)
+        {
+            _lastError = "rejoin_battle_mismatch";
+            Log($"reject rejoin complete battle={message.BattleId} expected={_currentBattleId} player={playerId}");
+            SendRunRejoinSnapshot(playerId);
+            return;
+        }
+        string expectedHash = _state == CoopSessionState.InBattle
+            ? (_latestEnemySnapshot?.StateHash ?? string.Empty)
+            : string.Empty;
+        if (!string.IsNullOrEmpty(expectedHash)
+            && !string.Equals(message.StateHash, expectedHash, StringComparison.OrdinalIgnoreCase))
+        {
+            _lastError = "rejoin_hash_mismatch";
+            _rejoinHashMismatchCounts.TryGetValue(playerId, out int mismatchCount);
+            mismatchCount++;
+            _rejoinHashMismatchCounts[playerId] = mismatchCount;
+            if (mismatchCount <= 3)
+            {
+                Log($"reject rejoin complete hash={message.StateHash} expected={expectedHash} player={playerId} attempt={mismatchCount}, resending snapshot");
+                SendRunRejoinSnapshot(playerId);
+            }
+            else
+            {
+                Log($"reject rejoin complete hash={message.StateHash} expected={expectedHash} player={playerId}; max resend attempts reached");
+            }
+            return;
+        }
+        _rejoinHashMismatchCounts.Remove(playerId);
+        _disconnectedPlayers.Remove(playerId);
+        _peerDisconnectNotified = false;
+        _peerDisconnectedReason = null;
+        _lastAppliedRevision = message.AppliedRevision;
+        _lastAppliedStateHash = message.StateHash ?? string.Empty;
+        Log($"rejoin complete from player={playerId} battle={message.BattleId} revision={message.AppliedRevision} usedLocalSave={message.UsedLocalSave}");
+
+        try { PeerRejoined?.Invoke(playerId.ToString()); } catch (Exception ex) { Log($"PeerRejoined handler failed: {ex.Message}"); }
+        try { RejoinCompleted?.Invoke(message); } catch (Exception ex) { Log($"RejoinCompleted handler failed: {ex.Message}"); }
+
+        // 重连完成后统一补发运行态/战斗态权威帧（含节点释放、回合释放与敌方阶段授权），
+        // 避免只下发 EnemyStateDelta 导致客户端卡在屏障。
+        if (_state == CoopSessionState.InRun || _state == CoopSessionState.InBattle)
+        {
+            ResendRunState("rejoin_complete");
+            if (_state == CoopSessionState.InBattle)
+                ResendAuthoritativeState("rejoin_complete");
+        }
+    }
+
+    private sealed class PendingRejoinDispatch
+    {
+        public RunRejoinSnapshotMessage Snapshot = null!;
+    }
+
+    private void SendRunRejoinSnapshot(int playerId)
+    {
+        if (!IsHost) return;
+        RunRejoinSnapshotMessage snapshot = BuildRunRejoinSnapshot(playerId);
+        _lastRejoinSnapshot = snapshot;
+        _rejoinSnapshotSentForPlayerId = playerId;
+        SendEnvelope(MessageTypes.RunRejoinSnapshot, EnvelopeCodec.EncodePayload(snapshot));
+        Log($"rejoin snapshot sent player={playerId} state={_state} battle={(snapshot.ActiveBattle?.BattleId ?? 0)} enemies={snapshot.ActiveBattle?.Enemies.Count ?? 0} disconnected={string.Join(',', _disconnectedPlayers)}");
+    }
+
+    private RunRejoinSnapshotMessage BuildRunRejoinSnapshot(int rejoiningPlayerId)
+    {
+        List<LobbyPlayerInfo> players = _lobbyState?.Players != null
+            ? new List<LobbyPlayerInfo>(_lobbyState.Players)
+            : new List<LobbyPlayerInfo> { new(_localPlayerId.Value, _localPlayerName, _localCharacter, false) };
+        List<int> order = AttackOrder.ToList();
+        string difficulty = _lobbyState?.Difficulty ?? DefaultDifficulty;
+
+        NodeBarrierSnapshotDto? pendingNode = null;
+        if (_nodeBarrier.HasKey && !_nodeBarrier.IsReleased)
+        {
+            List<int> ready = new();
+            List<int> waiting = new();
+            List<int> lobbyIds = GetLobbyPlayerIdsRaw();
+            foreach (int id in lobbyIds)
+            {
+                if (_nodeBarrier.IsPlayerReady(new PlayerId(id))) ready.Add(id);
+                else waiting.Add(id);
+            }
+            pendingNode = new NodeBarrierSnapshotDto(
+                _nodeBarrier.NodeSeq,
+                _nodeBarrier.NodeType,
+                _nodeBarrier.CoordX,
+                _nodeBarrier.CoordY,
+                ready,
+                waiting,
+                false);
+        }
+
+        BattleRejoinSnapshot? activeBattle = null;
+        if (_state == CoopSessionState.InBattle)
+        {
+            EnemyStateDeltaMessage ledgerSnapshot = _ledger.CreateSnapshot();
+            List<EnemySnapshotDto> enemies = ledgerSnapshot.Enemies.Select(ConvertEnemyDto).ToList();
+            List<int> readyPlayers = new();
+            foreach (int id in GetLobbyPlayerIdsRaw())
+            {
+                if (_barrier.IsPlayerReady(new PlayerId(id))) readyPlayers.Add(id);
+            }
+            List<GiftDiceSnapshotDto> gifts = _support
+                .GetActiveGifts(_currentBattleId, _currentTurnNumber)
+                .Select(g => new GiftDiceSnapshotDto(
+                    g.GiftId, g.BattleId, g.TurnNumber, g.FromPlayerId, g.ToPlayerId,
+                    g.DiceType, g.FaceValue, g.EnergyCost, g.SlotX, g.SlotY, (int)g.Status,
+                    g.Properties == null ? null : new List<string>(g.Properties)))
+                .ToList();
+
+            string turnPhase = ledgerSnapshot.AllEnemiesDefeated
+                ? "PostBattle"
+                : (_barrier.CurrentPhase == TurnBarrierPhase.SelectReady && !_barrier.IsReleased ? "SelectDice" : "Resolving");
+            int lastHp = 0, lastMax = 0, lastBlock = 0;
+            if (_teammates.TryGetValue(rejoiningPlayerId, out TeammateStatusMessage? status))
+            {
+                lastHp = status.Hp;
+                lastMax = status.MaxHp;
+                lastBlock = status.Block;
+            }
+            activeBattle = new BattleRejoinSnapshot(
+                _currentBattleId,
+                _currentTurnNumber,
+                turnPhase,
+                (int)Math.Min(int.MaxValue, ledgerSnapshot.Revision),
+                ledgerSnapshot.StateHash,
+                enemies,
+                _downedPlayers.OrderBy(id => id).ToList(),
+                readyPlayers,
+                new List<int>(order),
+                gifts,
+                lastHp,
+                lastMax,
+                lastBlock);
+        }
+
+        _sessionToken = string.IsNullOrEmpty(_sessionToken)
+            ? Guid.NewGuid().ToString("N").Substring(0, 8)
+            : _sessionToken;
+        return new RunRejoinSnapshotMessage(
+            _sessionToken,
+            _sessionSeed,
+            difficulty,
+            _currentAreaIndex,
+            _currentAreaTitle,
+            _runCoordX,
+            _runCoordY,
+            _mapMoveSeq,
+            _battlesWon,
+            players,
+            order,
+            pendingNode,
+            activeBattle);
+    }
+
+    private static EnemyStateDto ConvertEnemySnapshot(EnemySnapshotDto snapshot)
+    {
+        List<ModifierStateDto>? mods = snapshot.Modifiers == null
+            ? null
+            : snapshot.Modifiers.Select(m => new ModifierStateDto(m.ModifierType, m.Value, m.TurnsLeft)).ToList();
+        return new EnemyStateDto(
+            snapshot.Index,
+            snapshot.Name,
+            snapshot.BaseMaxHp,
+            snapshot.ScaledMaxHp,
+            snapshot.CurrentHp,
+            snapshot.CurrentBlock,
+            snapshot.IsDead,
+            mods,
+            snapshot.IsSummon);
+    }
+
+    private static EnemySnapshotDto ConvertEnemyDto(EnemyStateDto dto)
+    {
+        List<ModifierStateDto>? mods = dto.Modifiers == null
+            ? null
+            : dto.Modifiers.Select(m => new ModifierStateDto(m.ModifierType, m.Value, m.TurnsLeft)).ToList();
+        return new EnemySnapshotDto(
+            dto.Index,
+            dto.Name,
+            dto.BaseMaxHp,
+            dto.ScaledMaxHp,
+            dto.CurrentHp,
+            dto.CurrentBlock,
+            dto.IsDead,
+            mods,
+            dto.IsSummon);
+    }
+
     private void HandlePing(PingMessage ping)
     {
         var pong = new PongMessage { Nonce = ping.Nonce };
@@ -2081,9 +2740,12 @@ public sealed class CoopSession
 
         if (now - _lastPeerActivityUtcMs > HeartbeatTimeoutMs)
         {
+            bool preserveHostRun = IsHost && (_state == CoopSessionState.InRun || _state == CoopSessionState.InBattle);
             HandleDisconnectTransition("heartbeat_timeout");
-            // 心跳判定对端失联后顺手停止底层传输，避免假活连接继续滞留
-            CloseTransportInBackground("heartbeat_timeout");
+            // Host 局内保留 Lobby/P2P 能力等待重连，不能关闭底层传输；
+            // 其余状态才顺手停止底层传输避免假活连接滞留。
+            if (!preserveHostRun)
+                CloseTransportInBackground("heartbeat_timeout");
             return;
         }
 
@@ -2123,7 +2785,29 @@ public sealed class CoopSession
     private void NotifyPeerDisconnected(string reason)
     {
         string normalized = string.IsNullOrWhiteSpace(reason) ? "disconnected" : reason;
+        bool preserveRun = IsHost && (_state == CoopSessionState.InRun || _state == CoopSessionState.InBattle);
         _remoteConnected = false;
+        if (preserveRun)
+        {
+            int lostId = _remotePlayerId;
+            if (lostId <= 0 && _lobbyState != null)
+            {
+                foreach (LobbyPlayerInfo p in _lobbyState.Players)
+                {
+                    if (p.PlayerId != _localPlayerId.Value) { lostId = p.PlayerId; break; }
+                }
+            }
+            if (lostId > 0) _disconnectedPlayers.Add(lostId);
+            if (_peerDisconnectNotified) return;
+            _peerDisconnectNotified = true;
+            _peerDisconnectedReason = normalized;
+            _lastError = normalized;
+            Log($"peer disconnected in-run (host retains authoritative state): {normalized} disconnected={string.Join(',', _disconnectedPlayers)}");
+            try { PeerDisconnected?.Invoke(normalized); }
+            catch (Exception ex) { _lastError = ex.Message; Log($"PeerDisconnected handler failed: {ex.Message}"); }
+            return;
+        }
+
         if (_peerDisconnectNotified) return;
 
         _peerDisconnectNotified = true;
@@ -3232,6 +3916,15 @@ public sealed class CoopSession
 
     private void HandleDisconnectTransition(string reason)
     {
+        // Host 局内断线不炸局：保留状态机、账本、Lobby 槽位与屏障上下文，等待 Client 重连。
+        if (IsHost && (_state == CoopSessionState.InRun || _state == CoopSessionState.InBattle))
+        {
+            _lastError = reason;
+            NotifyPeerDisconnected(reason);
+            Log($"transport disconnected in-run (host retains state={_state}): {reason}");
+            return;
+        }
+
         if (_state == CoopSessionState.Disconnected)
         {
             // 即使状态已由其他路径标为断开，也补发一次事件以确保本地屏障被解锁

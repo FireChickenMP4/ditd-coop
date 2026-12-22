@@ -353,6 +353,21 @@ public sealed class MapAreaFinishingEventArgs : EventArgs
     public bool IsApplyingRemote { get; }
 }
 
+public sealed class PotionClickEventArgs : EventArgs
+{
+    public PotionClickEventArgs(VisualRunestone runestone, ActivePotion? activePotion)
+    {
+        Runestone = runestone;
+        ActivePotion = activePotion;
+        IsApplyingRemote = SyncGuard.IsApplyingRemote;
+    }
+
+    public VisualRunestone Runestone { get; }
+    public ActivePotion? ActivePotion { get; }
+    public bool Cancel { get; set; }
+    public bool IsApplyingRemote { get; }
+}
+
 public sealed class GameStateEnteredEventArgs : EventArgs
 {
     public GameStateEnteredEventArgs(GameManager.GameState state)
@@ -400,6 +415,7 @@ public static class GameEventHub
     public static event EventHandler<NodeFinishingEventArgs>? LootFinishing;
     public static event EventHandler<NodeFinishingEventArgs>? TileActionFinishing;
     public static event EventHandler<GameStateEnteredEventArgs>? GameStateEntered;
+    public static event EventHandler<PotionClickEventArgs>? PotionClicking;
 
     public static void InstallPatches(SafePatchRegistry registry)
     {
@@ -505,6 +521,10 @@ public static class GameEventHub
 
         TryInstall(registry, "Event.GameManager.OnEnterGameOver", typeof(GameManager), "OnEnterGameOver",
             Array.Empty<Type>(), postfix: nameof(OnEnterGameOverPostfix));
+
+        // Phase 4: 原生药水栏交互扩展（Shift+点击或悬停右键跨玩家支援）
+        TryInstall(registry, "Event.VisualRunestone.OnPointerClickHoverAction", typeof(VisualRunestone), "OnPointerClickHoverAction",
+            Array.Empty<Type>(), prefix: nameof(PotionClickPrefix));
     }
 
     private static void TryInstall(SafePatchRegistry registry, string id, Type targetType, string methodName, Type[]? paramTypes,
@@ -927,6 +947,24 @@ public static class GameEventHub
         catch (Exception ex)
         {
             MelonLogger.Warning($"[GameEventHub] BoardDicePlacing raise failed: {ex.Message}");
+            return true;
+        }
+    }
+
+    private static bool PotionClickPrefix(VisualRunestone __instance)
+    {
+        try
+        {
+            if (__instance == null) return true;
+            ActivePotion? potion = null;
+            try { potion = __instance.activeRunestone; } catch { }
+            var args = new PotionClickEventArgs(__instance, potion);
+            Raise(PotionClicking, __instance, args, nameof(PotionClicking));
+            return !args.Cancel;
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[GameEventHub] PotionClicking raise failed: {ex.Message}");
             return true;
         }
     }

@@ -79,8 +79,8 @@ public class Phase25ProtocolTests
         Assert.Equal(supportReject, decodedSupportReject);
 
         // 新增协议消息后必须升级版本，避免旧端静默丢弃新消息
-        Assert.Equal("0.3.0", ProtocolVersions.ProtocolVersion);
-        Assert.Equal("0.3.0", ProtocolVersions.CoopVersion);
+        Assert.Equal("0.4.0", ProtocolVersions.ProtocolVersion);
+        Assert.Equal("0.4.0", ProtocolVersions.CoopVersion);
 
         // 赠骰属性快照随消息往返，保证接收端重建 ActiveDice 时词条不丢失
         var withProps = place with { Properties = new List<string> { "perm:Heavy", "temp:Grow" } };
@@ -720,19 +720,21 @@ public class Phase25SessionSimulationTests
     }
 
     [Fact]
-    public async Task Disconnect_ClearsActiveGifts()
+    public async Task Disconnect_HostInBattleRetainsActiveGiftsForRejoin()
     {
         var pair = new SimPair();
         await pair.SetupBattleAsync();
 
-        pair.Host.SendGiftDice(2, "compressed-dice", 0, "Basic", 6, 1);
+        string giftId = pair.Host.SendGiftDice(2, "compressed-dice", 0, "Basic", 6, 1);
         pair.Pump();
         Assert.Equal(1, pair.Host.ActiveGifts.Count);
 
         await pair.Client.StopAsync();
         pair.Pump();
 
-        Assert.Equal(0, pair.Host.ActiveGifts.Count);
+        // Phase 4：Host 保留权威战斗快照（含活跃赠骰）等待 Client 重连，断线端自身清理瞬态
+        Assert.Equal(1, pair.Host.ActiveGifts.Count);
+        Assert.Equal(giftId, pair.Host.ActiveGifts[0].GiftId);
         Assert.Equal(0, pair.Client.ActiveGifts.Count);
     }
 

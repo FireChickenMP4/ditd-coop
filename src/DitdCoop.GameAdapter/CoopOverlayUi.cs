@@ -27,6 +27,9 @@ public sealed class CoopOverlayUi
     private bool _expanded;
     private string _hostInput = "127.0.0.1";
     private string _portInput = "17900";
+    private string _transportMode = "steam";
+    private string _lobbyIdInput = string.Empty;
+    private string _lastLobbyId = string.Empty;
     private string _lastResult = string.Empty;
     private long _lastErrorLogMs;
     private Vector2 _panelScroll;
@@ -49,8 +52,11 @@ public sealed class CoopOverlayUi
             }
 
             DrawStatusBar();
-            DrawTeammateHud();
-            DrawBlockerNotice();
+            if (!_controller.NativeHudActive)
+            {
+                DrawTeammateHud();
+                DrawBlockerNotice();
+            }
             if (_expanded)
                 DrawPanel();
         }
@@ -205,21 +211,8 @@ public sealed class CoopOverlayUi
         GUILayout.BeginArea(area, GUI.skin.box);
         _panelScroll = GUILayout.BeginScrollView(_panelScroll);
 
+        DrawTransportSection();
         DrawLobbySection();
-
-        GUILayout.BeginHorizontal();
-        GUILayout.Label("IP", GUILayout.Width(28f));
-        _hostInput = GUILayout.TextField(_hostInput ?? string.Empty);
-        GUILayout.Label("Port", GUILayout.Width(36f));
-        _portInput = GUILayout.TextField(_portInput ?? string.Empty, GUILayout.Width(64f));
-        GUILayout.EndHorizontal();
-
-        GUILayout.BeginHorizontal();
-        if (GUILayout.Button("Host"))
-            _lastResult = RunSafely(() => ParsePort(out int port) ? _controller.StartHost(port) : "invalid port");
-        if (GUILayout.Button("Join"))
-            _lastResult = RunSafely(() => ParsePort(out int port) ? _controller.StartJoin(_hostInput, port) : "invalid port");
-        GUILayout.EndHorizontal();
 
         GUILayout.BeginHorizontal();
         if (GUILayout.Button("Start Run"))
@@ -262,6 +255,9 @@ public sealed class CoopOverlayUi
             });
         GUILayout.EndHorizontal();
 
+        if (GUILayout.Button($"HUD Font: {(_controller.NativeHud.IsPixelFontMode ? "Pixel" : "HD (CJK)")}"))
+            _lastResult = RunSafely(() => _controller.ToggleHudFontMode());
+
         GUILayout.Label("--- Status ---");
         GUILayout.Label(BuildCompactStatusSummary());
         if (DitdFramework.ProfileAndComplianceService.IsStickyUntilRestart)
@@ -271,6 +267,113 @@ public sealed class CoopOverlayUi
 
         GUILayout.EndScrollView();
         GUILayout.EndArea();
+    }
+
+    private void DrawTransportSection()
+    {
+        GUILayout.Label("--- Connection ---");
+        GUILayout.BeginHorizontal();
+        if (GUILayout.Button(string.Equals(_transportMode, "steam", StringComparison.OrdinalIgnoreCase) ? "*Steam P2P" : "Steam P2P"))
+            _transportMode = "steam";
+        if (GUILayout.Button(string.Equals(_transportMode, "lan", StringComparison.OrdinalIgnoreCase) ? "*LAN TCP" : "LAN TCP"))
+            _transportMode = "lan";
+        GUILayout.EndHorizontal();
+
+        if (string.Equals(_transportMode, "steam", StringComparison.OrdinalIgnoreCase))
+        {
+            bool steamAvailable = _controller.SteamAvailable
+                || SteamProbe(out _);
+            if (!steamAvailable)
+            {
+                GUILayout.Label("Steam offline - switch to LAN mode");
+            }
+            else
+            {
+                GUILayout.Label($"Steam Online | {(_controller.CurrentSteamPersona ?? "SteamUser")}");
+                GUILayout.BeginHorizontal();
+                if (GUILayout.Button("Create Steam Lobby"))
+                    _lastResult = RunSafely(() => _controller.StartSteamHost());
+                if (GUILayout.Button("Invite Friend"))
+                    _lastResult = RunSafely(() => _controller.OpenSteamInviteOverlay() ? "invite overlay opened" : "ERR invite overlay unavailable");
+                GUILayout.EndHorizontal();
+
+                ulong lobbyId = _controller.CurrentLobbyId;
+                if (lobbyId != 0)
+                {
+                    string lobbyText = lobbyId.ToString();
+                    _lastLobbyId = lobbyText;
+                    GUILayout.BeginHorizontal();
+                    GUILayout.Label("Lobby ID: " + lobbyText, GUILayout.ExpandWidth(true));
+                    if (GUILayout.Button("Copy", GUILayout.Width(56f)))
+                    {
+                        try { GUIUtility.systemCopyBuffer = lobbyText; _lastResult = "lobby id copied"; }
+                        catch (Exception ex) { _lastResult = "ERR copy failed: " + ex.Message; }
+                    }
+                    GUILayout.EndHorizontal();
+                }
+
+                IReadOnlyList<SteamFriendInfo> friends = _controller.GetOnlineSteamFriends();
+                GUILayout.Label($"Online friends ({friends.Count})");
+                int shown = 0;
+                foreach (SteamFriendInfo friend in friends)
+                {
+                    if (shown >= 4) break;
+                    shown++;
+                    ulong fid = friend.SteamId;
+                    GUILayout.BeginHorizontal();
+                    GUILayout.Label(friend.PersonaName, GUILayout.ExpandWidth(true));
+                    bool prev = GUI.enabled;
+                    GUI.enabled = prev && lobbyId != 0;
+                    if (GUILayout.Button("Invite", GUILayout.Width(64f)))
+                        _lastResult = RunSafely(() => _controller.InviteSteamFriend(fid) ? "friend invited" : "ERR invite failed");
+                    GUI.enabled = prev;
+                    GUILayout.EndHorizontal();
+                }
+
+                GUILayout.BeginHorizontal();
+                GUILayout.Label("ID", GUILayout.Width(22f));
+                _lobbyIdInput = GUILayout.TextField(_lobbyIdInput ?? string.Empty);
+                if (GUILayout.Button("Join Lobby", GUILayout.Width(88f)))
+                {
+                    _lastResult = RunSafely(() =>
+                    {
+                        if (!ulong.TryParse((_lobbyIdInput ?? string.Empty).Trim(), out ulong parsedLobby) || parsedLobby == 0)
+                            return "ERR invalid lobby id";
+                        return _controller.JoinSteamLobby(parsedLobby);
+                    });
+                }
+                GUILayout.EndHorizontal();
+            }
+        }
+        else
+        {
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("IP", GUILayout.Width(28f));
+            _hostInput = GUILayout.TextField(_hostInput ?? string.Empty);
+            GUILayout.Label("Port", GUILayout.Width(36f));
+            _portInput = GUILayout.TextField(_portInput ?? string.Empty, GUILayout.Width(64f));
+            GUILayout.EndHorizontal();
+
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("Host"))
+                _lastResult = RunSafely(() => ParsePort(out int port) ? _controller.StartHost(port) : "invalid port");
+            if (GUILayout.Button("Join"))
+                _lastResult = RunSafely(() => ParsePort(out int port) ? _controller.StartJoin(_hostInput, port) : "invalid port");
+            GUILayout.EndHorizontal();
+        }
+    }
+
+    private static bool SteamProbe(out ulong steamId)
+    {
+        steamId = 0;
+        try
+        {
+            return DitdCoop.Transport.Steam.SteamP2PTransport.ProbeAvailable(out steamId, out _);
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private void DrawLobbySection()
@@ -350,14 +453,18 @@ public sealed class CoopOverlayUi
         string notice = run?.StatusNotice ?? string.Empty;
         if (!string.IsNullOrEmpty(notice))
             GUILayout.Label(notice);
-        if (run?.RunFinished == true || session.State == CoopSessionState.Lobby && !string.IsNullOrEmpty(run?.LastRunSummary))
+        string sceneName = string.Empty;
+        try { sceneName = DitdFramework.SafeGameApi.GetActiveSceneName(); } catch { }
+        bool onEndScene = string.Equals(sceneName, "GAME_WIN", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(sceneName, "GAME_OVER", StringComparison.OrdinalIgnoreCase);
+        if (run?.RunFinished == true || onEndScene || (session.State == CoopSessionState.Lobby && !string.IsNullOrEmpty(run?.LastRunSummary)))
         {
             GUILayout.Label(run?.LastRunSummary ?? string.Empty);
             if (GUILayout.Button("[Back to Lobby]"))
                 _lastResult = RunSafely(() =>
                 {
                     _controller.BackToLobby();
-                    return "ready for next lobby run";
+                    return "returning to title lobby";
                 });
         }
     }

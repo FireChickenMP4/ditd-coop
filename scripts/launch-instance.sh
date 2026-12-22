@@ -68,4 +68,14 @@ if [[ "${DITD_ML_ONLINE:-0}" != "1" && -f "$GAME_DIR/MelonLoader/Il2CppAssemblie
     ML_ARGS+=(--melonloader.agfoffline)
 fi
 
+# 在隔离的 cu-headless Xvfb 会话中，多个全屏 Unity/Wine 窗口重叠时 wined3d 会让
+# 被完全遮挡的新窗口停止推进初始化；启动新实例前先最小化已有游戏窗口，保证每个实例都能渲染。
+if [[ "${XDG_RUNTIME_DIR:-}" == *cu-headless* ]] && [[ -n "${DISPLAY:-}" ]] && command -v xdotool >/dev/null 2>&1; then
+    while IFS= read -r wid; do
+        [[ -n "$wid" ]] || continue
+        xdotool windowminimize "$wid" >/dev/null 2>&1 || true
+    done < <(xdotool search --name "Die in the Dungeon" 2>/dev/null || true)
+    sleep 0.5
+fi
+
 exec "$PROTON" run "$GAME_EXE" "${ML_ARGS[@]}" "$@" > "$LOG_FILE" 2>&1

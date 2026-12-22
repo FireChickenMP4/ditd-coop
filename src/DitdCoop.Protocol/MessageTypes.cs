@@ -17,6 +17,10 @@ public static class MessageTypes
     public const string TeammateStatus = "TeammateStatus";
     public const string ResyncRequest = "ResyncRequest";
     public const string AttackOrderUpdate = "AttackOrderUpdate";
+    public const string AttackOrderSwapRequest = "AttackOrderSwapRequest";
+    public const string RejoinRequest = "RejoinRequest";
+    public const string RunRejoinSnapshot = "RunRejoinSnapshot";
+    public const string RejoinComplete = "RejoinComplete";
     public const string EnemyPhaseReady = "EnemyPhaseReady";
     public const string EnemyPhaseTurnGrant = "EnemyPhaseTurnGrant";
     public const string EnemyPhaseTurnDone = "EnemyPhaseTurnDone";

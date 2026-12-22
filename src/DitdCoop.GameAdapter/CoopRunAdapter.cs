@@ -59,6 +59,8 @@ public sealed class CoopRunAdapter : System.IDisposable
 
     private string _lastGameState = string.Empty;
     private string _lastMapState = string.Empty;
+    private string _lastCheckpointKey = string.Empty;
+    private long _lastCheckpointMs;
     private int _currentCoordX;
     private int _currentCoordY;
     private string _currentTileType = string.Empty;
@@ -85,6 +87,7 @@ public sealed class CoopRunAdapter : System.IDisposable
         _session.AreaTransitionReceived += OnAreaTransitionReceived;
         _session.RunFinishedReceived += OnRunFinishedReceived;
         _session.PeerDisconnected += OnPeerDisconnected;
+        _session.PeerRejoined += OnPeerRejoined;
     }
 
     public bool NodeBarrierWaiting => _nodeExitWaiting;
@@ -270,6 +273,8 @@ public sealed class CoopRunAdapter : System.IDisposable
         _allowNodeExitKey = null;
         _lastGameState = string.Empty;
         _lastMapState = string.Empty;
+        _lastCheckpointKey = string.Empty;
+        _lastCheckpointMs = 0;
         _currentCoordX = 0;
         _currentCoordY = 0;
         _currentTileType = string.Empty;
@@ -463,6 +468,75 @@ public sealed class CoopRunAdapter : System.IDisposable
                 _lastAreaTitle = status.AreaTitle;
             }
         }
+
+        if (_session.IsHost)
+        {
+            int won = _battlesWon;
+            try { won = Math.Max(won, SafeGameApi.ReadRunProgress().BattlesWon); } catch { }
+            _session.HostReportRunProgress(_currentCoordX, _currentCoordY, won);
+        }
+
+        if (_session.State == CoopSessionState.InRun || _session.State == CoopSessionState.InBattle)
+            TryAutoCheckpoint(status, now);
+    }
+
+    private static bool IsRunActiveGameState(string gameState)
+    {
+        if (string.IsNullOrEmpty(gameState)) return false;
+        switch (gameState)
+        {
+            case "Map":
+            case "MapAreaFinish":
+            case "FloorInit":
+            case "BattleFloor":
+            case "EventFloor":
+            case "LootFloor":
+            case "ShopFloor":
+            case "DungeonFloorInit":
+            case "DungeonFloorProgress":
+            case "FloorEndSuccess":
+            case "FloorEndFail":
+            case "GameOver":
+            case "RunFinish":
+            case "GameWin":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private void TryAutoCheckpoint(MapStatusSnapshot status, long now)
+    {
+        try
+        {
+            if (!ProfileAndComplianceService.IsIsolationEnabled) return;
+            if (!IsRunActiveGameState(status.GameState)) return;
+            try { if (RunInfo.CurrentRun == null) return; } catch { }
+            string key = $"{status.GameState}:{status.MapState}:{status.AreaIndex}:{status.CurrentX}:{status.CurrentY}";
+            if (string.Equals(key, _lastCheckpointKey, StringComparison.Ordinal)) return;
+            if (_lastCheckpointMs > 0 && now - _lastCheckpointMs < 350) return;
+            if (!SafeGameApi.TrySaveCoopActiveRun(out string error))
+            {
+                if (!string.IsNullOrWhiteSpace(error))
+                    MelonLogger.Warning($"[CoopRunAdapter] auto checkpoint failed key={key}: {error}");
+                return;
+            }
+            // 仅保存成功后记录 key/时间，失败时下个节流窗口后可重试。
+            _lastCheckpointKey = key;
+            _lastCheckpointMs = now;
+            MelonLogger.Msg($"[CoopRunAdapter] auto checkpoint saved key={key}");
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopRunAdapter] TryAutoCheckpoint failed: {ex.Message}");
+        }
+    }
+
+    private void OnPeerRejoined(string who)
+    {
+        _statusNotice = string.Empty;
+        _lastNodeResendMs = 0;
+        MelonLogger.Msg($"[CoopRunAdapter] peer rejoined: {who}");
     }
 
     private void OnMapAreaFinishing(object? sender, MapAreaFinishingEventArgs e)
@@ -701,7 +775,8 @@ public sealed class CoopRunAdapter : System.IDisposable
             _lastGameState = e.State.ToString();
             if (e.State == GameManager.GameState.Map)
             {
-                if (_session.State == CoopSessionState.InBattle)
+                // 重连恢复期间从隔离存档加载回到地图不应误判为战斗结束
+                if (_session.State == CoopSessionState.InBattle && !_session.IsRejoining)
                 {
                     int endedBattleId = _session.CurrentBattleId;
                     _session.NotifyBattleEnded(endedBattleId);
@@ -886,5 +961,6 @@ public sealed class CoopRunAdapter : System.IDisposable
         _session.AreaTransitionReceived -= OnAreaTransitionReceived;
         _session.RunFinishedReceived -= OnRunFinishedReceived;
         _session.PeerDisconnected -= OnPeerDisconnected;
+        _session.PeerRejoined -= OnPeerRejoined;
     }
 }

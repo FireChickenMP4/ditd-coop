@@ -527,7 +527,7 @@ public class Phase2SimulationTests
     }
 
     [Fact]
-    public async Task PeerDisconnected_Host_ClearsDownedEnemyPhaseAndTeammates()
+    public async Task PeerDisconnected_HostInBattle_RetainsAuthoritativeStateAndMarksDisconnectedPlayer()
     {
         var pair = new SimPair();
         await pair.SetupBattleAsync();
@@ -549,13 +549,17 @@ public class Phase2SimulationTests
         await pair.Transports.ClientEnd.StopAsync();
         pair.Host.Tick();
 
-        Assert.Equal(CoopSessionState.Disconnected, pair.Host.State);
+        // 局内断线不炸局：Host 保留战斗状态与槽位，等待 Client 重连
+        Assert.Equal(CoopSessionState.InBattle, pair.Host.State);
         Assert.False(pair.Host.RemoteConnected);
-        Assert.Equal(0, pair.Host.DownedPlayerIds.Count);
-        Assert.Equal(0, pair.Host.ActiveEnemyPhaseDefenderId);
-        Assert.Equal(string.Empty, pair.Host.ActiveEnemyPhaseName);
-        Assert.Equal(0, pair.Host.Teammates.Count);
-        Assert.Equal(1, pair.Host.LobbyState!.Players.Count);
+        Assert.True(pair.Host.DownedPlayerIds.Contains(2));
+        Assert.Equal(1, pair.Host.ActiveEnemyPhaseDefenderId);
+        Assert.Equal("BeforePlayer", pair.Host.ActiveEnemyPhaseName);
+        Assert.True(pair.Host.Teammates.Count > 0);
+        Assert.Equal(2, pair.Host.LobbyState!.Players.Count);
+        Assert.True(pair.Host.DisconnectedPlayerIds.Contains(2));
+        Assert.True(pair.Host.HasDisconnectedPeer);
+        Assert.False(string.IsNullOrEmpty(pair.Host.SessionToken));
     }
 
     [Fact]

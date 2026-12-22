@@ -125,14 +125,14 @@ flowchart TB
    - V1 默认实现：`AllPlayersOrderedPolicy`（全员按 `attackOrder` 顺序依次承受攻击）；
    - 后续扩展：`DynamicAiTargetPolicy`（结合敌人行为/仇恨/血量动态选目标，并实时更新意图提示与玩家博弈）。
 
-### 4.3 协议消息总表（`DitdCoop.Protocol`，当前协议版本 `0.3.0`）
+### 4.3 协议消息总表（`DitdCoop.Protocol`，当前协议版本 `0.4.0`）
 
 帧格式：`[4-byte BigEndian Length][UTF-8 JSON Envelope]`，含 `msgType`, `seq`, `ack`, `senderId`, `timestampMs`, `payload`。
 
 | 类别 | 消息类型 | 方向 | 核心字段 |
 |---|---|---|---|
 | 握手与保活 | `Hello` / `HelloAck` / `Ping` / `Pong` | C<->H | `protocolVersion`, `gameVersion`, `frameworkVersion`, `coopVersion`, `playerName`, `assignedPlayerId`, `rejectReason` |
-| 大厅与设置 | `LobbyState` / `LobbyUpdate` | C<->H | `players[]`（id/name/character/skin/ready）、`difficulty`、`attackOrder[]`、`targetPolicyId`、`maxPlayers`；`LobbyUpdate` 支持 `name` / `characterName`（白名单 Cinder/Lisver/Nera/Mango）/ `ready` / `difficulty`（仅 Host 生效） |
+| 大厅与设置 | `LobbyState` / `LobbyUpdate` / `AttackOrderSwapRequest` | C<->H | `players[]`（id/name/character/skin/ready）、`difficulty`、`attackOrder[]`、`targetPolicyId`、`maxPlayers`；`LobbyUpdate` 支持 `name` / `characterName`（白名单 Cinder/Lisver/Nera/Mango）/ `ready` / `difficulty`（仅 Host 生效） |
 | 旅途与地图 | `RunStart` / `MapMove` / `NodeBarrier` / `NodeBarrierRelease` / `AreaTransition` | H<->C | `sessionSeed`、`moveSeq`、`areaIndex`、`targetCoord(x,y)`、`tileType`、`nodeSeq`、`nodeType`、`ready`、`released`、`fromAreaIndex`、`toAreaIndex`、`areaTitle` |
 | 整局结算 | `RunFinished` | H->C | `victory`、`reason`、`areaIndex`、`battlesWon`；Host 广播后状态切回 `Lobby` 并生成 `LastRunSummary` 供 HUD 展示 |
 | 战斗同步 | `BattleInit` / `CombatEffectIntent` / `EnemyStateDelta` | H<->C | `battleId`, `enemies[](idx, name, maxHp, hp, block, modifiers, alive)`, `effectKind`, `amount`, `ignoreBlock`, `revision` |
@@ -140,12 +140,13 @@ flowchart TB
 | 合作支援 | `GiftDicePlace` / `GiftDiceAck` / `GiftDiceReject` / `SupportPotionUse` / `SupportPotionAck` / `SupportPotionReject` | C<->H<->C | `giftId`/`supportId`, `battleId`, `turnNumber`, `fromPlayerId`, `toPlayerId`, `compressedDice`, `faceIndex`, `diceType`, `faceValue`, `energyCost`, `properties[]`, `preferredSlot(x,y)`, `actualSlot(x,y)`, `rejectReason`, `potionTitle`, `effects[](kind, amount, modifierType)`；仅 `SelectDice`（`SelectReady` 屏障未释放）阶段有效 |
 | 复活与匀血 | `PlayerDowned` / `PostBattleRevive` / `DonateHealthIntent` | C<->H | `playerId`, `revivedPlayers[]`（免费 1 HP）, `fromPlayerId`, `toPlayerId`, `amount`（校验发送方剩余 >= 1） |
 | 镜像与纠偏 | `TeammateStatus` / `ResyncRequest` / `ResyncSnapshot` | C<->H | 队友 HP/MaxHP/Block/Energy/手牌数/棋盘简况/Ready/Downed；失步或重连全量快照 |
+| 断线重连（Phase 4） | `RejoinRequest` / `RunRejoinSnapshot` / `RejoinComplete`（握手 `Hello`/`HelloAck` 扩展 `IsRejoin`/`SessionToken`/`RejoinToken`/`RequestedPlayerId` 字段） | C<->H | 局内重连槽位复用、隔离存档种子与地图/Run 进度、`BattleRejoinSnapshot`（敌人 HP/格挡/Modifier/死亡态、倒地/Ready、受击顺序、活跃赠骰、重连玩家最后 HP/MaxHP/Block）、对齐结果回执 |
 
 ---
 
 ## 5. 关键 Harmony Hook 清单与 IL2CPP 避坑指南
 
-### 5.1 核心 Hook 清单（41 个挂载点）
+### 5.1 核心 Hook 清单（42 个挂载点）
 
 | 模块 | 目标类与方法 | Hook 类型 | 用途 | 风险 |
 |---|---|---|---|---|
@@ -160,6 +161,7 @@ flowchart TB
 | **敌人意图与 AI 扩展** | `Enemy.ConsolidateTurnActions` / `ChangeChosenTurnActions` | Postfix | 同步敌人意图；为后续 `IEnemyTargetPolicy` 动态 AI 更新意图留钩子 | 中 |
 | **互塞骰子与顶掉** | `BoardSlot.OnPointerClick`、`BattleBoard.SelectDiceFromBoard(GameObjectDice, BoardSlot, bool)`、`BoardSlot.CanPlaceDice`、`BattleBoard.PlaceDiceOnBoard(BoardSlot, GameObjectDice, Entity, PlaceDiceContext)` | Prefix/Postfix | 接收方点击/选中或盖放己方骰子时销毁支援骰子并发送 `GiftDiceReject`，接收方最高优先级允许覆盖赠骰槽位；回合末清理支援骰子 | 中 |
 | **倒地与复活** | `BattleSystem.EnterLoseBattle` / `Player.Death` | Prefix | 联机单人倒地拦截为 `Downed` 态，全员倒地才放行失败 | 中 |
+| **原生药水快捷支援（Phase 4）** | `VisualRunestone.OnPointerClickHoverAction` | Prefix | `SelectDice` 阶段 Shift+点击可支援药水时拦截自用并转发队友支援 | 低 |
 
 ### 5.2 IL2CPP + Harmony 五大避坑法则
 
@@ -209,7 +211,7 @@ flowchart TB
 | **Phase 2：完整战斗闭环** | 完整 `EnemyLedger`（格挡、40+ Modifier、召唤物缩放、溢出顺延）；Flash 骰子/符石即时增量；**全员受击 + 可调前后排受击顺序**（含 `IEnemyTargetPolicy` 接口）；**倒地观战 + 战后免费 1 HP 复活 + 1:1 无损自愿匀血**；状态 Hash 与失步纠偏 | ~2,200 C# + ~900 测试 | 中高 | L1 内存仿真 40+ 边界用例全绿；L3 连续打通含反伤先后手、召唤物、一方倒地复活与匀血的多场战斗 |
 | **Phase 2.5：核心合作特色玩法包（已落地）** | **玩家间互塞骰子**（`PlaceDiceContext.System` 落盘、`HighlightAsGroup` 视觉区分、接收方最高优先级点击/覆盖剔除并退还发送方手牌与能量、回合末销毁不污染卡组）+ **对队友使用药水**（`SupportPotionUse/Ack/Reject` 回执、F8 面板 Teammate Support 区、粘性存档隔离与合规拦截探针） | ~1,800 C# + ~600 测试 | 中 | L3 双开自动化 `scripts/e2e_phase25_support.py` 验证：29 Patch 全绿与合规拦截、Host 塞 Attack/Boost 到 Client 棋盘生效连锁、Client 退回退还 Host 手牌与能量并取消 Ready、跨玩家 Block/Energy 药水生效、停联机后粘性隔离不污染原版存档 |
 | **Phase 3：完整 Run 闭环 -> LAN MVP 交付（已落地）** | 同 Seed 地图与 Host 领队选路；奖励/商店/事件/强化/休息节点独立操作 + 离场屏障；区域切换与通关/团灭结算；全 4 角色大厅与清晰可读 IMGUI 队友 HUD；`F9` 热键迁移与 720p 自适应；LAN MVP 打包脚本与文档（协议 `0.3.0`，Hook 41 个） | ~3,200 C# + ~1,000 测试 | 中 | 双人通过 LAN / ZeroTier 完整打通一整张 Area（含商店、事件、精英、Boss）并同步进入 Area 2，零污染原版存档；`scripts/e2e_phase3_runloop.py` 与 `scripts/package-lan-mvp.sh` 全绿 |
-| **Phase 4：正式分发版（Steam P2P + 重连 + UI 升级）** | `DitdCoop.Transport.Steam`（`SteamMatchmaking` + `SteamNetworkingMessages` + 好友邀请）；战斗内断线重连（`SaveActiveRun` + `BattleRejoinSnapshot`）；原生风格 Canvas/TMP HUD 升级；Vanilla/Co-op 一键切换脚本 | ~1,800 C# + ~400 测试 | 中高 | 真双 Steam 账号免配置跨网联机；战斗中强退 Client 可重连恢复 |
+| **Phase 4：正式分发版（已落地，协议 0.4.0）** | `DitdCoop.Transport.Steam`（`SteamMatchmaking` + `SteamNetworkingMessages` + 好友邀请）；战斗内断线重连（`SaveActiveRun` + `BattleRejoinSnapshot`）；原生风格 Canvas/TMP HUD 与战场并排替身/附着交互；`BackToLobby` 场景复位；Vanilla/Co-op 一键切换脚本 | ~2,000 C# + ~400 测试 | 中高 | 协议 0.4.0；`SteamP2PTransportCore` 与 Fake 后端全流程 L1 仿真；战斗中强退 Client 自动重连恢复并继续结算；五套双开 E2E 全绿；Clean-Room `ditd-coop-v0.4.0.zip` 打包通过 |
 | **Phase 5（远期扩展）** | 拆分为独立 `ditd-framework`（NuGet）与 `ditd-coop` 双仓；基于 `IEnemyTargetPolicy` 实现**动态怪物 AI 选目标 + 意图更新博弈模式**；扩展 3~4 人联机测试 | 视需求 | 中 | 独立发包与扩展模式可切换 |
 
 **总规模汇总**：

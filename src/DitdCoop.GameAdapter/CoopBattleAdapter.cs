@@ -7,6 +7,7 @@ using DitdCoop.Protocol;
 using DitdFramework;
 using Il2Cpp;
 using MelonLoader;
+using UnityEngine;
 
 namespace DitdCoop.GameAdapter;
 
@@ -143,6 +144,7 @@ public sealed class CoopBattleAdapter : System.IDisposable
         GameEventHub.BoardDiceSelecting += OnBoardDiceSelecting;
         GameEventHub.BoardSlotCanPlaceChecking += OnBoardSlotCanPlaceChecking;
         GameEventHub.BoardDicePlacing += OnBoardDicePlacing;
+        GameEventHub.PotionClicking += OnPotionClicking;
 
         _session.RunStartReceived += OnRunStartReceived;
         _session.BattleInitialized += OnBattleInitialized;
@@ -428,6 +430,7 @@ public sealed class CoopBattleAdapter : System.IDisposable
                 || next == BattleSystem.TurnState.SelectReward)
             {
                 TryHostNotifyBattleVictory();
+                TryCheckpoint("battle_victory");
             }
 
             if (next == BattleSystem.TurnState.WinBattle
@@ -1557,6 +1560,7 @@ public sealed class CoopBattleAdapter : System.IDisposable
     {
         try
         {
+            EnqueueSceneAction(() => TryCheckpoint("next_turn"));
             // 先用权威快照强制对齐本端敌人，再放行下一回合；场景写回与状态推进延迟到帧边界
             List<EnemyStateDto> enemies = msg.Enemies ?? new List<EnemyStateDto>();
             bool allDefeated = enemies.Count > 0 && enemies.All(en => en.IsDead);
@@ -2148,6 +2152,271 @@ public sealed class CoopBattleAdapter : System.IDisposable
         }
     }
 
+    private void OnPotionClicking(object? sender, PotionClickEventArgs e)
+    {
+        try
+        {
+            if (e.IsApplyingRemote || SyncGuard.IsApplyingRemote) return;
+            if (_session.State != CoopSessionState.InBattle) return;
+            if (!IsInSelectDicePhase()) return;
+            bool shift = false;
+            try { shift = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift); }
+            catch { }
+            if (!shift) return;
+            ActivePotion? potion = e.ActivePotion;
+            if (potion == null || potion.Pointer == IntPtr.Zero) return;
+            int potionIndex = ResolvePotionIndexByPointer(potion);
+            if (potionIndex < 0) return;
+            if (!TrySendSupportPotion(potionIndex, null, out string _, out string message))
+            {
+                MelonLogger.Warning($"[CoopBattleAdapter] Shift+click support potion rejected: {message}");
+                return;
+            }
+            // 已转为跨玩家支援，取消原生自用逻辑
+            e.Cancel = true;
+            MelonLogger.Msg($"[CoopBattleAdapter] Shift+click support potion index={potionIndex} sent to teammate");
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopBattleAdapter] OnPotionClicking failed: {ex.Message}");
+        }
+    }
+
+    private static int ResolvePotionIndexByPointer(ActivePotion potion)
+    {
+        try
+        {
+            Runestones? runes = Runestones.Instance;
+            if (runes == null) return -1;
+            var list = runes.CurrentRunestones;
+            if (list == null) return -1;
+            for (int i = 0; i < list.Count; i++)
+            {
+                ActivePotion? item = list[i];
+                if (item != null && item.Pointer == potion.Pointer) return i;
+            }
+        }
+        catch { }
+        return -1;
+    }
+
+    private void TryCheckpoint(string reason)
+    {
+        try
+        {
+            if (!ProfileAndComplianceService.IsIsolationEnabled) return;
+            if (!SafeGameApi.TrySaveCoopActiveRun(out string error))
+            {
+                if (!string.IsNullOrWhiteSpace(error))
+                    MelonLogger.Warning($"[CoopBattleAdapter] checkpoint save failed reason={reason}: {error}");
+                return;
+            }
+            MelonLogger.Msg($"[CoopBattleAdapter] checkpoint saved reason={reason}");
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopBattleAdapter] TryCheckpoint failed: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Client 重连进入同一场战斗后，在 ApplyingRemote 作用域下对齐权威敌人快照、
+    /// 倒地/Ready/受击顺序状态与本地玩家最后已知 HP，并返回用于 RejoinComplete 的摘要。
+    /// </summary>
+    public bool TryApplyRejoinBattleSnapshot(
+        RunRejoinSnapshotMessage snapshot,
+        out int battleId,
+        out long revision,
+        out string stateHash)
+    {
+        battleId = 0;
+        revision = 0;
+        stateHash = string.Empty;
+        if (snapshot?.ActiveBattle == null) return false;
+        BattleRejoinSnapshot battle = snapshot.ActiveBattle;
+        try
+        {
+            BattleSystem? bs = SafeGameApi.FindBattleSystem();
+            if (bs == null) return false;
+            List<Enemy> sceneEnemies = SafeGameApi.GetActiveEnemies(bs);
+            if (sceneEnemies.Count == 0) return false;
+            List<EnemySnapshotDto> sortedSnapshot = (battle.Enemies ?? new List<EnemySnapshotDto>())
+                .OrderBy(e => e.Index)
+                .ToList();
+
+            // 按名称 + 存活态匹配场景敌人到快照逻辑索引，不假设场景数组位置与索引一一对应
+            // （客户端正常流程会移除已死亡敌人导致列表压缩）。
+            var mapping = new Dictionary<int, IntPtr>();
+            var usedPointers = new HashSet<IntPtr>();
+            foreach (EnemySnapshotDto dto in sortedSnapshot)
+            {
+                Enemy? match = null;
+                foreach (Enemy candidate in sceneEnemies)
+                {
+                    if (candidate == null) continue;
+                    IntPtr ptr = IntPtr.Zero;
+                    try { ptr = candidate.Pointer; } catch { }
+                    if (ptr == IntPtr.Zero || usedPointers.Contains(ptr)) continue;
+                    bool candidateDead = false;
+                    try { candidateDead = candidate.IsDead; } catch { }
+                    if (candidateDead != dto.IsDead) continue;
+                    string candidateName = string.Empty;
+                    try { candidateName = candidate.EnemyName.ToString(); } catch { }
+                    if (!string.IsNullOrEmpty(dto.Name)
+                        && !string.Equals(candidateName, dto.Name, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    match = candidate;
+                    break;
+                }
+                if (match == null)
+                {
+                    if (dto.IsDead) continue;
+                    MelonLogger.Warning($"[CoopBattleAdapter] rejoin missing live enemy index={dto.Index} name={dto.Name} scene={sceneEnemies.Count}");
+                    return false;
+                }
+                IntPtr matchedPtr = IntPtr.Zero;
+                try { matchedPtr = match.Pointer; } catch { }
+                if (matchedPtr == IntPtr.Zero) return false;
+                mapping[dto.Index] = matchedPtr;
+                usedPointers.Add(matchedPtr);
+            }
+            foreach (Enemy sceneEnemy in sceneEnemies)
+            {
+                if (sceneEnemy == null) continue;
+                IntPtr ptr = IntPtr.Zero;
+                try { ptr = sceneEnemy.Pointer; } catch { }
+                if (ptr != IntPtr.Zero && !usedPointers.Contains(ptr))
+                {
+                    MelonLogger.Warning("[CoopBattleAdapter] rejoin scene has extra enemy not present in snapshot");
+                    return false;
+                }
+            }
+
+            using (SyncGuard.ApplyingRemote())
+            {
+                _currentActiveBattleId = battle.BattleId;
+                _battleRegisteredForCurrentScene = true;
+                _pendingEnemyDelta = _session.LatestEnemySnapshot;
+                _handledEnemyPhaseKeys.Clear();
+                _enemyPhaseStateAdvancedKeys.Clear();
+                SetLocalReadyInternal(false);
+                SetWaitingEndTurn(false);
+                ClearEnemyPhaseWaiting();
+                _allowEnemyPhaseState = null;
+                _executingEnemyPhaseName = null;
+                _executingEnemyPhaseTurn = 0;
+                _executingEnemyPhaseBattleId = 0;
+                _allowFinishTurnOnce = false;
+                _allowNextTurnOnce = false;
+                _lastEndTurnReportedTurn = -1;
+                _localTurnEnded = false;
+                _pendingNextTurnReleaseForTurn = -1;
+                _pendingSelectResolutionForTurn = -1;
+                _lastWatchdogActionMs = long.MinValue;
+                _lastEnemyPhaseWatchdogMs = long.MinValue;
+                _victoryNotifiedBattleId = 0;
+                _teamDefeated = false;
+
+                _enemyLogicalToPointer.Clear();
+                foreach (KeyValuePair<int, IntPtr> pair in mapping)
+                    _enemyLogicalToPointer[pair.Key] = pair.Value;
+
+                foreach (EnemySnapshotDto dto in sortedSnapshot)
+                {
+                    Enemy? enemy = ResolveEnemyByLogicalIndex(sceneEnemies, dto.Index);
+                    if (enemy == null)
+                    {
+                        if (dto.IsDead) continue;
+                        MelonLogger.Warning($"[CoopBattleAdapter] rejoin cannot map live enemy index={dto.Index}");
+                        return false;
+                    }
+                    var targetModifiers = new List<(int Type, int Value, int TurnsLeft)>();
+                    if (dto.Modifiers != null)
+                    {
+                        foreach (ModifierStateDto modifier in dto.Modifiers)
+                            targetModifiers.Add((modifier.ModifierType, modifier.Value, modifier.TurnsLeft));
+                    }
+                    if (dto.IsDead)
+                    {
+                        bool wasAlive = false;
+                        try { wasAlive = !enemy.IsDead; } catch { }
+                        if (wasAlive) SafeGameApi.KillEnemyAuthoritatively(enemy);
+                        SafeGameApi.SetEnemyHealth(enemy, dto.ScaledMaxHp, 0);
+                        SafeGameApi.SetEnemyBlock(enemy, dto.CurrentBlock);
+                        SafeGameApi.SyncEnemyModifiers(enemy, targetModifiers);
+                        if (wasAlive) SafeGameApi.RemoveEnemyFromBattle(bs, enemy);
+                    }
+                    else
+                    {
+                        SafeGameApi.SetEnemyHealth(enemy, dto.ScaledMaxHp, dto.CurrentHp);
+                        SafeGameApi.SetEnemyBlock(enemy, dto.CurrentBlock);
+                        SafeGameApi.SyncEnemyModifiers(enemy, targetModifiers);
+                    }
+                }
+
+                int localId = _session.LocalPlayerId.Value;
+                _isLocalDowned = battle.DownedPlayerIds != null && battle.DownedPlayerIds.Contains(localId);
+                if (battle.ReadyPlayerIds != null && battle.ReadyPlayerIds.Contains(localId))
+                    SetLocalReadyInternal(true);
+                if (!_isLocalDowned && (battle.RejoiningPlayerLastHp > 0 || battle.RejoiningPlayerLastMaxHp > 0))
+                {
+                    SafeGameApi.ApplyPlayerRejoinSnapshot(
+                        bs,
+                        battle.RejoiningPlayerLastMaxHp,
+                        battle.RejoiningPlayerLastHp,
+                        battle.RejoiningPlayerLastBlock);
+                }
+                SafeGameApi.SetCurrentTurnNumber(bs, battle.TurnNumber);
+
+                battleId = battle.BattleId;
+                revision = battle.EnemyRevision;
+                List<EnemyStateDto>? localDtos = BuildLocalEnemyDtos(out int hashBattleId);
+                string localHash = localDtos != null && localDtos.Count > 0
+                    ? EnemyLedger.ComputeCanonicalStateHash(hashBattleId, localDtos)
+                    : string.Empty;
+                List<EnemyStateDto> authoritativeDtos = sortedSnapshot
+                    .Select(e => new EnemyStateDto(
+                        e.Index,
+                        e.Name,
+                        e.BaseMaxHp,
+                        e.ScaledMaxHp,
+                        e.CurrentHp,
+                        e.CurrentBlock,
+                        e.IsDead,
+                        e.Modifiers != null ? new List<ModifierStateDto>(e.Modifiers) : null,
+                        e.IsSummon))
+                    .ToList();
+                if (!string.IsNullOrWhiteSpace(battle.StateHash)
+                    && string.Equals(localHash, battle.StateHash, StringComparison.OrdinalIgnoreCase))
+                {
+                    stateHash = localHash;
+                }
+                else if (localDtos != null
+                    && !string.IsNullOrWhiteSpace(battle.StateHash)
+                    && AreEnemyStatesEquivalentIgnoringModifierTurns(localDtos, authoritativeDtos))
+                {
+                    // 实体血量/格挡/Modifier 类型与层数一致，仅剩余回合数差异：与正常同步保持同等容忍，
+                    // 使用权威 Hash 回报，避免 Host 误判失步进入重发快照循环。
+                    stateHash = battle.StateHash!;
+                    MelonLogger.Msg($"[CoopBattleAdapter] rejoin local hash differs only by modifier turns local={localHash} authoritative={battle.StateHash}");
+                }
+                else
+                {
+                    stateHash = string.IsNullOrWhiteSpace(localHash) ? (battle.StateHash ?? string.Empty) : localHash;
+                    if (!string.IsNullOrWhiteSpace(battle.StateHash))
+                        MelonLogger.Warning($"[CoopBattleAdapter] rejoin local hash={stateHash} differs from authoritative={battle.StateHash}; Host will resync if needed");
+                }
+                MelonLogger.Msg($"[CoopBattleAdapter] rejoin battle aligned battle={battleId} rev={revision} enemies={sortedSnapshot.Count} downed={string.Join(',', battle.DownedPlayerIds ?? new List<int>())} hash={stateHash}");
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopBattleAdapter] TryApplyRejoinBattleSnapshot failed: {ex.Message}");
+            return false;
+        }
+    }
+
     /// <summary>供调试命令按逻辑索引定位当前场景敌人。</summary>
     public Enemy? FindEnemyByLogicalIndex(int logicalIndex)
     {
@@ -2327,8 +2596,11 @@ public sealed class CoopBattleAdapter : System.IDisposable
     private int ResolveCurrentTurn()
     {
         int gameTurn = SafeGameApi.GetCurrentTurnNumber(SafeGameApi.FindBattleSystem());
+        int sessionTurn = _session.CurrentTurnNumber;
+        // 重连对齐后会话回合号为权威；若场景回合号落后（从隔离存档恢复）以会话为准
+        if (_session.State == CoopSessionState.InBattle && sessionTurn > gameTurn) return sessionTurn;
         if (gameTurn > 0) return gameTurn;
-        return Math.Max(1, _session.CurrentTurnNumber);
+        return Math.Max(1, sessionTurn);
     }
 
     /// <summary>按当前场景敌人状态计算规范 FNV-1a 哈希，与权威 delta.StateHash 校验失步。</summary>
@@ -2360,10 +2632,15 @@ public sealed class CoopBattleAdapter : System.IDisposable
             if (enemies.Count == 0) return null;
 
             var dtos = new List<EnemyStateDto>();
-            List<int> indices = _enemyLogicalToPointer.Keys.OrderBy(i => i).ToList();
-            if (indices.Count == 0) return null;
-
             IReadOnlyList<EnemyStateDto>? snapshotEnemies = _session.LatestEnemySnapshot?.Enemies;
+            var indexSet = new HashSet<int>(_enemyLogicalToPointer.Keys);
+            if (snapshotEnemies != null)
+            {
+                foreach (EnemyStateDto snapshotDto in snapshotEnemies)
+                    indexSet.Add(snapshotDto.Index);
+            }
+            List<int> indices = indexSet.OrderBy(i => i).ToList();
+            if (indices.Count == 0) return null;
             foreach (int logicalIndex in indices)
             {
                 Enemy? enemy = ResolveEnemyByLogicalIndex(enemies, logicalIndex);
@@ -3130,6 +3407,7 @@ public sealed class CoopBattleAdapter : System.IDisposable
         GameEventHub.BoardDiceSelecting -= OnBoardDiceSelecting;
         GameEventHub.BoardSlotCanPlaceChecking -= OnBoardSlotCanPlaceChecking;
         GameEventHub.BoardDicePlacing -= OnBoardDicePlacing;
+        GameEventHub.PotionClicking -= OnPotionClicking;
 
         _session.RunStartReceived -= OnRunStartReceived;
         _session.BattleInitialized -= OnBattleInitialized;

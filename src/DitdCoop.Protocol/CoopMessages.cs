@@ -273,3 +273,83 @@ public sealed record RunFinishedMessage(
     string Reason,
     int AreaIndex,
     int BattlesWon);
+
+// Phase 4: 断线重连快照与受击顺序请求（协议 0.4.0）。
+public sealed record AttackOrderSwapRequestMessage(int PlayerId);
+
+public sealed record NodeBarrierSnapshotDto(
+    int NodeSeq,
+    string NodeType,
+    int CoordX,
+    int CoordY,
+    List<int> ReadyPlayers,
+    List<int> WaitingPlayers,
+    bool Released);
+
+public sealed record EnemySnapshotDto(
+    int Index,
+    string Name,
+    int BaseMaxHp,
+    int ScaledMaxHp,
+    int CurrentHp,
+    int CurrentBlock,
+    bool IsDead,
+    List<ModifierStateDto>? Modifiers = null,
+    bool IsSummon = false);
+
+public sealed record GiftDiceSnapshotDto(
+    string GiftId,
+    int BattleId,
+    int TurnNumber,
+    int FromPlayerId,
+    int ToPlayerId,
+    string DiceType,
+    int FaceValue,
+    int EnergyCost,
+    int SlotX,
+    int SlotY,
+    int Status,
+    List<string>? Properties = null);
+
+public sealed record BattleRejoinSnapshot(
+    int BattleId,
+    int TurnNumber,
+    string TurnPhase,
+    int EnemyRevision,
+    string StateHash,
+    List<EnemySnapshotDto> Enemies,
+    List<int> DownedPlayerIds,
+    List<int> ReadyPlayerIds,
+    List<int> AttackOrder,
+    List<GiftDiceSnapshotDto> ActiveGifts,
+    int RejoiningPlayerLastHp,
+    int RejoiningPlayerLastMaxHp,
+    int RejoiningPlayerLastBlock);
+
+public sealed record RunRejoinSnapshotMessage(
+    string SessionToken,
+    int SessionSeed,
+    string Difficulty,
+    int AreaIndex,
+    string AreaTitle,
+    int CurrentCoordX,
+    int CurrentCoordY,
+    int MapMoveSeq,
+    int BattlesWon,
+    List<LobbyPlayerInfo> Players,
+    List<int> AttackOrder,
+    NodeBarrierSnapshotDto? PendingNodeBarrier,
+    BattleRejoinSnapshot? ActiveBattle);
+
+public sealed record RejoinRequestMessage(
+    int PlayerId,
+    string? SessionToken,
+    int LastKnownBattleId,
+    int LastKnownRevision);
+
+public sealed record RejoinCompleteMessage(
+    int PlayerId,
+    int BattleId,
+    int AppliedRevision,
+    string StateHash,
+    bool UsedLocalSave);

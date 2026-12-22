@@ -312,7 +312,10 @@ def main():
             for tag in ports
         }
 
-        for tag, port in ports.items():
+        # 在 headless Xvfb 中顺序启动：先等 Host 进入 TitleScreen（并最小化窗口），再启动 Client，
+        # 避免两个全屏 Unity/Wine 窗口同时初始化时被遮挡实例停止推进。
+        for tag in ("host", "client"):
+            port = ports[tag]
             log(True, f"launching {tag} instance on bridge port {port}")
             procs[tag] = subprocess.Popen(
                 [str(SCRIPTS / "launch-instance.sh"), tag, str(port)],
@@ -320,6 +323,22 @@ def main():
                 stdin=subprocess.DEVNULL,
                 start_new_session=True,
             )
+            if tag == "host":
+                deadline = time.time() + 45
+                host_ready = False
+                while time.time() < deadline:
+                    rc = procs[tag].poll()
+                    if rc is not None:
+                        raise RuntimeError(f"host exited early rc={rc}\n{tail_log(tag)}")
+                    try:
+                        if cmd_json("status", timeout=3, port=port).get("game_state") == "TitleScreen":
+                            host_ready = True
+                            break
+                    except Exception:
+                        pass
+                    time.sleep(0.6)
+                if not host_ready:
+                    raise TimeoutError(f"host did not reach TitleScreen before launching client\n{tail_log(tag)}")
 
         def ensure_alive():
             for tag, proc in procs.items():

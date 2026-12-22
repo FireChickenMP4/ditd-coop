@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using Il2Cpp;
 using Il2CppCollections = Il2CppSystem.Collections.Generic;
 using MelonLoader;
@@ -131,6 +132,24 @@ public static class SafeGameApi
         {
             MelonLogger.Warning($"[SafeGameApi] GetCurrentTurnNumber failed: {ex.Message}");
             return 0;
+        }
+    }
+
+    /// <summary>重连对齐本地战斗回合号；仅写 BattleInfo 持久计数器，不触发回合流程。</summary>
+    public static bool SetCurrentTurnNumber(BattleSystem? bs, int turnNumber)
+    {
+        try
+        {
+            if (bs == null) return false;
+            BattleInfo info = bs.battleInfo;
+            if (info == null) return false;
+            info.turnNumber = Math.Max(1, turnNumber);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[SafeGameApi] SetCurrentTurnNumber failed: {ex.Message}");
+            return false;
         }
     }
 
@@ -713,6 +732,51 @@ public static class SafeGameApi
         }
     }
 
+    /// <summary>重连恢复时同步本地玩家最大生命、当前生命与格挡，避免 MaxHp 不同导致血量 clamp 失真。</summary>
+    public static bool ApplyPlayerRejoinSnapshot(BattleSystem? bs, int maxHp, int hp, int block)
+    {
+        try
+        {
+            using (SyncGuard.ApplyingRemote())
+            {
+                Player? player = FindActivePlayer(bs);
+                ActiveEntity? runEntity = null;
+                try { runEntity = RunInfo.CurrentRun?.PlayerEntity; } catch { }
+                int safeMax = Math.Max(0, maxHp);
+                if (safeMax > 0)
+                {
+                    if (player != null)
+                    {
+                        try
+                        {
+                            if (player.MaxHealth != safeMax)
+                                player.ChangeMaxHealth(safeMax);
+                        }
+                        catch (Exception ex) { MelonLogger.Warning($"[SafeGameApi] ChangeMaxHealth failed: {ex.Message}"); }
+                    }
+                    if (runEntity != null)
+                    {
+                        try
+                        {
+                            if (runEntity.MaxHealth != safeMax)
+                                runEntity.ChangeMaxHealth(safeMax);
+                        }
+                        catch { }
+                    }
+                }
+                int targetHp = safeMax > 0 ? Math.Min(hp, safeMax) : hp;
+                bool hpOk = SetPlayerHealth(bs, targetHp);
+                bool blockOk = SetPlayerBlock(bs, player, Math.Max(0, block));
+                return hpOk || blockOk;
+            }
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[SafeGameApi] ApplyPlayerRejoinSnapshot failed: {ex.Message}");
+            return false;
+        }
+    }
+
     /// <summary>将已死亡敌人从 BattleInfo 活跃列表移除并释放敌方站位，避免下一场战斗无空位生成敌人。</summary>
     public static bool RemoveEnemyFromBattle(BattleSystem? bs, Enemy? enemy)
     {
@@ -1135,10 +1199,19 @@ public static class SafeGameApi
         error = string.Empty;
         try
         {
-            // 直接走 GameManager.FinishShop 原生收尾入口，与 Shop 节点屏障及 ReplayNodeFinish 保持同一路径
             GameManager? gm = GameManager.Instance;
             if (gm != null)
             {
+                try
+                {
+                    if (gm.GetCurrentGameState() != GameManager.GameState.ShopFloor)
+                    {
+                        error = "not_in_shop_floor";
+                        return false;
+                    }
+                }
+                catch { }
+                // 直接走 GameManager.FinishShop 原生收尾入口，与 Shop 节点屏障及 ReplayNodeFinish 保持同一路径
                 gm.FinishShop();
                 return true;
             }
@@ -1210,6 +1283,19 @@ public static class SafeGameApi
                 }
             }
 
+            GameManager? gm = GameManager.Instance;
+            if (gm != null)
+            {
+                try
+                {
+                    if (gm.GetCurrentGameState() != GameManager.GameState.EventFloor)
+                    {
+                        error = "not_in_event_floor";
+                        return false;
+                    }
+                }
+                catch { }
+            }
             EventController? controller = UnityEngine.Object.FindObjectOfType<EventController>();
             if (controller != null && controller.Pointer != IntPtr.Zero)
             {
@@ -1217,7 +1303,6 @@ public static class SafeGameApi
                 return true;
             }
 
-            GameManager? gm = GameManager.Instance;
             if (gm != null)
             {
                 gm.FinishEvent();
@@ -1258,6 +1343,19 @@ public static class SafeGameApi
         error = string.Empty;
         try
         {
+            GameManager? gmState = GameManager.Instance;
+            if (gmState != null)
+            {
+                try
+                {
+                    if (gmState.GetCurrentGameState() != GameManager.GameState.LootFloor)
+                    {
+                        error = "not_in_loot_floor";
+                        return false;
+                    }
+                }
+                catch { }
+            }
             RewardsUI? rewards = UnityEngine.Object.FindObjectOfType<RewardsUI>();
             if (rewards != null && rewards.Pointer != IntPtr.Zero && rewards.gameObject != null)
             {
@@ -2097,6 +2195,275 @@ public static class SafeGameApi
             MelonLogger.Warning($"[SafeGameApi] ReadDicePileCounts failed: {ex.Message}");
         }
         return result;
+    }
+
+    /// <summary>安全获取当前 GameData（优先 GameManager.ActiveGameData，其次场景查找）。</summary>
+    public static GameData? GetGameData()
+    {
+        try
+        {
+            GameManager? gm = GameManager.Instance;
+            if (gm != null)
+            {
+                GameData? data = gm.ActiveGameData;
+                if (data != null && data.Pointer != IntPtr.Zero) return data;
+            }
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[SafeGameApi] read GameManager.ActiveGameData failed: {ex.Message}");
+        }
+        try
+        {
+            GameData? found = UnityEngine.Object.FindObjectOfType<GameData>();
+            if (found != null && found.Pointer != IntPtr.Zero) return found;
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[SafeGameApi] FindObjectOfType<GameData> failed: {ex.Message}");
+        }
+        return null;
+    }
+
+    /// <summary>读取指定角色的 BasePlayerData（皮肤、立绘与 token 图）。</summary>
+    public static BasePlayerData? GetPlayerDataForCharacter(Player.CharacterName character)
+    {
+        try
+        {
+            GameData? data = GetGameData();
+            if (data == null) return null;
+            GameData.PlayerData playerData = data.GetPlayerData(character);
+            return playerData.data;
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[SafeGameApi] GetPlayerDataForCharacter {character} failed: {ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>检测当前选中的手牌骰子并反查 handIndex；只通过 DiceManager 公开属性读取。</summary>
+    public static bool TryGetSelectedHandDice(
+        out int handIndex,
+        out string diceType,
+        out int faceValue,
+        out GameObjectDice? selectedGo)
+    {
+        handIndex = -1;
+        diceType = string.Empty;
+        faceValue = 0;
+        selectedGo = null;
+        try
+        {
+            DiceManager? dm = DiceManager.Instance;
+            if (dm == null || !dm.HasDiceSelected) return false;
+            GameObjectDice? selected = dm.SelectedDice;
+            if (selected == null || selected.Pointer == IntPtr.Zero) return false;
+            selectedGo = selected;
+            Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppReferenceArray<GameObjectDice>? hand = dm.GetAllGODicesOnHand();
+            if (hand != null)
+            {
+                for (int i = 0; i < hand.Length; i++)
+                {
+                    GameObjectDice? go = hand[i];
+                    if (go == null || go.Pointer == IntPtr.Zero) continue;
+                    if (go.Pointer == selected.Pointer)
+                    {
+                        handIndex = i;
+                        break;
+                    }
+                }
+            }
+            if (handIndex < 0) return false;
+
+            // 优先从手牌摘要读取显示用类型与点数
+            BattleSystem? bs = FindBattleSystem();
+            foreach (HandDiceSummary summary in ReadHandDice(bs))
+            {
+                if (summary.HandIndex == handIndex)
+                {
+                    diceType = summary.DiceType;
+                    faceValue = summary.FaceValue;
+                    return true;
+                }
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[SafeGameApi] TryGetSelectedHandDice failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>清除本地手牌骰子选中态，避免赠骰成功后点击穿透落到本地棋盘。</summary>
+    public static bool ClearSelectedHandDice()
+    {
+        try
+        {
+            DiceManager? dm = DiceManager.Instance;
+            if (dm == null || !dm.HasDiceSelected) return true;
+            GameObjectDice? selected = dm.SelectedDice;
+            if (selected == null || selected.Pointer == IntPtr.Zero) return true;
+            selected.Unselect();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[SafeGameApi] ClearSelectedHandDice failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>联机隔离检查点：仅允许隔离态写入 COOP 存档槽，绝不污染原版存档。</summary>
+    public static bool TrySaveCoopActiveRun(out string error)
+    {
+        error = string.Empty;
+        if (!ProfileAndComplianceService.IsIsolationEnabled)
+        {
+            error = "profile_isolation_required";
+            MelonLogger.Warning("[SafeGameApi] TrySaveCoopActiveRun refused: profile isolation disabled");
+            return false;
+        }
+        try
+        {
+            SaveDataManager.SaveActiveRun();
+            try { SaveDataManager.SaveGameData(); } catch { }
+            try
+            {
+                string? savePath = SaveDataManager.GetSavePath(SaveDataManager.CurrentActiveSlot);
+                if (!string.IsNullOrWhiteSpace(savePath) && !File.Exists(savePath))
+                {
+                    error = $"save_path_missing:{savePath}";
+                    MelonLogger.Warning($"[SafeGameApi] TrySaveCoopActiveRun save path missing: {savePath}");
+                    return false;
+                }
+            }
+            catch (Exception ex) { MelonLogger.Warning($"[SafeGameApi] TrySaveCoopActiveRun verify failed: {ex.Message}"); }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = $"save_active_run_exception:{ex.Message}";
+            MelonLogger.Warning($"[SafeGameApi] TrySaveCoopActiveRun failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>从隔离存档恢复活跃 Run；强制校验隔离态与种子，不匹配时交由调用方降级重开。</summary>
+    public static bool TryLoadCoopActiveRun(int expectedSeed, out string error)
+    {
+        error = string.Empty;
+        if (!ProfileAndComplianceService.IsIsolationEnabled)
+        {
+            error = "profile_isolation_required";
+            MelonLogger.Warning("[SafeGameApi] TryLoadCoopActiveRun refused: profile isolation disabled");
+            return false;
+        }
+        try
+        {
+            // 隔离态必须从 COOP 存档槽重新读盘，避免沿用标题界面已加载的原版 SavedData 内存态。
+            SaveDataManager.LoadGameData();
+            SaveData? saved = SaveDataManager.SavedData;
+            if (saved == null || saved.activeRunData == null)
+            {
+                error = "no_active_run_data";
+                return false;
+            }
+            int savedSeed = 0;
+            try
+            {
+                if (saved.activeRunData.seedSaveData != null)
+                    savedSeed = saved.activeRunData.seedSaveData.seed;
+            }
+            catch { }
+            if (savedSeed != expectedSeed)
+            {
+                error = $"seed_mismatch: saved={savedSeed} expected={expectedSeed}";
+                return false;
+            }
+            bool shouldLoad = false;
+            try { shouldLoad = SaveDataManager.ShouldLoadActiveRun(); }
+            catch (Exception ex)
+            {
+                MelonLogger.Warning($"[SafeGameApi] ShouldLoadActiveRun probe failed: {ex.Message}");
+            }
+            if (!shouldLoad)
+                MelonLogger.Warning("[SafeGameApi] ShouldLoadActiveRun=false after isolated LoadGameData; continuing with verified active run seed");
+            SaveDataManager.StartContinueActiveRun();
+            GameManager? gm = GameManager.Instance;
+            if (gm == null)
+            {
+                error = "game_manager_missing";
+                return false;
+            }
+            gm.LoadRun(SaveDataManager.SavedData);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = $"load_active_run_exception:{ex.Message}";
+            MelonLogger.Warning($"[SafeGameApi] TryLoadCoopActiveRun failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>读取隔离存档内活跃 Run 的种子，供 UI/重连状态诊断。</summary>
+    public static int ReadIsolatedActiveRunSeed()
+    {
+        try
+        {
+            SaveData? saved = SaveDataManager.SavedData;
+            if (saved?.activeRunData?.seedSaveData == null) return 0;
+            return saved.activeRunData.seedSaveData.seed;
+        }
+        catch { return 0; }
+    }
+
+    /// <summary>返回当前活跃场景名，供 BackToLobby 与 UI 诊断确认场景切换结果。</summary>
+    public static string GetActiveSceneName()
+    {
+        try { return SceneController.GetActiveSceneNameStr() ?? string.Empty; }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[SafeGameApi] GetActiveSceneName failed: {ex.Message}");
+            return string.Empty;
+        }
+    }
+
+    /// <summary>离开结算/地图/战斗并回到标题大厅：优先原生 ExitToTitleScreen，失败回退 SceneController.Load。</summary>
+    public static bool ReturnToTitleScreen()
+    {
+        try
+        {
+            string scene = GetActiveSceneName();
+            if (string.Equals(scene, "TITLE_SCREEN", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        catch { }
+        try
+        {
+            GameManager? gm = GameManager.Instance;
+            if (gm != null && gm.Pointer != IntPtr.Zero)
+            {
+                gm.ExitToTitleScreen(0.1f);
+                return true;
+            }
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[SafeGameApi] ExitToTitleScreen failed: {ex.Message}");
+        }
+        try
+        {
+            SceneController.Load(SceneController.SceneName.TITLE_SCREEN, false);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[SafeGameApi] SceneController.Load(TITLE_SCREEN) failed: {ex.Message}");
+            return false;
+        }
     }
 
     /// <summary>DevBridge 验收辅助：真实触发一次 SaveDataManager 保存入口，验证粘性隔离仍重定向到 COOP 档。</summary>

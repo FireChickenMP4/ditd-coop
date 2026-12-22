@@ -25,6 +25,30 @@ public static class Assert
         }
     }
 
+    public static void Contains<T>(T expected, IEnumerable<T> collection, string? message = null)
+    {
+        if (collection == null) throw new AssertException(message ?? "collection is null");
+        foreach (T item in collection)
+        {
+            if (EqualityComparer<T>.Default.Equals(item, expected)) return;
+        }
+        throw new AssertException(message ?? $"expected collection to contain <{Format(expected)}>");
+    }
+
+    public static T Single<T>(IEnumerable<T> collection, string? message = null)
+    {
+        if (collection == null) throw new AssertException(message ?? "collection is null");
+        int count = 0;
+        T? only = default;
+        foreach (T item in collection)
+        {
+            only = item;
+            count++;
+        }
+        if (count != 1) throw new AssertException(message ?? $"expected exactly 1 item, got {count}");
+        return only!;
+    }
+
     public static void True(bool condition, string? message = null)
     {
         if (!condition) throw new AssertException(message ?? "expected condition to be true");
