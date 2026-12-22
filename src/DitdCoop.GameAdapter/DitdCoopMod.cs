@@ -3,7 +3,7 @@ using DitdCoop.Protocol;
 using MelonLoader;
 using UnityEngine;
 
-[assembly: MelonInfo(typeof(DitdCoop.GameAdapter.DitdCoopMod), "DITD Co-op", "0.4.0", "DITD Mod Contributors")]
+[assembly: MelonInfo(typeof(DitdCoop.GameAdapter.DitdCoopMod), "DITD Co-op", "0.4.1", "DITD Mod Contributors")]
 [assembly: MelonGame("ATICO", "Die in the Dungeon")]
 
 namespace DitdCoop.GameAdapter;
@@ -39,21 +39,8 @@ public class DitdCoopMod : MelonMod
     {
         KeyCode fallback = KeyCode.F9;
         string raw = "F9";
-        try
-        {
-            MelonPreferences.CreateCategory("DitdCoop", "DITD Co-op");
-            MelonPreferences_Entry<string> entry = MelonPreferences.CreateEntry(
-                "DitdCoop",
-                "OverlayToggleKey",
-                "F9",
-                "Overlay toggle hotkey");
-            if (entry != null && !string.IsNullOrWhiteSpace(entry.Value))
-                raw = entry.Value;
-        }
-        catch (Exception ex)
-        {
-            LoggerInstance.Warning($"DITD Co-op read MelonPreferences failed: {ex.Message}");
-        }
+        string pref = CoopPreferences.Read("OverlayToggleKey", "F9", "Overlay toggle hotkey");
+        if (!string.IsNullOrWhiteSpace(pref)) raw = pref.Trim();
 
         string? envOverride = Environment.GetEnvironmentVariable("DITD_COOP_TOGGLE_KEY");
         if (!string.IsNullOrWhiteSpace(envOverride))

@@ -271,6 +271,12 @@ def main():
         log(True, "Stage 1: baseline launch and Steam offline degradation")
         r = stop_all()
         require(r.returncode == 0, f"stop-instance.sh all rc={r.returncode}")
+        # 清空测试用 MelonPreferences，保证队伍栏默认收起与 HUD 语言 Auto 默认值可被真实验证
+        prefs_path = ROOT / ".local" / "game" / "UserData" / "MelonPreferences.cfg"
+        try:
+            prefs_path.unlink(missing_ok=True)
+        except Exception:
+            pass
         record("launch", {"ports": ports, "coop_port": args.coop_port, "seed": args.seed})
         wait_boot()
 
@@ -322,16 +328,71 @@ def main():
         ui_before = wait_both("native HUD and avatars ready", "coop_ui_status",
                               lambda d: all(d[t].get("native_hud_active") is True
                                             and int(d[t].get("avatar_count", 0)) >= 1
-                                            and all(a.get("on_screen") is True for a in d[t].get("avatars") or [])
+                                            and all(a.get("on_screen") is True
+                                                    and a.get("render_mode") == "animator"
+                                                    and a.get("sprite_driven") is True
+                                                    for a in d[t].get("avatars") or [])
                                             for t in ports),
                               stage_budget(SYNC_TIMEOUT))
         for tag in ports:
             av = ui_before[tag]["avatars"][0]
-            require(av.get("render_mode") in ("animator", "sprite_fallback"), f"{tag}: bad render_mode {av}")
+            require(av.get("render_mode") == "animator", f"{tag}: render_mode must be animator: {av}")
+            require(av.get("clone_mode") is True, f"{tag}: expected pure-visual clone avatar: {av}")
+            require(av.get("sprite_driven") is True, f"{tag}: animator sprite not driven: {av}")
+            require(av.get("sprite_name") not in (None, "", "empty"), f"{tag}: sprite_name invalid: {av}")
+            require(ui_before[tag].get("party_panel_expanded") is False, f"{tag}: party panel must default collapsed: {ui_before[tag]}")
+            require(ui_before[tag].get("hud_lang_mode") == "auto", f"{tag}: hud_lang_mode must default auto")
             sx, sy = av.get("screen", [0, 0])
+            bx, by = av.get("body_screen", [sx, sy])
             require(-64 <= sx <= 1280 + 64 and -64 <= sy <= 720 + 64, f"{tag}: avatar screen out of frame {av}")
+            require(abs(bx - sx) < 48 and abs(by - sy) < 48, f"{tag}: body_screen misaligned screen={av.get('screen')} body={av.get('body_screen')}")
+            require(av.get("world") is not None, f"{tag}: avatar world missing {av}")
             log(True, f"{tag}: native_hud_active=true avatar P{av.get('player_id')} {av.get('character')} "
-                      f"mode={av.get('render_mode')} world={av.get('world')} screen={av.get('screen')} slot={av.get('slot')}")
+                      f"mode={av.get('render_mode')} sprite={av.get('sprite_name')} driven={av.get('sprite_driven')} "
+                      f"world={av.get('world')} screen={av.get('screen')} slot={av.get('slot')}")
+
+        # 4.1: 同水平线并排 + 左上角队伍栏默认收起/展开/收起 + HUD 双语切换/自动跟随游戏语言
+        host_y0 = ui_before["host"]["avatars"][0]["world"][1]
+        client_y0 = ui_before["client"]["avatars"][0]["world"][1]
+        require(abs(host_y0 - client_y0) < 0.02, f"avatars not on same horizontal line: host_y={host_y0} client_y={client_y0}")
+        host_lang0 = ui_before["host"].get("hud_lang_resolved")
+        require(host_lang0 == "en", f"default game language should resolve HUD to en, got {host_lang0}")
+        party_on = cmd_json("coop_toggle_party_panel on", port=ports["host"])
+        require(party_on.get("ok") is True and party_on.get("party_panel_expanded") is True,
+                f"coop_toggle_party_panel on failed: {party_on}")
+        wait_one("host", "party panel expanded", "coop_ui_status",
+                 lambda u: u.get("party_panel_expanded") is True, stage_budget(SYNC_TIMEOUT))
+        prefs_after_party = prefs_path.read_text(encoding="utf-8", errors="replace") if prefs_path.exists() else ""
+        require("PartyPanelExpanded" in prefs_after_party,
+                f"PartyPanelExpanded not persisted to MelonPreferences: {prefs_after_party[:400]}")
+        party_off = cmd_json("coop_toggle_party_panel off", port=ports["host"])
+        require(party_off.get("ok") is True and party_off.get("party_panel_expanded") is False,
+                f"coop_toggle_party_panel off failed: {party_off}")
+        wait_one("host", "party panel collapsed", "coop_ui_status",
+                 lambda u: u.get("party_panel_expanded") is False, stage_budget(SYNC_TIMEOUT))
+
+        lang_zh = cmd_json("coop_set_hud_lang zh", port=ports["host"])
+        require(lang_zh.get("ok") is True and lang_zh.get("hud_lang_resolved") == "zh-CN",
+                f"coop_set_hud_lang zh failed: {lang_zh}")
+        prefs_after_lang = prefs_path.read_text(encoding="utf-8", errors="replace") if prefs_path.exists() else ""
+        require("HudLanguageMode" in prefs_after_lang,
+                f"HudLanguageMode not persisted to MelonPreferences: {prefs_after_lang[:400]}")
+        lang_en = cmd_json("coop_set_hud_lang en", port=ports["host"])
+        require(lang_en.get("ok") is True and lang_en.get("hud_lang_resolved") == "en",
+                f"coop_set_hud_lang en failed: {lang_en}")
+        cmd_json("coop_set_hud_lang auto", port=ports["host"])
+        game_zh = cmd_json("coop_set_game_lang zh", port=ports["host"])
+        require(game_zh.get("ok") is True, f"coop_set_game_lang zh failed: {game_zh}")
+        wait_one("host", "auto HUD follows Chinese game language", "coop_ui_status",
+                 lambda u: u.get("hud_lang_mode") == "auto" and u.get("hud_lang_resolved") == "zh-CN",
+                 stage_budget(SYNC_TIMEOUT))
+        game_en = cmd_json("coop_set_game_lang en", port=ports["host"])
+        require(game_en.get("ok") is True, f"coop_set_game_lang en failed: {game_en}")
+        wait_one("host", "auto HUD follows English game language", "coop_ui_status",
+                 lambda u: u.get("hud_lang_mode") == "auto" and u.get("hud_lang_resolved") == "en",
+                 stage_budget(SYNC_TIMEOUT))
+        log(True, f"4.1 checks: same-row y={host_y0:.2f}/{client_y0:.2f}, party panel collapsed default + toggle ok, "
+                  f"HUD lang auto/zh/en + game-lang follow ok")
 
         host_avatar_before = ui_before["host"]["avatars"][0]
         client_avatar_before = ui_before["client"]["avatars"][0]
@@ -367,6 +428,10 @@ def main():
                 f"host teammate avatar did not move to front slot: before={host_avatar_before['world']} after={host_avatar_after['world']}")
         require(client_avatar_after["world"][0] < client_avatar_before["world"][0] - 0.9,
                 f"client teammate avatar did not move to back slot: before={client_avatar_before['world']} after={client_avatar_after['world']}")
+        require(abs(host_avatar_after["world"][1] - host_avatar_before["world"][1]) < 0.02
+                and abs(client_avatar_after["world"][1] - client_avatar_before["world"][1]) < 0.02,
+                f"avatar Y changed during swap: host {host_avatar_before['world']}->{host_avatar_after['world']} "
+                f"client {client_avatar_before['world']}->{client_avatar_after['world']}")
         log(True, f"avatar swap verified: host P2 x {host_avatar_before['world'][0]:.2f}->{host_avatar_after['world'][0]:.2f}, "
                   f"client P1 x {client_avatar_before['world'][0]:.2f}->{client_avatar_after['world'][0]:.2f}")
         record("stage2_lobby_ui_swap", {"ui_before": ui_before, "ui_after": ui_after, "swap": swap})

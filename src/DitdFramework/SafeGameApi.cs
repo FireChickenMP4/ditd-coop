@@ -135,7 +135,7 @@ public static class SafeGameApi
         }
     }
 
-    /// <summary>重连对齐本地战斗回合号；仅写 BattleInfo 持久计数器，不触发回合流程。</summary>
+    /// <summary>重连对齐本地战斗回合号；写 BattleInfo 持久计数器后同步刷新右上角原生 TURN 文本。</summary>
     public static bool SetCurrentTurnNumber(BattleSystem? bs, int turnNumber)
     {
         try
@@ -144,11 +144,94 @@ public static class SafeGameApi
             BattleInfo info = bs.battleInfo;
             if (info == null) return false;
             info.turnNumber = Math.Max(1, turnNumber);
+            RefreshNativeTurnText();
             return true;
         }
         catch (Exception ex)
         {
             MelonLogger.Warning($"[SafeGameApi] SetCurrentTurnNumber failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>刷新游戏原生右上角 TURN 文本（RunInfoUI.RefreshTurnNumber 读取当前 BattleInfo 回合数）。</summary>
+    public static bool RefreshNativeTurnText()
+    {
+        try
+        {
+            bool refreshed = false;
+            RunInfoUI[]? all = Resources.FindObjectsOfTypeAll<RunInfoUI>();
+            if (all != null)
+            {
+                for (int i = 0; i < all.Length; i++)
+                {
+                    RunInfoUI? ui = all[i];
+                    if (ui == null || ui.Pointer == IntPtr.Zero) continue;
+                    try
+                    {
+                        ui.RefreshTurnNumber(true);
+                        refreshed = true;
+                    }
+                    catch (Exception ex)
+                    {
+                        MelonLogger.Warning($"[SafeGameApi] RunInfoUI.RefreshTurnNumber failed: {ex.Message}");
+                    }
+                }
+            }
+            if (refreshed) return true;
+            RunInfoUI? fallback = UnityEngine.Object.FindObjectOfType<RunInfoUI>();
+            if (fallback != null && fallback.Pointer != IntPtr.Zero)
+            {
+                fallback.RefreshTurnNumber(true);
+                return true;
+            }
+            return false;
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[SafeGameApi] RefreshNativeTurnText failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>读取游戏当前是否简体中文：优先 Localization.CurrentLanguage，兜底 LocalizationManager 语言代码。</summary>
+    public static bool IsGameChineseLanguage()
+    {
+        try
+        {
+            return Localization.CurrentLanguage == Localization.Language.ChineseSimplified;
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[SafeGameApi] read Localization.CurrentLanguage failed: {ex.Message}");
+        }
+        try
+        {
+            string code = Il2CppI2.Loc.LocalizationManager.CurrentLanguageCode ?? string.Empty;
+            if (code.StartsWith("zh", StringComparison.OrdinalIgnoreCase)) return true;
+            string name = Il2CppI2.Loc.LocalizationManager.CurrentLanguage ?? string.Empty;
+            if (name.IndexOf("Chinese", StringComparison.OrdinalIgnoreCase) >= 0
+                || name.IndexOf("中文", StringComparison.Ordinal) >= 0)
+                return true;
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[SafeGameApi] read LocalizationManager language failed: {ex.Message}");
+        }
+        return false;
+    }
+
+    /// <summary>切换游戏原生语言（供自动化与双语视觉验收使用）。</summary>
+    public static bool SetGameLanguage(bool chinese)
+    {
+        try
+        {
+            Localization.SetLanguage(chinese ? Localization.Language.ChineseSimplified : Localization.Language.English);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[SafeGameApi] SetGameLanguage failed: {ex.Message}");
             return false;
         }
     }

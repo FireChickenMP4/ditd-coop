@@ -4,13 +4,13 @@ using System.Collections.Generic;
 namespace DitdCoop.Core;
 
 /// <summary>
-/// 前后排站位与层级纯逻辑规则：0 号为前排（靠近敌人），后续索引向左后方错开，
+/// 前后排站位与层级纯逻辑规则：0 号为前排（靠近敌人），后续索引沿同一水平线向左排列，
 /// 后排 sortingOrder 每级降低 2，供视觉替身与 L1 边界测试共用。
 /// </summary>
 public static class CoopFormationRules
 {
-    public const float DefaultSlotOffsetX = -1.30f;
-    public const float DefaultSlotOffsetY = 0.22f;
+    public const float DefaultSlotOffsetX = -1.55f;
+    public const float DefaultSlotOffsetY = 0.0f;
     public const int SortingOrderStep = 2;
 
     public static (float X, float Y) ComputeSlotOffset(int orderIndex, float offsetX = DefaultSlotOffsetX, float offsetY = DefaultSlotOffsetY)

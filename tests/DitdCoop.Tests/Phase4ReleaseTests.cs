@@ -12,10 +12,10 @@ namespace DitdCoop.Tests;
 public class Phase4ProtocolTests
 {
     [Fact]
-    public void VersionConstants_Are040()
+    public void VersionConstants_KeepProtocol040AndBumpCoop041()
     {
         Assert.Equal("0.4.0", ProtocolVersions.ProtocolVersion);
-        Assert.Equal("0.4.0", ProtocolVersions.CoopVersion);
+        Assert.Equal("0.4.1", ProtocolVersions.CoopVersion);
         Assert.Equal("120.0f2", ProtocolVersions.TargetGameVersion);
     }
 
@@ -1149,11 +1149,21 @@ public class Phase4FormationAndLobbyTests
     }
 
     [Fact]
-    public void Formation_Slot1OffsetLeftBack()
+    public void Formation_Slot1OffsetLeftSameRow()
     {
         (float x, float y) = CoopFormationRules.ComputeSlotOffset(1);
-        Assert.Equal(-1.30f, x);
-        Assert.Equal(0.22f, y);
+        Assert.Equal(-1.55f, x);
+        Assert.Equal(0f, y);
+    }
+
+    [Fact]
+    public void Formation_AllSlotsStayOnSameHorizontalLine()
+    {
+        for (int i = 0; i < 4; i++)
+        {
+            (_, float y) = CoopFormationRules.ComputeSlotOffset(i);
+            Assert.Equal(0f, y);
+        }
     }
 
     [Fact]
@@ -1329,5 +1339,130 @@ public class Phase4FormationAndLobbyTests
         Assert.False(host.HasDisconnectedPeer);
         Assert.Equal(0, host.DisconnectedPlayerIds.Count);
         Assert.Equal(string.Empty, host.SessionToken);
+    }
+}
+
+
+public class Phase41HudStringsTests
+{
+    [Fact]
+    public void ParseMode_SupportsAutoZhEn()
+    {
+        Assert.Equal(CoopHudLanguageMode.Auto, CoopHudStrings.ParseMode(null));
+        Assert.Equal(CoopHudLanguageMode.Auto, CoopHudStrings.ParseMode("auto"));
+        Assert.Equal(CoopHudLanguageMode.ZhCN, CoopHudStrings.ParseMode("zh"));
+        Assert.Equal(CoopHudLanguageMode.ZhCN, CoopHudStrings.ParseMode("zh-CN"));
+        Assert.Equal(CoopHudLanguageMode.EnUS, CoopHudStrings.ParseMode("en"));
+        Assert.Equal(CoopHudLanguageMode.EnUS, CoopHudStrings.ParseMode("en-US"));
+    }
+
+    [Fact]
+    public void NormalizeMode_RoundTripsPreferences()
+    {
+        Assert.Equal("auto", CoopHudStrings.NormalizeMode(CoopHudLanguageMode.Auto));
+        Assert.Equal("zh", CoopHudStrings.NormalizeMode(CoopHudLanguageMode.ZhCN));
+        Assert.Equal("en", CoopHudStrings.NormalizeMode(CoopHudLanguageMode.EnUS));
+    }
+
+    [Fact]
+    public void Resolve_AutoFollowsGameLanguageAndOverridesWork()
+    {
+        Assert.Equal(CoopHudLanguage.ZhCN, CoopHudStrings.Resolve(CoopHudLanguageMode.Auto, true));
+        Assert.Equal(CoopHudLanguage.EnUS, CoopHudStrings.Resolve(CoopHudLanguageMode.Auto, false));
+        Assert.Equal(CoopHudLanguage.ZhCN, CoopHudStrings.Resolve(CoopHudLanguageMode.ZhCN, false));
+        Assert.Equal(CoopHudLanguage.EnUS, CoopHudStrings.Resolve(CoopHudLanguageMode.EnUS, true));
+        Assert.Equal("zh-CN", CoopHudStrings.ResolveCode(CoopHudLanguage.ZhCN));
+        Assert.Equal("en", CoopHudStrings.ResolveCode(CoopHudLanguage.EnUS));
+    }
+
+    [Fact]
+    public void SlotLabels_LocalizeFrontBack()
+    {
+        Assert.Equal("1前", CoopHudStrings.FormatSlotLabel(0, CoopHudLanguage.ZhCN));
+        Assert.Equal("2后", CoopHudStrings.FormatSlotLabel(1, CoopHudLanguage.ZhCN));
+        Assert.Equal("1st", CoopHudStrings.FormatSlotLabel(0, CoopHudLanguage.EnUS));
+        Assert.Equal("2nd", CoopHudStrings.FormatSlotLabel(1, CoopHudLanguage.EnUS));
+    }
+
+    [Fact]
+    public void ButtonsAndBadges_AreNonEmptyInBothLanguages()
+    {
+        foreach (CoopHudLanguage lang in new[] { CoopHudLanguage.ZhCN, CoopHudLanguage.EnUS })
+        {
+            Assert.False(string.IsNullOrWhiteSpace(CoopHudStrings.SwapButton(lang)));
+            Assert.False(string.IsNullOrWhiteSpace(CoopHudStrings.GiftHint(lang)));
+            Assert.False(string.IsNullOrWhiteSpace(CoopHudStrings.EvenButton(lang)));
+            Assert.False(string.IsNullOrWhiteSpace(CoopHudStrings.PartyLabel(lang)));
+            Assert.False(string.IsNullOrWhiteSpace(CoopHudStrings.ReadyBadge(lang)));
+            Assert.False(string.IsNullOrWhiteSpace(CoopHudStrings.DownedBadge(lang)));
+            Assert.False(string.IsNullOrWhiteSpace(CoopHudStrings.OfflineBadge(lang)));
+            Assert.False(string.IsNullOrWhiteSpace(CoopHudStrings.RejoinBadge(lang)));
+            Assert.False(string.IsNullOrWhiteSpace(CoopHudStrings.FormatWaitBadge("Shop", lang)));
+            Assert.False(string.IsNullOrWhiteSpace(CoopHudStrings.FormatWorldName("Cinder", 0, lang)));
+            Assert.False(string.IsNullOrWhiteSpace(CoopHudStrings.FormatCardHp(18, 20, 4, lang)));
+            Assert.False(string.IsNullOrWhiteSpace(CoopHudStrings.FormatCardBattle(3, 5, 0, 1, lang)));
+        }
+    }
+
+    [Fact]
+    public void NodeNames_LocalizeKnownNodes()
+    {
+        Assert.Equal("商店", CoopHudStrings.LocalizeNodeName("Shop", CoopHudLanguage.ZhCN));
+        Assert.Equal("事件", CoopHudStrings.LocalizeNodeName("Event", CoopHudLanguage.ZhCN));
+        Assert.Equal("战后奖励", CoopHudStrings.LocalizeNodeName("BattleReward", CoopHudLanguage.ZhCN));
+        Assert.Equal("战利品", CoopHudStrings.LocalizeNodeName("Loot", CoopHudLanguage.ZhCN));
+        Assert.Equal("区域切换", CoopHudStrings.LocalizeNodeName("AreaFinish", CoopHudLanguage.ZhCN));
+        Assert.Equal("Shop", CoopHudStrings.LocalizeNodeName("Shop", CoopHudLanguage.EnUS));
+    }
+
+    [Fact]
+    public void WaitBadge_UsesLocalizedNodeName()
+    {
+        Assert.Equal("等待:商店", CoopHudStrings.FormatWaitBadge("Shop", CoopHudLanguage.ZhCN));
+        Assert.Equal("WAIT:Shop", CoopHudStrings.FormatWaitBadge("Shop", CoopHudLanguage.EnUS));
+    }
+
+    [Fact]
+    public void PartyCollapsedSummary_CompactsRemoteHp()
+    {
+        Assert.Equal("[队伍 P2:18/20 >]", CoopHudStrings.FormatPartyCollapsed(2, 18, 20, CoopHudLanguage.ZhCN));
+        Assert.Equal("[Party P2:18/20 >]", CoopHudStrings.FormatPartyCollapsed(2, 18, 20, CoopHudLanguage.EnUS));
+        Assert.Equal("[队伍 P2:18/20 v]", CoopHudStrings.FormatPartyCollapsed(2, 18, 20, CoopHudLanguage.ZhCN, true));
+        Assert.Equal("[Party >]", CoopHudStrings.FormatPartyCollapsed(0, 0, 0, CoopHudLanguage.EnUS));
+    }
+
+    [Fact]
+    public void StatusNotices_TranslateToChineseAndKeepEnglish()
+    {
+        Assert.Equal("等待房主选择下一个地图节点...",
+            CoopHudStrings.LocalizeStatusNotice("Waiting for Host to pick next map tile...", CoopHudLanguage.ZhCN));
+        Assert.Equal("等待 P2 完成商店...",
+            CoopHudStrings.LocalizeStatusNotice("Waiting for P2 to finish Shop...", CoopHudLanguage.ZhCN));
+        Assert.Equal("Waiting for Host to pick next map tile...",
+            CoopHudStrings.LocalizeStatusNotice("Waiting for Host to pick next map tile...", CoopHudLanguage.EnUS));
+        Assert.Equal("正在应用房主地图移动...",
+            CoopHudStrings.LocalizeStatusNotice("Applying host map move...", CoopHudLanguage.ZhCN));
+        Assert.Equal("胜利: cleared | 区域 2 | 战斗 5",
+            CoopHudStrings.LocalizeStatusNotice("Victory: cleared | Area 2 | Battles 5", CoopHudLanguage.ZhCN));
+    }
+
+    [Fact]
+    public void Toasts_FormatLocalizedMessages()
+    {
+        Assert.True(CoopHudStrings.GiftedToast("Heal", 3, 2, CoopHudLanguage.ZhCN).Contains("已赠送"));
+        Assert.True(CoopHudStrings.GiftedToast("Heal", 3, 2, CoopHudLanguage.EnUS).Contains("Gifted"));
+        Assert.True(CoopHudStrings.GiftFailedToast("busy", CoopHudLanguage.ZhCN).Contains("赠骰失败"));
+        Assert.True(CoopHudStrings.DonatedToast(1, 2, CoopHudLanguage.ZhCN).Contains("匀血"));
+        Assert.False(string.IsNullOrWhiteSpace(CoopHudStrings.SwapRequestedToast(CoopHudLanguage.ZhCN)));
+        Assert.False(string.IsNullOrWhiteSpace(CoopHudStrings.TopDowned(CoopHudLanguage.EnUS)));
+    }
+
+    [Fact]
+    public void LanguageButtonLabel_ShowsAutoResolvedAndManualModes()
+    {
+        Assert.Equal("HUD Lang: Auto (中文)", CoopHudStrings.LanguageButtonLabel(CoopHudLanguageMode.Auto, true));
+        Assert.Equal("HUD Lang: Auto (EN)", CoopHudStrings.LanguageButtonLabel(CoopHudLanguageMode.Auto, false));
+        Assert.Equal("HUD Lang: 中文", CoopHudStrings.LanguageButtonLabel(CoopHudLanguageMode.ZhCN, false));
+        Assert.Equal("HUD Lang: EN", CoopHudStrings.LanguageButtonLabel(CoopHudLanguageMode.EnUS, true));
     }
 }

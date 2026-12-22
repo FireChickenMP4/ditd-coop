@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# 打包 Phase 4 正式分发版 Release ZIP（Clean-Room），并强制扫描文件清单。
+# 打包 Phase 4.1 正式分发版 Release ZIP（Clean-Room），并强制扫描文件清单。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONFIG="Release"
-VERSION="0.4.0"
+VERSION="0.4.1"
 DIST_DIR="$ROOT/.local/dist"
 ZIP_NAME="ditd-coop-v${VERSION}.zip"
 ZIP_PATH="$DIST_DIR/$ZIP_NAME"

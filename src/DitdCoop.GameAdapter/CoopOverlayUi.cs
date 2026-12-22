@@ -258,6 +258,22 @@ public sealed class CoopOverlayUi
         if (GUILayout.Button($"HUD Font: {(_controller.NativeHud.IsPixelFontMode ? "Pixel" : "HD (CJK)")}"))
             _lastResult = RunSafely(() => _controller.ToggleHudFontMode());
 
+        bool zhResolved = string.Equals(_controller.HudLanguageResolved, "zh-CN", StringComparison.OrdinalIgnoreCase);
+        bool gameChinese = zhResolved;
+        CoopHudLanguageMode langMode = CoopHudStrings.ParseMode(_controller.HudLanguageMode);
+        if (GUILayout.Button(CoopHudStrings.LanguageButtonLabel(langMode, gameChinese)))
+            _lastResult = RunSafely(() => $"hud_lang={_controller.CycleHudLanguageMode()}");
+
+        string partyLabel = zhResolved
+            ? $"队伍栏: {(_controller.PartyPanelExpanded ? "展开" : "收起")}"
+            : $"Party Panel: {(_controller.PartyPanelExpanded ? "Expanded" : "Collapsed")}";
+        if (GUILayout.Button(partyLabel))
+            _lastResult = RunSafely(() =>
+            {
+                bool expanded = _controller.TogglePartyPanel();
+                return expanded ? "party_panel=expanded" : "party_panel=collapsed";
+            });
+
         GUILayout.Label("--- Status ---");
         GUILayout.Label(BuildCompactStatusSummary());
         if (DitdFramework.ProfileAndComplianceService.IsStickyUntilRestart)

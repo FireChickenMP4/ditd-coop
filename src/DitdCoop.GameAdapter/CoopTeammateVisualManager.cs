@@ -7,6 +7,8 @@ using DitdFramework;
 using Il2Cpp;
 using MelonLoader;
 using UnityEngine;
+using UnityEngine.Rendering;
+using UnityEngine.UI;
 
 namespace DitdCoop.GameAdapter;
 
@@ -17,11 +19,18 @@ public sealed class TeammateAvatarSnapshot
     public string CharacterName { get; init; } = string.Empty;
     public string PlayerName { get; init; } = string.Empty;
     public string RenderMode { get; init; } = "sprite_fallback";
+    public bool SpriteDriven { get; init; }
+    public bool CloneMode { get; init; }
+    public string SpriteName { get; init; } = string.Empty;
     public float WorldX { get; init; }
     public float WorldY { get; init; }
     public float WorldZ { get; init; }
     public float ScreenX { get; init; }
     public float ScreenY { get; init; }
+    public float BodyScreenX { get; init; }
+    public float BodyScreenY { get; init; }
+    public float HeadScreenX { get; init; }
+    public float HeadScreenY { get; init; }
     public float FootScreenX { get; init; }
     public float FootScreenY { get; init; }
     public int OrderIndex { get; init; }
@@ -32,14 +41,21 @@ public sealed class TeammateAvatarSnapshot
 
 /// <summary>
 /// 战场并排队友纯视觉替身管理器：
-/// 只创建纯 SpriteRenderer/Animator GameObject，绝不触碰 BattleInfo.Player 或 DiceManager 语义；
-/// 负责前后排站位（AttackOrder）、受击/回复/倒地反馈以及离战还原本端 Player 原始坐标。
+/// 首选克隆本地 visualEntity 层级并剥离全部业务脚本，保留原生 Animator/SpriteRenderer 路径与阴影；
+/// 克隆不可用时按捕获的精确父子路径手工还原。绝不触碰 BattleInfo.Player 或 DiceManager 语义。
 /// </summary>
 public sealed class CoopTeammateVisualManager : System.IDisposable
 {
-    private const float SlotOffsetX = -1.30f;
-    private const float SlotOffsetY = 0.22f;
     private const float LerpDurationSeconds = 0.22f;
+    private const float ReachedEpsilonSqr = 0.0004f;
+
+    private sealed class PathSegment
+    {
+        public string Name = string.Empty;
+        public Vector3 LocalPosition;
+        public Quaternion LocalRotation = Quaternion.identity;
+        public Vector3 LocalScale = Vector3.one;
+    }
 
     private sealed class AvatarEntry
     {
@@ -50,6 +66,12 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
         public SpriteRenderer? Renderer;
         public Animator? Animator;
         public string RenderMode = "sprite_fallback";
+        public bool CloneMode;
+        public bool SpriteDriven;
+        public int FramesAlive;
+        public IntPtr UnlockableSpritePtr;
+        public Vector3 VisualOffset;
+        public Quaternion BaseRotation = Quaternion.identity;
         public Vector3 TargetPos;
         public Vector3 CurrentPos;
         public int OrderIndex;
@@ -66,6 +88,7 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
         public float BreathPhase;
         public Vector3 BaseScale = Vector3.one;
         public string LastTriggeredStatus = string.Empty;
+        public bool SpriteMissingLogged;
     }
 
     private readonly CoopRuntimeController _controller;
@@ -76,12 +99,32 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
     private int _localBaseSortingOrder;
     private int _localBaseSortingLayerId;
     private bool _localSortingCached;
+    private int _localAppliedOrderIndex = -1;
+    private bool _localReachedSlot;
     private bool _giftHighlightActive;
     private int _selectedGiftHandIndex = -1;
     private string _selectedDiceType = string.Empty;
     private int _selectedFaceValue;
     private int _localOrderIndex;
     private bool _disposed;
+
+    // 克隆/回退所需的本地原生素材与层级信息
+    private GameObject? _localVisualSourceGo;
+    private Vector3 _visualSourceOffset;
+    private Quaternion _visualSourceRotation = Quaternion.identity;
+    private Vector3 _visualSourceScale = Vector3.one;
+    private string[] _sourceSpritePath = Array.Empty<string>();
+    private Vector3 _fallbackRootOffset;
+    private Quaternion _fallbackRootRotation = Quaternion.identity;
+    private Vector3 _fallbackRootScale = Vector3.one;
+    private List<PathSegment> _fallbackSpritePath = new();
+    private Sprite? _fallbackSprite;
+    private Sprite? _localHealthSprite;
+    private Sprite? _localBlockSprite;
+    private Vector2 _headScreenOffset = new Vector2(0f, 120f);
+    private bool _headOffsetCaptured;
+    private Color _localRendererColor = Color.white;
+    private Material? _localSharedMaterial;
 
     public CoopTeammateVisualManager(CoopRuntimeController controller)
     {
@@ -95,6 +138,8 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
     public int SelectedFaceValue => _selectedFaceValue;
     public int LocalOrderIndex => _localOrderIndex;
     public int AvatarCount => _avatars.Count;
+    public Sprite? NativeHealthSprite => _localHealthSprite;
+    public Sprite? NativeBlockSprite => _localBlockSprite;
 
     public IReadOnlyList<TeammateAvatarSnapshot> GetSnapshots()
     {
@@ -106,17 +151,30 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
             ProjectWorld(entry.CurrentPos, out float sx, out float sy, out bool onScreen);
             Vector3 footWorld = entry.CurrentPos + new Vector3(0f, -0.62f, 0f);
             ProjectWorld(footWorld, out float fx, out float fy, out bool footOnScreen);
+            float bx = sx;
+            float by = sy;
+            float hx = sx + _headScreenOffset.x;
+            float hy = sy + _headScreenOffset.y;
+            string spriteName = string.Empty;
+            try { spriteName = entry.Renderer?.sprite?.name ?? string.Empty; } catch { }
             list.Add(new TeammateAvatarSnapshot
             {
                 PlayerId = entry.PlayerId,
                 CharacterName = entry.CharacterName,
                 PlayerName = entry.PlayerName,
                 RenderMode = entry.RenderMode,
+                SpriteDriven = entry.SpriteDriven,
+                CloneMode = entry.CloneMode,
+                SpriteName = spriteName,
                 WorldX = entry.CurrentPos.x,
                 WorldY = entry.CurrentPos.y,
                 WorldZ = entry.CurrentPos.z,
                 ScreenX = sx,
                 ScreenY = sy,
+                BodyScreenX = bx,
+                BodyScreenY = by,
+                HeadScreenX = hx,
+                HeadScreenY = hy,
                 FootScreenX = fx,
                 FootScreenY = fy,
                 OrderIndex = entry.OrderIndex,
@@ -128,7 +186,7 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
         return list;
     }
 
-    public bool TryGetAvatarScreen( int playerId, out float screenX, out float screenY, out bool onScreen)
+    public bool TryGetAvatarScreen(int playerId, out float screenX, out float screenY, out bool onScreen)
     {
         screenX = 0; screenY = 0; onScreen = false;
         if (!_avatars.TryGetValue(playerId, out AvatarEntry? entry) || entry == null || entry.Go == null) return false;
@@ -142,7 +200,6 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
         try
         {
             CoopSession? session = _controller.Session;
-            // 标题/大厅阶段不做 Unity 对象查找，避免场景加载期间无意义 Native 调用拖慢或卡住主线程
             if (session == null || session.State != CoopSessionState.InBattle)
             {
                 Cleanup();
@@ -177,13 +234,42 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
             Transform transform = localPlayer.transform;
             _localOriginPos = transform != null ? transform.position : Vector3.zero;
             _hasLocalOrigin = true;
+            _localAppliedOrderIndex = -1;
+            _localReachedSlot = false;
             _localRenderer = null;
             _localSortingCached = false;
+            _localVisualSourceGo = null;
+            _sourceSpritePath = Array.Empty<string>();
+            _fallbackSpritePath = new List<PathSegment>();
+            _localHealthSprite = null;
+            _localBlockSprite = null;
+            _headOffsetCaptured = false;
+            _headScreenOffset = new Vector2(0f, 120f);
+            _visualSourceOffset = Vector3.zero;
+            _visualSourceRotation = Quaternion.identity;
+            _visualSourceScale = Vector3.one;
+            _fallbackRootOffset = Vector3.zero;
+            _fallbackRootRotation = Quaternion.identity;
+            _fallbackRootScale = Vector3.one;
+
             try
             {
                 VisualEntity? visual = localPlayer.visualEntity;
                 if (visual != null)
                 {
+                    _localVisualSourceGo = visual.gameObject;
+                    try
+                    {
+                        if (_localVisualSourceGo != null)
+                        {
+                            Transform vt = _localVisualSourceGo.transform;
+                            _visualSourceOffset = vt.position - _localOriginPos;
+                            _visualSourceRotation = vt.rotation;
+                            _visualSourceScale = vt.lossyScale;
+                        }
+                    }
+                    catch (Exception ex) { MelonLogger.Warning($"[CoopTeammateVisual] capture visual source transform failed: {ex.Message}"); }
+
                     SpriteRenderer? renderer = visual.entitySpriteRenderer;
                     if (renderer != null && renderer.Pointer != IntPtr.Zero)
                     {
@@ -191,14 +277,42 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
                         _localBaseSortingOrder = renderer.sortingOrder;
                         _localBaseSortingLayerId = renderer.sortingLayerID;
                         _localSortingCached = true;
+                        try { _localRendererColor = renderer.color; } catch { }
+                        try { _localSharedMaterial = renderer.sharedMaterial; } catch { }
+                        _fallbackSprite = renderer.sprite;
+                        if (visual.gameObject != null)
+                            _sourceSpritePath = BuildRelativePath(visual.gameObject.transform, renderer.transform);
+                    }
+
+                    Animator? animator = visual.animator;
+                    if (animator != null && animator.Pointer != IntPtr.Zero && animator.transform != null)
+                    {
+                        try
+                        {
+                            _fallbackRootOffset = animator.transform.position - _localOriginPos;
+                            _fallbackRootRotation = animator.transform.rotation;
+                            _fallbackRootScale = animator.transform.lossyScale;
+                        }
+                        catch { }
+                        if (renderer != null && renderer.Pointer != IntPtr.Zero && renderer.transform != null)
+                            _fallbackSpritePath = CapturePathFromAncestor(animator.transform, renderer.transform);
+                    }
+                    else if (renderer != null && renderer.Pointer != IntPtr.Zero && renderer.transform != null && visual.gameObject != null)
+                    {
+                        _fallbackRootOffset = visual.transform.position - _localOriginPos;
+                        _fallbackRootRotation = visual.transform.rotation;
+                        _fallbackRootScale = visual.transform.lossyScale;
+                        _fallbackSpritePath = CapturePathFromAncestor(visual.transform, renderer.transform);
                     }
                 }
             }
             catch (Exception ex)
             {
-                MelonLogger.Warning($"[CoopTeammateVisual] cache local renderer failed: {ex.Message}");
+                MelonLogger.Warning($"[CoopTeammateVisual] capture local visual failed: {ex.Message}");
             }
-            MelonLogger.Msg($"[CoopTeammateVisual] captured local origin ({_localOriginPos.x:F2},{_localOriginPos.y:F2},{_localOriginPos.z:F2})");
+
+            CaptureNativeEntityCanvas(localPlayer);
+            MelonLogger.Msg($"[CoopTeammateVisual] captured local origin ({_localOriginPos.x:F2},{_localOriginPos.y:F2},{_localOriginPos.z:F2}) visualSource={(_localVisualSourceGo != null)} spritePath={string.Join("/", _sourceSpritePath)} fallbackPath={string.Join("/", _fallbackSpritePath.Select(s => s.Name))} headOffset=({_headScreenOffset.x:F0},{_headScreenOffset.y:F0})");
         }
         catch (Exception ex)
         {
@@ -206,6 +320,127 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
             _hasLocalOrigin = true;
             _localOriginPos = Vector3.zero;
         }
+    }
+
+    private void CaptureNativeEntityCanvas(Player localPlayer)
+    {
+        try
+        {
+            EntityCanvas? canvas = null;
+            try { canvas = localPlayer.MyEntityCanvas; } catch (Exception ex) { MelonLogger.Warning($"[CoopTeammateVisual] MyEntityCanvas failed: {ex.Message}"); }
+            if (canvas == null)
+            {
+                try { canvas = localPlayer.visualEntity?.entityCanvas; } catch { }
+            }
+            if (canvas == null || canvas.Pointer == IntPtr.Zero) return;
+
+            try
+            {
+                var healthImage = canvas.healthImage;
+                if (healthImage != null && healthImage.Pointer != IntPtr.Zero)
+                {
+                    Sprite? hs = healthImage.sprite;
+                    if (hs != null && hs.Pointer != IntPtr.Zero) _localHealthSprite = hs;
+                    RectTransform? rt = healthImage.rectTransform;
+                    ProjectWorld(_localOriginPos, out float rootScreenX, out float rootScreenY, out _);
+                    if (rt != null && rt.Pointer != IntPtr.Zero)
+                    {
+                        Vector3 pos = rt.position;
+                        bool overlay = false;
+                        try
+                        {
+                            Canvas? cv = canvas.canvas;
+                            if (cv != null && cv.Pointer != IntPtr.Zero)
+                                overlay = cv.renderMode == RenderMode.ScreenSpaceOverlay;
+                        }
+                        catch { }
+                        Vector3 screenPos = pos;
+                        if (!overlay)
+                        {
+                            Camera? cam = Camera.main;
+                            if (cam != null && cam.Pointer != IntPtr.Zero)
+                                screenPos = cam.WorldToScreenPoint(pos);
+                            else
+                                overlay = true;
+                        }
+                        if (overlay || (screenPos.x > -64f && screenPos.x < Screen.width + 64f && screenPos.y > -64f && screenPos.y < Screen.height + 64f))
+                        {
+                            _headScreenOffset = new Vector2(screenPos.x - rootScreenX, screenPos.y - rootScreenY);
+                            _headOffsetCaptured = true;
+                        }
+                    }
+                }
+                var blockImage = canvas.blockImage;
+                if (blockImage != null && blockImage.Pointer != IntPtr.Zero)
+                {
+                    Sprite? bs = blockImage.sprite;
+                    if (bs != null && bs.Pointer != IntPtr.Zero) _localBlockSprite = bs;
+                }
+                MelonLogger.Msg($"[CoopTeammateVisual] native canvas sprites heart={(_localHealthSprite != null)} block={(_localBlockSprite != null)} headOffsetCaptured={_headOffsetCaptured}");
+            }
+            catch (Exception ex)
+            {
+                MelonLogger.Warning($"[CoopTeammateVisual] capture EntityCanvas sprites failed: {ex.Message}");
+            }
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopTeammateVisual] CaptureNativeEntityCanvas failed: {ex.Message}");
+        }
+    }
+
+    private static string[] BuildRelativePath(Transform root, Transform target)
+    {
+        if (root == null || target == null) return Array.Empty<string>();
+        if (target == root) return new[] { root.name };
+        var stack = new Stack<string>();
+        Transform? cur = target;
+        int guard = 0;
+        while (cur != null && cur != root && guard++ < 32)
+        {
+            stack.Push(cur.name);
+            cur = cur.parent;
+        }
+        if (cur != root) return Array.Empty<string>();
+        return stack.ToArray();
+    }
+
+    private static List<PathSegment> CapturePathFromAncestor(Transform ancestor, Transform target)
+    {
+        var segments = new List<PathSegment>();
+        if (ancestor == null || target == null) return segments;
+        if (target == ancestor)
+        {
+            segments.Add(new PathSegment
+            {
+                Name = target.name,
+                LocalPosition = target.localPosition,
+                LocalRotation = target.localRotation,
+                LocalScale = target.localScale,
+            });
+            return segments;
+        }
+        var chain = new List<Transform>();
+        Transform? cur = target;
+        int guard = 0;
+        while (cur != null && cur != ancestor && guard++ < 32)
+        {
+            chain.Add(cur);
+            cur = cur.parent;
+        }
+        if (cur != ancestor) return segments;
+        chain.Reverse();
+        foreach (Transform t in chain)
+        {
+            segments.Add(new PathSegment
+            {
+                Name = t.name,
+                LocalPosition = t.localPosition,
+                LocalRotation = t.localRotation,
+                LocalScale = t.localScale,
+            });
+        }
+        return segments;
     }
 
     private void UpdateSlotLayout(CoopSession session, Player localPlayer)
@@ -235,12 +470,30 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
         float dt = Math.Max(0.001f, Time.deltaTime);
         float lerpT = Math.Min(1f, dt / LerpDurationSeconds);
 
+        // 仅在槽位变化或尚未到位时移动本地玩家；到位后让原生受击/攻击位移动画自由发挥。
         Vector3 localTarget = ComputeSlotPosition(_localOrderIndex);
         try
         {
             Transform transform = localPlayer.transform;
             if (transform != null)
-                transform.position = Vector3.Lerp(transform.position, localTarget, lerpT);
+            {
+                if (_localAppliedOrderIndex != _localOrderIndex)
+                {
+                    _localAppliedOrderIndex = _localOrderIndex;
+                    _localReachedSlot = false;
+                }
+                if (!_localReachedSlot)
+                {
+                    Vector3 current = transform.position;
+                    Vector3 next = Vector3.Lerp(current, localTarget, lerpT);
+                    if ((localTarget - next).sqrMagnitude <= ReachedEpsilonSqr)
+                    {
+                        next = localTarget;
+                        _localReachedSlot = true;
+                    }
+                    transform.position = next;
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -275,9 +528,15 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
             entry.OrderIndex = Math.Max(0, order.IndexOf(player.PlayerId));
             entry.TargetPos = ComputeSlotPosition(entry.OrderIndex);
             entry.CurrentPos = Vector3.Lerp(entry.CurrentPos, entry.TargetPos, lerpT);
+            if ((entry.TargetPos - entry.CurrentPos).sqrMagnitude <= ReachedEpsilonSqr)
+                entry.CurrentPos = entry.TargetPos;
             try
             {
-                if (entry.Go != null) entry.Go.transform.position = entry.CurrentPos;
+                if (entry.Go != null)
+                {
+                    entry.Go.transform.position = entry.CurrentPos + entry.VisualOffset;
+                    entry.Go.transform.rotation = entry.BaseRotation;
+                }
                 if (entry.Renderer != null && _localSortingCached)
                     entry.Renderer.sortingOrder = CoopFormationRules.SortingOrderForSlot(_localBaseSortingOrder, entry.OrderIndex);
             }
@@ -290,7 +549,7 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
 
     private Vector3 ComputeSlotPosition(int orderIndex)
     {
-        (float ox, float oy) = CoopFormationRules.ComputeSlotOffset(orderIndex, SlotOffsetX, SlotOffsetY);
+        (float ox, float oy) = CoopFormationRules.ComputeSlotOffset(orderIndex);
         return _localOriginPos + new Vector3(ox, oy, 0f);
     }
 
@@ -333,40 +592,6 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
             }
             catch { }
 
-            var go = new GameObject($"DitdCoop_TeammateAvatar_P{player.PlayerId}");
-            Vector3 startPos = ComputeSlotPosition(0);
-            go.transform.position = startPos;
-
-            SpriteRenderer renderer = go.AddComponent<SpriteRenderer>();
-            try
-            {
-                if (fallbackSprite != null) renderer.sprite = fallbackSprite;
-                if (_localRenderer != null && _localSortingCached)
-                {
-                    renderer.sortingLayerID = _localBaseSortingLayerId;
-                    renderer.sortingOrder = _localBaseSortingOrder;
-                    try
-                    {
-                        Material shared = _localRenderer.sharedMaterial;
-                        if (shared != null && shared.Pointer != IntPtr.Zero)
-                            renderer.sharedMaterial = shared;
-                    }
-                    catch { }
-                    try { go.transform.localScale = _localRenderer.transform.localScale; } catch { }
-                }
-                else
-                {
-                    go.transform.localScale = new Vector3(0.75f, 0.75f, 1f);
-                }
-                renderer.color = Color.white;
-            }
-            catch (Exception ex)
-            {
-                MelonLogger.Warning($"[CoopTeammateVisual] configure sprite renderer failed: {ex.Message}");
-            }
-
-            Animator? animator = null;
-            string mode = "sprite_fallback";
             RuntimeAnimatorController? controller = null;
             try
             {
@@ -375,32 +600,458 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
             }
             catch { }
 
+            AvatarEntry? entry = null;
             if (controller != null)
+                entry = TryCreateClonedAvatar(player, controller, fallbackSprite);
+            if (entry == null)
+                entry = CreateManualAvatar(player, controller, fallbackSprite);
+
+            if (entry != null)
+            {
+                entry.TargetPos = ComputeSlotPosition(0);
+                entry.CurrentPos = entry.TargetPos;
+                try
+                {
+                    if (entry.Go != null)
+                    {
+                        entry.Go.transform.position = entry.CurrentPos + entry.VisualOffset;
+                        entry.Go.transform.rotation = entry.BaseRotation;
+                    }
+                }
+                catch { }
+                MelonLogger.Msg($"[CoopTeammateVisual] created avatar P{player.PlayerId} char={player.CharacterName} mode={entry.RenderMode} clone={entry.CloneMode} sprite={(fallbackSprite != null)}");
+            }
+            return entry;
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopTeammateVisual] CreateAvatar P{player.PlayerId} failed: {ex.Message}");
+            return null;
+        }
+    }
+
+    private AvatarEntry? TryCreateClonedAvatar(LobbyPlayerInfo player, RuntimeAnimatorController controller, Sprite? unlockableSprite)
+    {
+        if (_localVisualSourceGo == null || _localVisualSourceGo.Pointer == IntPtr.Zero)
+        {
+            MelonLogger.Msg("[CoopTeammateVisual] clone skipped: no visual source");
+            return null;
+        }
+        GameObject? stage = null;
+        GameObject? clone = null;
+        try
+        {
+            stage = new GameObject("DitdCoop_AvatarCloneStage");
+            stage.SetActive(false);
+
+            clone = UnityEngine.Object.Instantiate<GameObject>(_localVisualSourceGo, stage.transform);
+            if (clone == null || clone.Pointer == IntPtr.Zero)
+            {
+                MelonLogger.Msg("[CoopTeammateVisual] clone skipped: instantiate returned null");
+                return null;
+            }
+            clone.SetActive(false);
+
+            StripToPureVisual(clone);
+
+            Animator? animator = FindFirstComponent<Animator>(clone);
+            if (animator == null || animator.Pointer == IntPtr.Zero)
+            {
+                MelonLogger.Msg("[CoopTeammateVisual] clone fallback: no Animator after strip, using manual hierarchy");
+                DestroyCloneStage(stage, clone);
+                return null;
+            }
+
+            SpriteRenderer? primary = FindPrimaryRenderer(clone);
+            if (primary == null || primary.Pointer == IntPtr.Zero)
+            {
+                MelonLogger.Msg($"[CoopTeammateVisual] clone skipped: no primary SpriteRenderer path={string.Join("/", _sourceSpritePath)}");
+                DestroyCloneStage(stage, clone);
+                return null;
+            }
+            MelonLogger.Msg($"[CoopTeammateVisual] clone primary renderer found {primary.gameObject.name} animator={animator.gameObject.name}");
+
+            try
+            {
+                primary.sprite = null;
+                primary.color = Color.white;
+            }
+            catch { }
+
+            try
+            {
+                animator.runtimeAnimatorController = controller;
+                animator.enabled = true;
+            }
+            catch (Exception ex)
+            {
+                MelonLogger.Warning($"[CoopTeammateVisual] swap clone animator controller failed: {ex.Message}");
+                DestroyCloneStage(stage, clone);
+                return null;
+            }
+
+            clone.name = $"DitdCoop_TeammateAvatar_P{player.PlayerId}";
+            try { clone.transform.SetParent(null, true); } catch { clone.transform.SetParent(null, false); }
+            clone.transform.position = _localOriginPos + _visualSourceOffset;
+            clone.transform.rotation = _visualSourceRotation;
+            clone.transform.localScale = _visualSourceScale;
+            clone.SetActive(true);
+
+            try
+            {
+                animator.Rebind();
+                animator.Update(0f);
+                animator.Play(VisualEntity.AnimStateIdle, 0, 0f);
+            }
+            catch (Exception ex)
+            {
+                MelonLogger.Warning($"[CoopTeammateVisual] start clone animator failed: {ex.Message}");
+            }
+
+            try { UnityEngine.Object.DestroyImmediate(stage); } catch { stage = null; }
+
+            bool hasDamage = HasParameter(animator, VisualEntity.AnimParamDamage);
+            bool hasDeath = HasParameter(animator, VisualEntity.AnimParamDeath);
+            IntPtr unlockablePtr = IntPtr.Zero;
+            try { if (unlockableSprite != null) unlockablePtr = unlockableSprite.Pointer; } catch { }
+
+            return new AvatarEntry
+            {
+                PlayerId = player.PlayerId,
+                CharacterName = player.CharacterName,
+                PlayerName = player.Name,
+                Go = clone,
+                Renderer = primary,
+                Animator = animator,
+                RenderMode = "animator",
+                CloneMode = true,
+                UnlockableSpritePtr = unlockablePtr,
+                VisualOffset = _visualSourceOffset,
+                BaseRotation = _visualSourceRotation,
+                BaseScale = _visualSourceScale,
+                BreathPhase = (player.PlayerId * 1.37f) % 6.28f,
+                HasDamageParam = hasDamage,
+                HasDeathParam = hasDeath,
+            };
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopTeammateVisual] clone avatar P{player.PlayerId} failed, trying manual hierarchy: {ex.Message}");
+            try { DestroyCloneStage(stage, clone); } catch { }
+            return null;
+        }
+    }
+
+    private static void DestroyCloneStage(GameObject? stage, GameObject? clone)
+    {
+        try { if (clone != null && clone.Pointer != IntPtr.Zero) UnityEngine.Object.DestroyImmediate(clone); } catch { }
+        try { if (stage != null && stage.Pointer != IntPtr.Zero) UnityEngine.Object.DestroyImmediate(stage); } catch { }
+    }
+
+    private static void StripToPureVisual(GameObject clone)
+    {
+        var removeGos = new HashSet<int>();
+        var toDestroy = new List<Component>();
+        try
+        {
+            var comps = clone.GetComponentsInChildren<Component>(true);
+            if (comps != null)
+            {
+                for (int i = 0; i < comps.Length; i++)
+                {
+                    Component? comp = comps[i];
+                    if (comp == null || comp.Pointer == IntPtr.Zero) continue;
+                    // IL2CPP 组件数组的托管包装可能只暴露基类，必须用 TryCast 判断真实类型
+                    Transform? transformComp = comp.TryCast<Transform>();
+                    if (transformComp != null)
+                    {
+                        RectTransform? rectComp = comp.TryCast<RectTransform>();
+                        if (rectComp != null && comp.gameObject != null && comp.gameObject != clone)
+                            removeGos.Add(comp.gameObject.GetInstanceID());
+                        continue;
+                    }
+                    Animator? animatorComp = comp.TryCast<Animator>();
+                    SpriteRenderer? spriteComp = comp.TryCast<SpriteRenderer>();
+                    SortingGroup? sortingGroupComp = comp.TryCast<SortingGroup>();
+                    if (animatorComp != null || spriteComp != null || sortingGroupComp != null)
+                        continue;
+
+                    bool removeGo = false;
+                    try
+                    {
+                        if (comp.TryCast<Graphic>() != null
+                            || comp.TryCast<Canvas>() != null
+                            || comp.TryCast<EntityCanvas>() != null
+                            || comp.TryCast<VisualEntity>() != null)
+                            removeGo = true;
+                    }
+                    catch { }
+                    if (removeGo && comp.gameObject != null && comp.gameObject != clone)
+                        removeGos.Add(comp.gameObject.GetInstanceID());
+                    toDestroy.Add(comp);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopTeammateVisual] gather clone components failed: {ex.Message}");
+        }
+
+        foreach (Component comp in toDestroy)
+        {
+            try
+            {
+                if (comp == null || comp.Pointer == IntPtr.Zero) continue;
+                if (comp.TryCast<Transform>() != null) continue;
+                UnityEngine.Object.DestroyImmediate(comp);
+            }
+            catch (Exception ex)
+            {
+                MelonLogger.Warning($"[CoopTeammateVisual] strip component failed: {ex.Message}");
+            }
+        }
+
+        if (removeGos.Count > 0)
+        {
+            try
+            {
+                var transforms = clone.GetComponentsInChildren<Transform>(true);
+                if (transforms != null)
+                {
+                    for (int i = 0; i < transforms.Length; i++)
+                    {
+                        Transform? t = transforms[i];
+                        if (t == null || t.Pointer == IntPtr.Zero) continue;
+                        GameObject go = t.gameObject;
+                        if (go == null || go == clone) continue;
+                        if (!removeGos.Contains(go.GetInstanceID())) continue;
+                        try
+                        {
+                            if (FindSpriteOrAnimator(go)) continue;
+                            UnityEngine.Object.DestroyImmediate(go);
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                MelonLogger.Warning($"[CoopTeammateVisual] remove non-visual clone children failed: {ex.Message}");
+            }
+        }
+    }
+
+    private static bool FindSpriteOrAnimator(GameObject go)
+    {
+        try
+        {
+            var comps = go.GetComponentsInChildren<Component>(true);
+            if (comps == null) return false;
+            for (int i = 0; i < comps.Length; i++)
+            {
+                Component? c = comps[i];
+                if (c == null || c.Pointer == IntPtr.Zero) continue;
+                if (c.TryCast<SpriteRenderer>() != null || c.TryCast<Animator>() != null) return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private static T? FindFirstComponent<T>(GameObject go) where T : Component
+    {
+        try
+        {
+            var comps = go.GetComponentsInChildren<Component>(true);
+            if (comps == null) return null;
+            for (int i = 0; i < comps.Length; i++)
+            {
+                Component? c = comps[i];
+                if (c == null || c.Pointer == IntPtr.Zero) continue;
+                T? typed = c.TryCast<T>();
+                if (typed != null && typed.Pointer != IntPtr.Zero) return typed;
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    private SpriteRenderer? FindPrimaryRenderer(GameObject clone)
+    {
+        if (clone == null) return null;
+        try
+        {
+            if (_sourceSpritePath.Length == 1)
+            {
+                SpriteRenderer? rootRenderer = FindFirstComponent<SpriteRenderer>(clone);
+                if (rootRenderer != null && rootRenderer.Pointer != IntPtr.Zero) return rootRenderer;
+            }
+            Transform? target = null;
+            if (_sourceSpritePath.Length > 0)
+            {
+                Transform? cur = clone.transform;
+                string[] path = _sourceSpritePath;
+                int start = (_sourceSpritePath.Length == 1 && clone.name == path[0]) ? 1 : 0;
+                for (int i = start; i < path.Length && cur != null; i++)
+                    cur = FindDirectChild(cur, path[i]);
+                target = cur;
+            }
+            if (target != null)
+            {
+                SpriteRenderer? r = FindFirstComponent<SpriteRenderer>(target.gameObject);
+                if (r != null && r.Pointer != IntPtr.Zero) return r;
+            }
+        }
+        catch { }
+        try
+        {
+            SpriteRenderer? best = null;
+            int bestOrder = int.MinValue;
+            var comps = clone.GetComponentsInChildren<Component>(true);
+            if (comps != null)
+            {
+                for (int i = 0; i < comps.Length; i++)
+                {
+                    Component? c = comps[i];
+                    if (c == null || c.Pointer == IntPtr.Zero) continue;
+                    SpriteRenderer? r = c.TryCast<SpriteRenderer>();
+                    if (r == null || r.Pointer == IntPtr.Zero) continue;
+                    string n = r.gameObject != null ? r.gameObject.name ?? string.Empty : string.Empty;
+                    if (n.IndexOf("shadow", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                    if (r.sortingOrder >= bestOrder)
+                    {
+                        bestOrder = r.sortingOrder;
+                        best = r;
+                    }
+                }
+            }
+            return best;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static Transform? FindDirectChild(Transform parent, string name)
+    {
+        if (parent == null || string.IsNullOrEmpty(name)) return null;
+        try
+        {
+            int count = parent.childCount;
+            for (int i = 0; i < count; i++)
+            {
+                Transform child = parent.GetChild(i);
+                if (child != null && child.name == name) return child;
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    private AvatarEntry? CreateManualAvatar(LobbyPlayerInfo player, RuntimeAnimatorController? controller, Sprite? fallbackSprite)
+    {
+        try
+        {
+            var go = new GameObject($"DitdCoop_TeammateAvatar_P{player.PlayerId}");
+            Vector3 startPos = ComputeSlotPosition(0);
+            bool animatorMode = controller != null;
+            Vector3 offset = animatorMode ? _fallbackRootOffset : Vector3.zero;
+            Quaternion baseRot = animatorMode ? _fallbackRootRotation : Quaternion.identity;
+            Vector3 baseScale = animatorMode ? _fallbackRootScale : new Vector3(0.75f, 0.75f, 1f);
+            go.transform.position = startPos + offset;
+            go.transform.rotation = baseRot;
+            go.transform.localScale = baseScale;
+
+            SpriteRenderer? renderer = null;
+            Animator? animator = null;
+            if (animatorMode)
             {
                 try
                 {
                     animator = go.AddComponent<Animator>();
                     animator.runtimeAnimatorController = controller;
-                    animator.Play(VisualEntity.AnimStateIdle, 0, 0f);
-                    mode = "animator";
                 }
                 catch (Exception ex)
                 {
-                    MelonLogger.Warning($"[CoopTeammateVisual] attach animator failed, fallback to sprite: {ex.Message}");
+                    MelonLogger.Warning($"[CoopTeammateVisual] manual animator attach failed: {ex.Message}");
                     animator = null;
-                    mode = "sprite_fallback";
+                    animatorMode = false;
                 }
             }
 
-            bool hasDamage = false;
-            bool hasDeath = false;
-            if (animator != null)
+            if (animatorMode)
             {
-                hasDamage = HasParameter(animator, VisualEntity.AnimParamDamage);
-                hasDeath = HasParameter(animator, VisualEntity.AnimParamDeath);
+                Transform parent = go.transform;
+                if (_fallbackSpritePath.Count > 0)
+                {
+                    for (int i = 0; i < _fallbackSpritePath.Count; i++)
+                    {
+                        PathSegment seg = _fallbackSpritePath[i];
+                        var childGo = new GameObject(string.IsNullOrEmpty(seg.Name) ? "Sprite" : seg.Name);
+                        childGo.transform.SetParent(parent, false);
+                        childGo.transform.localPosition = seg.LocalPosition;
+                        childGo.transform.localRotation = seg.LocalRotation;
+                        childGo.transform.localScale = seg.LocalScale;
+                        parent = childGo.transform;
+                    }
+                    renderer = parent.gameObject.AddComponent<SpriteRenderer>();
+                }
+                else
+                {
+                    var childGo = new GameObject("Sprite");
+                    childGo.transform.SetParent(go.transform, false);
+                    renderer = childGo.AddComponent<SpriteRenderer>();
+                }
+                try
+                {
+                    renderer.sprite = null;
+                    renderer.color = Color.white;
+                    if (_localSortingCached)
+                    {
+                        renderer.sortingLayerID = _localBaseSortingLayerId;
+                        renderer.sortingOrder = _localBaseSortingOrder;
+                    }
+                    if (_localSharedMaterial != null && _localSharedMaterial.Pointer != IntPtr.Zero)
+                        renderer.sharedMaterial = _localSharedMaterial;
+                }
+                catch { }
+                try
+                {
+                    animator!.Rebind();
+                    animator.Update(0f);
+                    animator!.Play(VisualEntity.AnimStateIdle, 0, 0f);
+                }
+                catch (Exception ex) { MelonLogger.Warning($"[CoopTeammateVisual] manual animator start failed: {ex.Message}"); }
+            }
+            else
+            {
+                renderer = go.AddComponent<SpriteRenderer>();
+                try
+                {
+                    if (fallbackSprite != null) renderer.sprite = fallbackSprite;
+                    renderer.color = Color.white;
+                    if (_localSortingCached)
+                    {
+                        renderer.sortingLayerID = _localBaseSortingLayerId;
+                        renderer.sortingOrder = _localBaseSortingOrder;
+                        if (_localSharedMaterial != null && _localSharedMaterial.Pointer != IntPtr.Zero)
+                            renderer.sharedMaterial = _localSharedMaterial;
+                    }
+                    go.transform.localScale = new Vector3(0.75f, 0.75f, 1f);
+                }
+                catch (Exception ex)
+                {
+                    MelonLogger.Warning($"[CoopTeammateVisual] configure manual sprite renderer failed: {ex.Message}");
+                }
             }
 
-            var entry = new AvatarEntry
+            bool hasDamage = animator != null && HasParameter(animator, VisualEntity.AnimParamDamage);
+            bool hasDeath = animator != null && HasParameter(animator, VisualEntity.AnimParamDeath);
+            IntPtr unlockablePtr = IntPtr.Zero;
+            try { if (fallbackSprite != null) unlockablePtr = fallbackSprite.Pointer; } catch { }
+
+            return new AvatarEntry
             {
                 PlayerId = player.PlayerId,
                 CharacterName = player.CharacterName,
@@ -408,20 +1059,20 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
                 Go = go,
                 Renderer = renderer,
                 Animator = animator,
-                RenderMode = mode,
-                TargetPos = startPos,
-                CurrentPos = startPos,
+                RenderMode = animatorMode ? "animator" : "sprite_fallback",
+                CloneMode = false,
+                UnlockableSpritePtr = unlockablePtr,
+                VisualOffset = offset,
+                BaseRotation = baseRot,
                 BaseScale = go.transform.localScale,
                 BreathPhase = (player.PlayerId * 1.37f) % 6.28f,
                 HasDamageParam = hasDamage,
                 HasDeathParam = hasDeath,
             };
-            MelonLogger.Msg($"[CoopTeammateVisual] created avatar P{player.PlayerId} char={player.CharacterName} mode={mode} sprite={(fallbackSprite != null)}");
-            return entry;
         }
         catch (Exception ex)
         {
-            MelonLogger.Warning($"[CoopTeammateVisual] CreateAvatar P{player.PlayerId} failed: {ex.Message}");
+            MelonLogger.Warning($"[CoopTeammateVisual] CreateManualAvatar P{player.PlayerId} failed: {ex.Message}");
             return null;
         }
     }
@@ -528,13 +1179,13 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
             if (entry.Go == null || entry.Renderer == null) continue;
             try
             {
-                Vector3 displayPos = entry.CurrentPos;
+            Vector3 displayPos = entry.CurrentPos;
                 if (now < entry.DamageUntil)
                 {
                     float dx = (float)Math.Sin(now * 70.0) * 0.08f;
                     displayPos += new Vector3(dx, 0f, 0f);
                 }
-                entry.Go.transform.position = displayPos;
+                entry.Go.transform.position = displayPos + entry.VisualOffset;
 
                 Color color = Color.white;
                 if (entry.IsDowned)
@@ -552,8 +1203,8 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
                 entry.Renderer.color = color;
 
                 Quaternion rotation = entry.IsDowned
-                    ? Quaternion.Euler(0f, 0f, -18f)
-                    : Quaternion.identity;
+                    ? entry.BaseRotation * Quaternion.Euler(0f, 0f, -18f)
+                    : entry.BaseRotation;
                 entry.Go.transform.rotation = rotation;
 
                 if (entry.RenderMode == "sprite_fallback" && !entry.IsDowned)
@@ -564,6 +1215,26 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
                 else
                 {
                     entry.Go.transform.localScale = entry.BaseScale;
+                }
+
+                entry.FramesAlive++;
+                if (entry.RenderMode == "animator" && !entry.SpriteDriven)
+                {
+                    Sprite? sp = entry.Renderer.sprite;
+                    string spName = string.Empty;
+                    try { spName = sp?.name ?? string.Empty; } catch { }
+                    if (sp != null && sp.Pointer != IntPtr.Zero
+                        && !string.Equals(spName, "empty", StringComparison.OrdinalIgnoreCase)
+                        && (entry.UnlockableSpritePtr == IntPtr.Zero || sp.Pointer != entry.UnlockableSpritePtr))
+                    {
+                        entry.SpriteDriven = true;
+                        MelonLogger.Msg($"[CoopTeammateVisual] P{entry.PlayerId} animator sprite driven: {sp.name} frames={entry.FramesAlive}");
+                    }
+                    else if (entry.FramesAlive >= 30 && !entry.SpriteMissingLogged)
+                    {
+                        entry.SpriteMissingLogged = true;
+                        MelonLogger.Warning($"[CoopTeammateVisual] P{entry.PlayerId} animator sprite not driven after {entry.FramesAlive} frames (sprite={(sp != null ? sp.name : "null")})");
+                    }
                 }
             }
             catch (Exception ex)
@@ -621,9 +1292,20 @@ public sealed class CoopTeammateVisualManager : System.IDisposable
         _hasLocalOrigin = false;
         _localRenderer = null;
         _localSortingCached = false;
+        _localVisualSourceGo = null;
+        _localHealthSprite = null;
+        _localBlockSprite = null;
+        _fallbackSprite = null;
+        _fallbackSpritePath = new List<PathSegment>();
+        _localSharedMaterial = null;
+        _sourceSpritePath = Array.Empty<string>();
+        _headScreenOffset = new Vector2(0f, 120f);
+        _headOffsetCaptured = false;
         _giftHighlightActive = false;
         _selectedGiftHandIndex = -1;
         _localOrderIndex = 0;
+        _localAppliedOrderIndex = -1;
+        _localReachedSlot = false;
     }
 
     private static void ProjectWorld(Vector3 world, out float screenX, out float screenY, out bool onScreen)

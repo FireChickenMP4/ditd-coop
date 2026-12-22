@@ -92,6 +92,9 @@ public sealed class CoopRuntimeController
         CommandBridgeRegistry.Register("coop_select_hand_dice", args => SafeCommand(() => SelectHandDiceCommand(args)));
         CommandBridgeRegistry.Register("coop_use_attached_potion", args => SafeCommand(() => UseAttachedPotionCommand(args)));
         CommandBridgeRegistry.Register("coop_save_status", _ => SafeCommand(SaveStatusCommand));
+        CommandBridgeRegistry.Register("coop_set_hud_lang", args => SafeCommand(() => SetHudLangCommand(args)));
+        CommandBridgeRegistry.Register("coop_set_game_lang", args => SafeCommand(() => SetGameLangCommand(args)));
+        CommandBridgeRegistry.Register("coop_toggle_party_panel", args => SafeCommand(() => TogglePartyPanelCommand(args)));
         _teammateVisual = new CoopTeammateVisualManager(this);
         _nativeHud = new CoopNativeHud(this);
     }
@@ -105,11 +108,25 @@ public sealed class CoopRuntimeController
     public string TransportMode => _transportMode;
     public bool NativeHudActive => _nativeHud?.IsActive ?? false;
     public string HudFontMode => NativeHud.FontMode;
+    public string HudLanguageMode => NativeHud.HudLanguageMode;
+    public string HudLanguageResolved => NativeHud.HudLanguageResolved;
+    public bool PartyPanelExpanded => NativeHud.PartyPanelExpanded;
 
     public string ToggleHudFontMode()
     {
         string mode = NativeHud.ToggleFontMode();
         return $"hud_font={mode}";
+    }
+
+    public string SetHudLanguageMode(string mode) => NativeHud.SetLanguageMode(mode);
+    public string CycleHudLanguageMode() => NativeHud.CycleLanguageMode();
+    public bool SetPartyPanelExpanded(bool expanded) => NativeHud.SetPartyPanelExpanded(expanded);
+    public bool TogglePartyPanel() => NativeHud.TogglePartyPanel();
+    public bool SetGameLanguage(bool chinese)
+    {
+        bool ok = SafeGameApi.SetGameLanguage(chinese);
+        if (ok) NativeHud.RefreshLanguageFromGame();
+        return ok;
     }
     public ulong CurrentLobbyId => _steamTransport?.LobbyId ?? 0;
     public string CurrentSteamPersona => _steamTransport?.LocalPersonaName ?? string.Empty;
@@ -1138,6 +1155,46 @@ public sealed class CoopRuntimeController
         };
     }
 
+    private string SetHudLangCommand(string[] args)
+    {
+        string raw = args != null && args.Length > 0 ? args[0] : "auto";
+        string mode = SetHudLanguageMode(raw);
+        return Json(new Dictionary<string, object?>
+        {
+            ["ok"] = true,
+            ["hud_lang_mode"] = mode,
+            ["hud_lang_resolved"] = HudLanguageResolved,
+        });
+    }
+
+    private string SetGameLangCommand(string[] args)
+    {
+        string raw = args != null && args.Length > 0 ? args[0].Trim().ToLowerInvariant() : "en";
+        bool chinese = raw == "zh" || raw == "zh-cn" || raw == "cn" || raw == "chinese";
+        bool ok = SetGameLanguage(chinese);
+        return Json(new Dictionary<string, object?>
+        {
+            ["ok"] = ok,
+            ["game_chinese"] = SafeGameApi.IsGameChineseLanguage(),
+            ["hud_lang_mode"] = HudLanguageMode,
+            ["hud_lang_resolved"] = HudLanguageResolved,
+        });
+    }
+
+    private string TogglePartyPanelCommand(string[] args)
+    {
+        bool expanded;
+        string raw = args != null && args.Length > 0 ? args[0].Trim().ToLowerInvariant() : string.Empty;
+        if (raw == "on" || raw == "true" || raw == "1" || raw == "expand") expanded = SetPartyPanelExpanded(true);
+        else if (raw == "off" || raw == "false" || raw == "0" || raw == "collapse") expanded = SetPartyPanelExpanded(false);
+        else expanded = TogglePartyPanel();
+        return Json(new Dictionary<string, object?>
+        {
+            ["ok"] = true,
+            ["party_panel_expanded"] = expanded,
+        });
+    }
+
     private string UiStatusCommand()
     {
         var avatars = new List<Dictionary<string, object?>>();
@@ -1152,8 +1209,13 @@ public sealed class CoopRuntimeController
                     ["character"] = snap.CharacterName,
                     ["player_name"] = snap.PlayerName,
                     ["render_mode"] = snap.RenderMode,
+                    ["sprite_driven"] = snap.SpriteDriven,
+                    ["clone_mode"] = snap.CloneMode,
+                    ["sprite_name"] = snap.SpriteName,
                     ["world"] = new[] { Math.Round(snap.WorldX, 3), Math.Round(snap.WorldY, 3), Math.Round(snap.WorldZ, 3) },
                     ["screen"] = new[] { Math.Round(snap.ScreenX, 1), Math.Round(snap.ScreenY, 1) },
+                    ["body_screen"] = new[] { Math.Round(snap.BodyScreenX, 1), Math.Round(snap.BodyScreenY, 1) },
+                    ["head_screen"] = new[] { Math.Round(snap.HeadScreenX, 1), Math.Round(snap.HeadScreenY, 1) },
                     ["foot_screen"] = new[] { Math.Round(snap.FootScreenX, 1), Math.Round(snap.FootScreenY, 1) },
                     ["order_index"] = snap.OrderIndex,
                     ["slot"] = snap.OrderIndex == 0 ? "1st" : snap.OrderIndex == 1 ? "2nd" : $"{snap.OrderIndex + 1}th",
@@ -1189,6 +1251,9 @@ public sealed class CoopRuntimeController
             ["supportable_potion_count"] = supportablePotions,
             ["donate_bar_visible"] = _nativeHud?.DonateBarVisible ?? false,
             ["local_order_index"] = visual?.LocalOrderIndex ?? 0,
+            ["party_panel_expanded"] = _nativeHud?.PartyPanelExpanded ?? false,
+            ["hud_lang_mode"] = _nativeHud?.HudLanguageMode ?? "auto",
+            ["hud_lang_resolved"] = _nativeHud?.HudLanguageResolved ?? "en",
             ["scene_name"] = SafeGameApi.GetActiveSceneName(),
         });
     }
@@ -1264,11 +1329,11 @@ public sealed class CoopRuntimeController
         if (ok)
         {
             SafeGameApi.ClearSelectedHandDice();
-            ShowToast($"Gifted die -> P{targetId}", true);
+            ShowToast(CoopHudStrings.GiftedDieToast(targetId, NativeHud.ResolvedLanguage), true);
         }
         else
         {
-            ShowToast($"Gift failed: {message}", false);
+            ShowToast(CoopHudStrings.GiftFailedToast(message, NativeHud.ResolvedLanguage), false);
         }
         return Json(new Dictionary<string, object?>
         {
@@ -1339,7 +1404,9 @@ public sealed class CoopRuntimeController
         if (args.Length >= 2 && int.TryParse(args[1], out int parsedTarget) && parsedTarget > 0)
             targetId = parsedTarget;
         bool ok = adapter.TrySendSupportPotion(potionIndex, targetId, out string supportId, out string message);
-        ShowToast(ok ? $"Used attached potion #{potionIndex}" : $"Potion failed: {message}", ok);
+        ShowToast(ok
+            ? CoopHudStrings.UsedAttachedPotionToast(potionIndex, NativeHud.ResolvedLanguage)
+            : CoopHudStrings.PotionFailedToast(message, NativeHud.ResolvedLanguage), ok);
         return Json(new Dictionary<string, object?>
         {
             ["ok"] = ok,

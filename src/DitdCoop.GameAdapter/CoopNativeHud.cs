@@ -15,20 +15,26 @@ namespace DitdCoop.GameAdapter;
 
 /// <summary>
 /// 原生风格 Canvas/TMP 联机 HUD：
-/// 左上角紧凑队伍栏、队友世界附着血条/格挡/换位与附着交互按钮、顶部状态提示条；
-/// 所有非交互元素关闭 raycastTarget，只有按钮与赠骰热区消费射线，绝不阻挡棋盘交互。
+/// 左上角默认收起的可折叠队伍胶囊、队友头顶原版红心/蓝盾与脚下紧凑名牌、
+/// 顶部状态提示条与自动跟随游戏语言的双语文本；非交互元素关闭 raycastTarget。
 /// </summary>
 public sealed class CoopNativeHud : System.IDisposable
 {
-    private const float CardX = 14f;
-    private const float CardY = -66f;
-    private const float CardWidth = 232f;
-    private const float CardHeight = 84f;
-    private const float CardGap = 6f;
-    private const float WorldBarWidth = 172f;
-    private const float WorldBarHeight = 40f;
-    private const float HotZoneWidth = 116f;
-    private const float HotZoneHeight = 150f;
+    private const float PartyToggleX = 12f;
+    private const float PartyToggleY = -34f;
+    private const float PartyToggleWidth = 132f;
+    private const float PartyToggleHeight = 24f;
+    private const float PartyCardX = 12f;
+    private const float PartyCardY = -64f;
+    private const float PartyCardWidth = 210f;
+    private const float PartyCardHeight = 62f;
+    private const float PartyCardGap = 5f;
+    private const float NameplateWidth = 132f;
+    private const float NameplateHeight = 22f;
+    private const float HotZoneWidth = 142f;
+    private const float HotZoneHeight = 176f;
+    private const float TopStatusY = -84f;
+    private const float TopToastY = -112f;
 
     private sealed class CardWidget
     {
@@ -52,17 +58,24 @@ public sealed class CoopNativeHud : System.IDisposable
     private sealed class WorldWidget
     {
         public int PlayerId;
+        public GameObject HeadRoot = null!;
+        public Image HeartImage = null!;
+        public Image HeartBg = null!;
+        public TMP_Text HeadHpText = null!;
+        public Image BlockImage = null!;
+        public TMP_Text HeadBlockText = null!;
         public GameObject Root = null!;
-        public GameObject ExtraRow = null!;
-        public Image Bg = null!;
-        public Image HpFill = null!;
-        public Image ShieldFill = null!;
+        public Image FootBg = null!;
         public TMP_Text NameText = null!;
-        public TMP_Text HpText = null!;
         public Button SwapButton = null!;
         public TMP_Text SwapText = null!;
+        public GameObject ExtraRow = null!;
+        public Image SwapImage = null!;
         public string PotionKey = string.Empty;
         public string DonateKey = string.Empty;
+        public string LangKey = string.Empty;
+        public string LastHeartSprite = string.Empty;
+        public string LastBlockSprite = string.Empty;
         public readonly List<GameObject> ExtraButtons = new();
     }
 
@@ -86,12 +99,20 @@ public sealed class CoopNativeHud : System.IDisposable
     private TMP_Text? _statusText;
     private TMP_Text? _toastText;
     private TMP_Text? _statusNoticeText;
+    private GameObject? _partyToggleRoot;
+    private Image? _partyToggleBg;
+    private TMP_Text? _partyToggleText;
+    private Button? _partyToggleButton;
     private TMP_FontAsset? _font;
     private string _fontMode = "hd";
+    private CoopHudLanguageMode _hudLangMode = CoopHudLanguageMode.Auto;
+    private CoopHudLanguage _resolvedLang = CoopHudLanguage.EnUS;
+    private bool _gameIsChinese;
+    private long _lastLanguageCheckMs;
+    private bool _partyPanelExpanded;
     private bool _built;
     private bool _disposed;
     private long _lastFontAttemptMs;
-    private string _lastPotionKey = string.Empty;
     private string _lastToastMessage = string.Empty;
     private float _toastUntil;
     private bool _toastOk = true;
@@ -104,11 +125,22 @@ public sealed class CoopNativeHud : System.IDisposable
     {
         _controller = controller ?? throw new ArgumentNullException(nameof(controller));
         _fontMode = LoadFontMode();
+        _hudLangMode = LoadHudLanguageMode();
+        _partyPanelExpanded = LoadPartyPanelExpanded();
+        RefreshLanguage(force: true);
     }
 
     public bool IsActive => _built && _canvasGo != null && _canvasGo.activeInHierarchy;
     public string FontMode => _fontMode;
     public bool IsPixelFontMode => string.Equals(_fontMode, "pixel", StringComparison.OrdinalIgnoreCase);
+    public string HudLanguageMode => CoopHudStrings.NormalizeMode(_hudLangMode);
+    public string HudLanguageResolved => CoopHudStrings.ResolveCode(_resolvedLang);
+    public bool PartyPanelExpanded => _partyPanelExpanded;
+    public void RefreshLanguageFromGame() => RefreshLanguage(force: true);
+    public bool DonateBarVisible { get; private set; }
+    public int SupportablePotionCount { get; private set; }
+    public int GiftHighlightVisibleCount { get; private set; }
+    public CoopHudLanguage ResolvedLanguage => _resolvedLang;
 
     /// <summary>在游戏内高清 CJK 字体与像素字体之间切换，并持久化到 MelonPreferences。</summary>
     public string ToggleFontMode()
@@ -122,44 +154,92 @@ public sealed class CoopNativeHud : System.IDisposable
 
     private static string LoadFontMode()
     {
-        string raw = "hd";
-        try
-        {
-            MelonPreferences.CreateCategory("DitdCoop", "DITD Co-op");
-            MelonPreferences_Entry<string> entry = MelonPreferences.CreateEntry(
-                "DitdCoop",
-                "HudFontMode",
-                "hd",
-                "Native HUD font: hd (in-game CJK) or pixel");
-            if (entry != null && !string.IsNullOrWhiteSpace(entry.Value)) raw = entry.Value.Trim();
-        }
-        catch { }
+        string raw = CoopPreferences.Read("HudFontMode", "hd", "Native HUD font: hd (in-game CJK) or pixel");
+        if (string.IsNullOrWhiteSpace(raw)) raw = "hd";
         string? env = Environment.GetEnvironmentVariable("DITD_COOP_HUD_FONT");
         if (!string.IsNullOrWhiteSpace(env)) raw = env.Trim();
-        return string.Equals(raw, "pixel", StringComparison.OrdinalIgnoreCase) ? "pixel" : "hd";
+        return string.Equals(raw.Trim(), "pixel", StringComparison.OrdinalIgnoreCase) ? "pixel" : "hd";
     }
 
     private static void SaveFontMode(string mode)
     {
-        try
-        {
-            MelonPreferences.CreateCategory("DitdCoop", "DITD Co-op");
-            MelonPreferences_Entry<string> entry = MelonPreferences.CreateEntry(
-                "DitdCoop",
-                "HudFontMode",
-                "hd",
-                "Native HUD font: hd (in-game CJK) or pixel");
-            if (entry != null)
-            {
-                entry.Value = mode;
-                MelonPreferences.Save();
-            }
-        }
-        catch { }
+        CoopPreferences.Write("HudFontMode", mode, "hd", "Native HUD font: hd (in-game CJK) or pixel");
     }
-    public bool DonateBarVisible { get; private set; }
-    public int SupportablePotionCount { get; private set; }
-    public int GiftHighlightVisibleCount { get; private set; }
+
+    private static CoopHudLanguageMode LoadHudLanguageMode()
+    {
+        string raw = CoopPreferences.Read("HudLanguageMode", "auto", "Native HUD language: auto, zh, en");
+        if (string.IsNullOrWhiteSpace(raw)) raw = "auto";
+        string? env = Environment.GetEnvironmentVariable("DITD_COOP_HUD_LANG");
+        if (!string.IsNullOrWhiteSpace(env)) raw = env.Trim();
+        return CoopHudStrings.ParseMode(raw);
+    }
+
+    private static void SaveHudLanguageMode(CoopHudLanguageMode mode)
+    {
+        CoopPreferences.Write("HudLanguageMode", CoopHudStrings.NormalizeMode(mode), "auto", "Native HUD language: auto, zh, en");
+    }
+
+    private static bool LoadPartyPanelExpanded()
+    {
+        return CoopPreferences.Read("PartyPanelExpanded", false, "Native HUD party panel expanded by default");
+    }
+
+    private static void SavePartyPanelExpanded(bool expanded)
+    {
+        CoopPreferences.Write("PartyPanelExpanded", expanded, false, "Native HUD party panel expanded by default");
+    }
+
+    public string SetLanguageMode(string raw)
+    {
+        _hudLangMode = CoopHudStrings.ParseMode(raw);
+        SaveHudLanguageMode(_hudLangMode);
+        RefreshLanguage(force: true);
+        MelonLogger.Msg($"[CoopNativeHud] hud lang mode={HudLanguageMode} resolved={HudLanguageResolved}");
+        return CoopHudStrings.NormalizeMode(_hudLangMode);
+    }
+
+    public string CycleLanguageMode()
+    {
+        CoopHudLanguageMode next = _hudLangMode switch
+        {
+            CoopHudLanguageMode.Auto => CoopHudLanguageMode.ZhCN,
+            CoopHudLanguageMode.ZhCN => CoopHudLanguageMode.EnUS,
+            _ => CoopHudLanguageMode.Auto,
+        };
+        return SetLanguageMode(CoopHudStrings.NormalizeMode(next));
+    }
+
+    public bool SetPartyPanelExpanded(bool expanded)
+    {
+        _partyPanelExpanded = expanded;
+        SavePartyPanelExpanded(expanded);
+        if (_partyToggleText != null)
+            _partyToggleText.text = BuildPartyToggleSummary(_controller.Session);
+        MelonLogger.Msg($"[CoopNativeHud] party panel expanded={_partyPanelExpanded}");
+        return _partyPanelExpanded;
+    }
+
+    public bool TogglePartyPanel()
+    {
+        return SetPartyPanelExpanded(!_partyPanelExpanded);
+    }
+
+    private void RefreshLanguage(bool force)
+    {
+        long now = Environment.TickCount64;
+        if (!force && now - _lastLanguageCheckMs < 500) return;
+        _lastLanguageCheckMs = now;
+        bool previousChinese = _gameIsChinese;
+        try { _gameIsChinese = SafeGameApi.IsGameChineseLanguage(); }
+        catch { _gameIsChinese = false; }
+        CoopHudLanguage resolved = CoopHudStrings.Resolve(_hudLangMode, _gameIsChinese);
+        if (force || resolved != _resolvedLang || previousChinese != _gameIsChinese)
+        {
+            _resolvedLang = resolved;
+            MelonLogger.Msg($"[CoopNativeHud] language mode={HudLanguageMode} gameChinese={_gameIsChinese} resolved={HudLanguageResolved}");
+        }
+    }
 
     public void ShowToast(string message, bool ok)
     {
@@ -180,6 +260,7 @@ public sealed class CoopNativeHud : System.IDisposable
         if (_disposed) return;
         try
         {
+            RefreshLanguage(force: false);
             CoopSession? session = _controller.Session;
             if (session == null || session.State == CoopSessionState.Disconnected || session.State == CoopSessionState.Lobby)
             {
@@ -235,9 +316,10 @@ public sealed class CoopNativeHud : System.IDisposable
         _worldLayer = CreateLayer("WorldLayer", new Vector2(0f, 0f), new Vector2(0f, 0f), new Vector2(0f, 0f));
         _topCenterLayer = CreateLayer("TopCenter", new Vector2(0.5f, 1f), new Vector2(0.5f, 1f), new Vector2(0.5f, 1f));
 
+        BuildPartyToggle();
         BuildStatusBar();
         _built = true;
-        MelonLogger.Msg($"[CoopNativeHud] canvas built with font={( _font != null ? _font.name : "null")}");
+        MelonLogger.Msg($"[CoopNativeHud] canvas built with font={(_font != null ? _font.name : "null")} lang={HudLanguageMode}/{HudLanguageResolved} partyExpanded={_partyPanelExpanded}");
         return true;
     }
 
@@ -356,6 +438,27 @@ public sealed class CoopNativeHud : System.IDisposable
         return choice;
     }
 
+    private void BuildPartyToggle()
+    {
+        _partyToggleRoot = new GameObject("PartyPanelToggle");
+        _partyToggleRoot.transform.SetParent(_topLeftLayer!.transform, false);
+        RectTransform rt = EnsureRect(_partyToggleRoot);
+        rt.anchorMin = new Vector2(0f, 1f);
+        rt.anchorMax = new Vector2(0f, 1f);
+        rt.pivot = new Vector2(0f, 1f);
+        rt.anchoredPosition = new Vector2(PartyToggleX, PartyToggleY);
+        rt.sizeDelta = new Vector2(PartyToggleWidth, PartyToggleHeight);
+        _partyToggleBg = _partyToggleRoot.AddComponent<Image>();
+        _partyToggleBg.color = new Color(0.1f, 0.08f, 0.07f, 0.72f);
+        _partyToggleBg.raycastTarget = true;
+        _partyToggleButton = _partyToggleRoot.AddComponent<Button>();
+        _partyToggleButton.targetGraphic = _partyToggleBg;
+        _partyToggleButton.onClick.AddListener((UnityAction)(() => TogglePartyPanel()));
+        _partyToggleText = CreateStretchText("Text", _partyToggleRoot.transform, new Vector2(5f, 0f), new Vector2(-4f, 0f), 11f, new Color(0.98f, 0.92f, 0.78f, 1f), TextAlignmentOptions.MidlineLeft);
+        _partyToggleText.text = CoopHudStrings.FormatPartyCollapsed(0, 0, 0, _resolvedLang, _partyPanelExpanded);
+        _partyToggleRoot.SetActive(false);
+    }
+
     private void BuildStatusBar()
     {
         _statusBarRoot = new GameObject("StatusBar");
@@ -364,13 +467,14 @@ public sealed class CoopNativeHud : System.IDisposable
         rt.anchorMin = new Vector2(0.5f, 1f);
         rt.anchorMax = new Vector2(0.5f, 1f);
         rt.pivot = new Vector2(0.5f, 1f);
-        rt.anchoredPosition = new Vector2(0f, -10f);
-        rt.sizeDelta = new Vector2(640f, 28f);
+        rt.anchoredPosition = new Vector2(0f, TopStatusY);
+        rt.sizeDelta = new Vector2(640f, 26f);
         Image bg = _statusBarRoot.AddComponent<Image>();
         bg.color = new Color(0.09f, 0.07f, 0.06f, 0.72f);
         bg.raycastTarget = false;
         _statusText = CreateText("StatusText", _statusBarRoot.transform, new Vector2(0, 1), new Vector2(1, 0), new Vector2(0.5f, 0.5f), new Vector2(0, 0), new Vector2(-16, 0), 13f, new Color(0.98f, 0.92f, 0.78f, 1f), TextAlignmentOptions.Center);
-        _statusNoticeText = CreateText("ToastText", _topCenterLayer.transform, new Vector2(0.5f, 1f), new Vector2(0.5f, 1f), new Vector2(0.5f, 1f), new Vector2(0f, -44f), new Vector2(620f, 24f), 13f, new Color(0.75f, 1f, 0.82f, 1f), TextAlignmentOptions.Center);
+        _statusNoticeText = CreateText("ToastText", _topCenterLayer.transform, new Vector2(0.5f, 1f), new Vector2(0.5f, 1f), new Vector2(0.5f, 1f), new Vector2(0f, TopToastY), new Vector2(620f, 24f), 13f, new Color(0.75f, 1f, 0.82f, 1f), TextAlignmentOptions.Center);
+        ApplyOutline(_statusNoticeText, new Color32(18, 12, 10, 235));
         _toastText = _statusNoticeText;
         _toastText.gameObject.SetActive(false);
         _statusBarRoot.SetActive(false);
@@ -408,6 +512,38 @@ public sealed class CoopNativeHud : System.IDisposable
         return text;
     }
 
+    private TMP_Text CreateStretchText(string name, Transform parent, Vector2 offsetMin, Vector2 offsetMax, float fontSize, Color color, TextAlignmentOptions alignment)
+    {
+        var go = new GameObject(name);
+        go.transform.SetParent(parent, false);
+        RectTransform rt = go.AddComponent<RectTransform>();
+        rt.anchorMin = Vector2.zero;
+        rt.anchorMax = Vector2.one;
+        rt.offsetMin = offsetMin;
+        rt.offsetMax = offsetMax;
+        TextMeshProUGUI text = go.AddComponent<TextMeshProUGUI>();
+        if (_font != null) text.font = _font;
+        text.fontSize = fontSize;
+        text.alignment = alignment;
+        text.color = color;
+        text.raycastTarget = false;
+        text.enableWordWrapping = false;
+        text.overflowMode = TextOverflowModes.Ellipsis;
+        text.text = string.Empty;
+        return text;
+    }
+
+    private static void ApplyOutline(TMP_Text text, Color32 color, float width = 0.18f)
+    {
+        try
+        {
+            text.fontStyle = FontStyles.Bold;
+            text.outlineColor = color;
+            text.outlineWidth = width;
+        }
+        catch { }
+    }
+
     private Image CreateImage(string name, Transform parent, Vector2 anchorMin, Vector2 anchorMax, Vector2 pivot, Vector2 anchoredPos, Vector2 size, Color color, bool raycast)
     {
         var go = new GameObject(name);
@@ -424,6 +560,21 @@ public sealed class CoopNativeHud : System.IDisposable
         return image;
     }
 
+    private static Image CreateStretchImage(string name, Transform parent, Vector2 offsetMin, Vector2 offsetMax, Color color, bool raycast)
+    {
+        var go = new GameObject(name);
+        go.transform.SetParent(parent, false);
+        RectTransform rt = go.AddComponent<RectTransform>();
+        rt.anchorMin = Vector2.zero;
+        rt.anchorMax = Vector2.one;
+        rt.offsetMin = offsetMin;
+        rt.offsetMax = offsetMax;
+        Image image = go.AddComponent<Image>();
+        image.color = color;
+        image.raycastTarget = raycast;
+        return image;
+    }
+
     private static RectTransform EnsureRect(GameObject go)
     {
         RectTransform rt = go.GetComponent<RectTransform>();
@@ -431,7 +582,7 @@ public sealed class CoopNativeHud : System.IDisposable
         return rt;
     }
 
-    private static string FormatSlot(int orderIndex) => CoopFormationRules.FormatSlotLabel(orderIndex);
+    private string FormatSlot(int orderIndex) => CoopHudStrings.FormatSlotLabel(orderIndex, _resolvedLang);
 
     private int GetOrderIndex(CoopSession session, int playerId)
     {
@@ -443,6 +594,34 @@ public sealed class CoopNativeHud : System.IDisposable
         return 0;
     }
 
+    private string BuildPartyToggleSummary(CoopSession? session)
+    {
+        if (session == null) return CoopHudStrings.FormatPartyCollapsed(0, 0, 0, _resolvedLang, _partyPanelExpanded);
+        int localId = session.LocalPlayerId.Value;
+        LobbyStateMessage? lobby = session.LobbyState;
+        int remoteId = 0;
+        if (lobby?.Players != null)
+        {
+            foreach (LobbyPlayerInfo p in lobby.Players)
+            {
+                if (p.PlayerId != localId) { remoteId = p.PlayerId; break; }
+            }
+        }
+        if (remoteId == 0)
+        {
+            foreach (int id in session.Teammates.Keys.OrderBy(id => id))
+            {
+                if (id != localId) { remoteId = id; break; }
+            }
+        }
+        if (remoteId == 0) return CoopHudStrings.FormatPartyCollapsed(0, 0, 0, _resolvedLang, _partyPanelExpanded);
+        session.Teammates.TryGetValue(remoteId, out TeammateStatusMessage? status);
+        int hp = status?.Hp ?? 0;
+        int maxHp = status?.MaxHp ?? 0;
+        if (status?.IsDowned == true || session.DownedPlayerIds.Contains(remoteId)) hp = 0;
+        return CoopHudStrings.FormatPartyCollapsed(remoteId, hp, maxHp, _resolvedLang, _partyPanelExpanded);
+    }
+
     private void UpdatePartyCards(CoopSession session)
     {
         List<LobbyPlayerInfo> players = session.LobbyState?.Players != null
@@ -452,8 +631,20 @@ public sealed class CoopNativeHud : System.IDisposable
         if (players.Count == 0)
         {
             players.Add(new LobbyPlayerInfo(localId, $"P{localId}", session.LocalCharacter, false));
+            foreach (int id in session.Teammates.Keys)
+                if (id != localId) players.Add(new LobbyPlayerInfo(id, $"P{id}", "Cinder", false));
         }
-        var activeIds = new HashSet<int>(players.Select(p => p.PlayerId));
+        var remotePlayers = players.Where(p => p.PlayerId != localId).OrderBy(p => p.PlayerId).ToList();
+
+        if (_partyToggleRoot != null)
+        {
+            bool showToggle = remotePlayers.Count > 0;
+            _partyToggleRoot.SetActive(showToggle);
+            if (showToggle && _partyToggleText != null)
+                _partyToggleText.text = BuildPartyToggleSummary(session);
+        }
+
+        var activeIds = new HashSet<int>(remotePlayers.Select(p => p.PlayerId));
         foreach (int id in _cards.Keys.ToList())
         {
             if (!activeIds.Contains(id))
@@ -464,17 +655,19 @@ public sealed class CoopNativeHud : System.IDisposable
         }
 
         int visibleIndex = 0;
-        foreach (LobbyPlayerInfo player in players.OrderBy(p => p.PlayerId))
+        foreach (LobbyPlayerInfo player in remotePlayers)
         {
             if (!_cards.TryGetValue(player.PlayerId, out CardWidget? widget) || widget == null)
             {
                 widget = CreateCard(player.PlayerId);
                 _cards[player.PlayerId] = widget;
             }
+            widget.Root.SetActive(_partyPanelExpanded);
             RectTransform rt = widget.Root.GetComponent<RectTransform>();
             if (rt != null)
-                rt.anchoredPosition = new Vector2(CardX, CardY - visibleIndex * (CardHeight + CardGap));
+                rt.anchoredPosition = new Vector2(PartyCardX, PartyCardY - visibleIndex * (PartyCardHeight + PartyCardGap));
             visibleIndex++;
+            if (!_partyPanelExpanded) continue;
 
             string charName = player.CharacterName ?? "Cinder";
             if (widget.LastChar != charName)
@@ -497,8 +690,7 @@ public sealed class CoopNativeHud : System.IDisposable
                 }
             }
 
-            string label = $"P{player.PlayerId} · {charName}";
-            if (player.PlayerId == localId) label += " (You)";
+            string label = CoopHudStrings.FormatCardTitle(player.PlayerId, charName, false, _resolvedLang);
             if (widget.LastName != label)
             {
                 widget.LastName = label;
@@ -510,35 +702,31 @@ public sealed class CoopNativeHud : System.IDisposable
             int hp = status?.Hp ?? 0;
             int maxHp = status?.MaxHp ?? 0;
             int block = status?.Block ?? 0;
-            if (player.PlayerId == localId && maxHp <= 0)
-            {
-                (int lhp, int lmax, int lblk) = _controller.GetLocalHealthSnapshot();
-                hp = lhp; maxHp = lmax; block = lblk;
-            }
             bool downed = status?.IsDowned == true || session.DownedPlayerIds.Contains(player.PlayerId);
             if (downed) hp = 0;
 
             float ratio = maxHp > 0 ? Math.Max(0f, Math.Min(1f, (float)hp / maxHp)) : 0f;
-            widget.HpFill.rectTransform.sizeDelta = new Vector2(190f * ratio, 9f);
+            widget.HpFill.rectTransform.sizeDelta = new Vector2(170f * ratio, 5f);
             float shieldRatio = maxHp > 0 ? Math.Max(0f, Math.Min(1f, (float)block / Math.Max(1, maxHp))) : 0f;
             if (block > 0) shieldRatio = Math.Max(shieldRatio, Math.Min(1f, block * 0.08f));
-            widget.ShieldFill.rectTransform.sizeDelta = new Vector2(190f * shieldRatio, 4f);
-            widget.HpText.text = $"HP {hp}/{maxHp}  Blk {block}";
+            widget.ShieldFill.rectTransform.sizeDelta = new Vector2(170f * shieldRatio, 3f);
+            widget.HpText.text = CoopHudStrings.FormatCardHp(hp, maxHp, block, _resolvedLang);
 
             int energy = status?.Energy ?? 0;
             int hand = status?.HandCount ?? 0;
             int board = status?.BoardCount ?? 0;
             int slot = GetOrderIndex(session, player.PlayerId);
-            widget.BattleText.text = $"E:{energy} H:{hand} B:{board} [{FormatSlot(slot)}]";
+            widget.BattleText.text = CoopHudStrings.FormatCardBattle(energy, hand, board, slot, _resolvedLang);
 
             (string badge, Color badgeColor) = ResolveStatusBadge(session, player.PlayerId, localId, status, downed);
             widget.StatusText.text = badge;
             widget.StatusText.color = badgeColor;
+            widget.StatusText.fontSize = badge.Length > 10 ? 7.5f : 9f;
 
-            bool giftTarget = _controller.TeammateVisual.GiftHighlightActive && player.PlayerId != localId;
+            bool giftTarget = _controller.TeammateVisual.GiftHighlightActive;
             widget.Bg.raycastTarget = giftTarget;
             widget.Button.enabled = giftTarget;
-            widget.GiftText.text = giftTarget ? "[Click -> Gift Dice]" : string.Empty;
+            widget.GiftText.text = giftTarget ? CoopHudStrings.GiftHint(_resolvedLang) : string.Empty;
             widget.GiftText.color = new Color(0.55f, 0.95f, 1f, 1f);
             widget.Bg.color = giftTarget
                 ? Color.Lerp(new Color(0.16f, 0.11f, 0.08f, 0.84f), new Color(0.2f, 0.48f, 0.5f, 0.9f), 0.5f + 0.35f * (float)Math.Sin(Time.time * 6f))
@@ -554,21 +742,23 @@ public sealed class CoopNativeHud : System.IDisposable
         bool downed)
     {
         if (session.DisconnectedPlayerIds.Contains(playerId) || (!session.RemoteConnected && playerId != localId && session.State != CoopSessionState.Lobby && session.State != CoopSessionState.Disconnected))
-            return session.DisconnectedPlayerIds.Contains(playerId) ? ("REJOIN", new Color(0.45f, 0.75f, 1f)) : ("OFFLINE", new Color(0.65f, 0.65f, 0.65f));
-        if (downed) return ("DOWNED", new Color(1f, 0.4f, 0.4f));
+            return session.DisconnectedPlayerIds.Contains(playerId)
+                ? (CoopHudStrings.RejoinBadge(_resolvedLang), new Color(0.45f, 0.75f, 1f))
+                : (CoopHudStrings.OfflineBadge(_resolvedLang), new Color(0.65f, 0.65f, 0.65f));
+        if (downed) return (CoopHudStrings.DownedBadge(_resolvedLang), new Color(1f, 0.4f, 0.4f));
         CoopRunAdapter? run = _controller.RunAdapter;
         if (run != null && run.NodeBarrierWaiting)
         {
-            if (run.NodeWaitingPlayers.Contains(playerId)) return ($"WAIT:{run.NodeBarrierType}", new Color(1f, 0.82f, 0.35f));
-            if (run.NodeReadyPlayers.Contains(playerId)) return ("READY", new Color(0.45f, 0.95f, 0.55f));
+            if (run.NodeWaitingPlayers.Contains(playerId)) return (CoopHudStrings.FormatWaitBadge(run.NodeBarrierType, _resolvedLang), new Color(1f, 0.82f, 0.35f));
+            if (run.NodeReadyPlayers.Contains(playerId)) return (CoopHudStrings.ReadyBadge(_resolvedLang), new Color(0.45f, 0.95f, 0.55f));
         }
         if (status?.IsReady == true || (playerId == localId && _controller.BattleAdapter?.LocalReady == true))
-            return ("READY", new Color(0.45f, 0.95f, 0.55f));
+            return (CoopHudStrings.ReadyBadge(_resolvedLang), new Color(0.45f, 0.95f, 0.55f));
         if (session.State == CoopSessionState.Lobby && session.LobbyState?.Players != null)
         {
             foreach (LobbyPlayerInfo p in session.LobbyState.Players)
             {
-                if (p.PlayerId == playerId && p.Ready) return ("READY", new Color(0.45f, 0.95f, 0.55f));
+                if (p.PlayerId == playerId && p.Ready) return (CoopHudStrings.ReadyBadge(_resolvedLang), new Color(0.45f, 0.95f, 0.55f));
             }
         }
         return (string.Empty, Color.white);
@@ -582,8 +772,8 @@ public sealed class CoopNativeHud : System.IDisposable
         rt.anchorMin = new Vector2(0f, 1f);
         rt.anchorMax = new Vector2(0f, 1f);
         rt.pivot = new Vector2(0f, 1f);
-        rt.anchoredPosition = new Vector2(CardX, CardY);
-        rt.sizeDelta = new Vector2(CardWidth, CardHeight);
+        rt.anchoredPosition = new Vector2(PartyCardX, PartyCardY);
+        rt.sizeDelta = new Vector2(PartyCardWidth, PartyCardHeight);
 
         Image bg = root.AddComponent<Image>();
         bg.color = new Color(0.16f, 0.11f, 0.08f, 0.82f);
@@ -593,29 +783,33 @@ public sealed class CoopNativeHud : System.IDisposable
         int capturedId = playerId;
         button.onClick.AddListener((UnityAction)(() => OnCardClicked(capturedId)));
 
-        // 暗金描边（非交互）
-        Image topBorder = CreateImage("TopBorder", root.transform, new Vector2(0, 1), new Vector2(1, 1), new Vector2(0.5f, 1f), Vector2.zero, new Vector2(0f, 2f), new Color(0.72f, 0.55f, 0.25f, 0.85f), false);
-        Image bottomBorder = CreateImage("BottomBorder", root.transform, new Vector2(0, 0), new Vector2(1, 0), new Vector2(0.5f, 0f), Vector2.zero, new Vector2(0f, 2f), new Color(0.72f, 0.55f, 0.25f, 0.85f), false);
-        Image leftBorder = CreateImage("LeftBorder", root.transform, new Vector2(0, 0), new Vector2(0, 1), new Vector2(0f, 0.5f), Vector2.zero, new Vector2(2f, 0f), new Color(0.72f, 0.55f, 0.25f, 0.85f), false);
-        Image rightBorder = CreateImage("RightBorder", root.transform, new Vector2(1, 0), new Vector2(1, 1), new Vector2(1f, 0.5f), Vector2.zero, new Vector2(2f, 0f), new Color(0.72f, 0.55f, 0.25f, 0.85f), false);
-        _ = topBorder; _ = bottomBorder; _ = leftBorder; _ = rightBorder;
+        // 细描边（非交互）
+        CreateImage("TopBorder", root.transform, new Vector2(0, 1), new Vector2(1, 1), new Vector2(0.5f, 1f), Vector2.zero, new Vector2(0f, 2f), new Color(0.72f, 0.55f, 0.25f, 0.85f), false);
+        CreateImage("BottomBorder", root.transform, new Vector2(0, 0), new Vector2(1, 0), new Vector2(0.5f, 0f), Vector2.zero, new Vector2(0f, 2f), new Color(0.72f, 0.55f, 0.25f, 0.85f), false);
+        CreateImage("LeftBorder", root.transform, new Vector2(0, 0), new Vector2(0, 1), new Vector2(0f, 0.5f), Vector2.zero, new Vector2(2f, 0f), new Color(0.72f, 0.55f, 0.25f, 0.85f), false);
+        CreateImage("RightBorder", root.transform, new Vector2(1, 0), new Vector2(1, 1), new Vector2(1f, 0.5f), Vector2.zero, new Vector2(2f, 0f), new Color(0.72f, 0.55f, 0.25f, 0.85f), false);
 
-        Image badge = CreateImage("Badge", root.transform, new Vector2(0, 1), new Vector2(0, 1), new Vector2(0, 1), new Vector2(6f, -6f), new Vector2(26f, 26f), new Color(0.35f, 0.3f, 0.25f, 1f), false);
-        TMP_Text badgeText = CreateText("BadgeText", badge.transform, new Vector2(0, 0), new Vector2(1, 1), new Vector2(0.5f, 0.5f), Vector2.zero, Vector2.zero, 15f, Color.white, TextAlignmentOptions.Center);
-        badgeText.rectTransform.anchorMin = Vector2.zero;
-        badgeText.rectTransform.anchorMax = Vector2.one;
-        badgeText.rectTransform.offsetMin = Vector2.zero;
-        badgeText.rectTransform.offsetMax = Vector2.zero;
+        Image badge = CreateImage("Badge", root.transform, new Vector2(0, 1), new Vector2(0, 1), new Vector2(0, 1), new Vector2(6f, -5f), new Vector2(22f, 22f), new Color(0.35f, 0.3f, 0.25f, 1f), false);
+        TMP_Text badgeText = CreateStretchText("BadgeText", badge.transform, Vector2.zero, Vector2.zero, 13f, Color.white, TextAlignmentOptions.Center);
 
-        TMP_Text nameText = CreateText("Name", root.transform, new Vector2(0, 1), new Vector2(0, 1), new Vector2(0, 1), new Vector2(36f, -4f), new Vector2(150f, 17f), 13f, new Color(0.98f, 0.93f, 0.82f, 1f), TextAlignmentOptions.MidlineLeft);
-        TMP_Text statusText = CreateText("Status", root.transform, new Vector2(1, 1), new Vector2(1, 1), new Vector2(1, 1), new Vector2(-6f, -4f), new Vector2(40f, 17f), 9f, Color.white, TextAlignmentOptions.MidlineRight);
+        TMP_Text nameText = CreateText("Name", root.transform, new Vector2(0, 1), new Vector2(0, 1), new Vector2(0, 1), new Vector2(32f, -1f), new Vector2(90f, 16f), 12f, new Color(0.98f, 0.93f, 0.82f, 1f), TextAlignmentOptions.MidlineLeft);
+        TMP_Text statusText = CreateText("Status", root.transform, new Vector2(1, 1), new Vector2(1, 1), new Vector2(1, 1), new Vector2(-6f, -1f), new Vector2(76f, 16f), 9f, Color.white, TextAlignmentOptions.MidlineRight);
 
-        Image hpBg = CreateImage("HpBarBg", root.transform, new Vector2(0, 1), new Vector2(0, 1), new Vector2(0, 1), new Vector2(36f, -23f), new Vector2(190f, 9f), new Color(0.1f, 0.08f, 0.07f, 0.95f), false);
-        Image hpFill = CreateImage("HpFill", hpBg.transform, new Vector2(0, 0), new Vector2(0, 0), new Vector2(0, 0), Vector2.zero, new Vector2(190f, 9f), new Color(0.86f, 0.27f, 0.24f, 1f), false);
-        Image shieldFill = CreateImage("ShieldFill", hpBg.transform, new Vector2(0, 0), new Vector2(0, 0), new Vector2(0, 0), new Vector2(0f, 5f), new Vector2(0f, 4f), new Color(0.3f, 0.78f, 0.95f, 0.95f), false);
-        TMP_Text hpText = CreateText("HpText", root.transform, new Vector2(0, 1), new Vector2(0, 1), new Vector2(0, 1), new Vector2(36f, -34f), new Vector2(190f, 14f), 11f, new Color(0.92f, 0.88f, 0.8f, 1f), TextAlignmentOptions.MidlineLeft);
-        TMP_Text battleText = CreateText("BattleText", root.transform, new Vector2(0, 1), new Vector2(0, 1), new Vector2(0, 1), new Vector2(6f, -49f), new Vector2(220f, 14f), 10f, new Color(0.78f, 0.85f, 0.92f, 1f), TextAlignmentOptions.MidlineLeft);
-        TMP_Text giftText = CreateText("GiftText", root.transform, new Vector2(0, 0), new Vector2(0, 0), new Vector2(0, 0), new Vector2(6f, 2f), new Vector2(220f, 13f), 10f, new Color(0.55f, 0.95f, 1f, 1f), TextAlignmentOptions.MidlineLeft);
+        Image hpBg = CreateImage("HpBarBg", root.transform, new Vector2(0, 1), new Vector2(0, 1), new Vector2(0, 1), new Vector2(32f, -18f), new Vector2(170f, 5f), new Color(0.1f, 0.08f, 0.07f, 0.95f), false);
+        Image hpFill = CreateImage("HpFill", hpBg.transform, new Vector2(0, 0), new Vector2(0, 0), new Vector2(0, 0), Vector2.zero, new Vector2(170f, 5f), new Color(0.86f, 0.27f, 0.24f, 1f), false);
+        Image shieldFill = CreateImage("ShieldFill", hpBg.transform, new Vector2(0, 0), new Vector2(0, 0), new Vector2(0, 0), new Vector2(0f, 2f), new Vector2(0f, 3f), new Color(0.3f, 0.78f, 0.95f, 0.95f), false);
+        TMP_Text hpText = CreateText("HpText", root.transform, new Vector2(0, 1), new Vector2(0, 1), new Vector2(0, 1), new Vector2(32f, -24f), new Vector2(174f, 13f), 10f, new Color(0.92f, 0.88f, 0.8f, 1f), TextAlignmentOptions.MidlineLeft);
+        TMP_Text battleText = CreateText("BattleText", root.transform, new Vector2(0, 1), new Vector2(0, 1), new Vector2(0, 1), new Vector2(6f, -38f), new Vector2(200f, 12f), 9f, new Color(0.78f, 0.85f, 0.92f, 1f), TextAlignmentOptions.MidlineLeft);
+        TMP_Text giftText = CreateText("GiftText", root.transform, new Vector2(0, 1), new Vector2(0, 1), new Vector2(0, 1), new Vector2(6f, -50f), new Vector2(200f, 12f), 9f, new Color(0.55f, 0.95f, 1f, 1f), TextAlignmentOptions.MidlineLeft);
+        // 小字号中文 fallback 行高较大，关闭垂直截断避免整行被省略
+        try
+        {
+            hpText.overflowMode = TextOverflowModes.Overflow;
+            battleText.overflowMode = TextOverflowModes.Overflow;
+            giftText.overflowMode = TextOverflowModes.Overflow;
+            statusText.overflowMode = TextOverflowModes.Overflow;
+        }
+        catch { }
 
         return new CardWidget
         {
@@ -696,11 +890,11 @@ public sealed class CoopNativeHud : System.IDisposable
         if (ok)
         {
             SafeGameApi.ClearSelectedHandDice();
-            ShowToast($"Gifted {diceType} {faceValue} -> P{playerId}", true);
+            ShowToast(CoopHudStrings.GiftedToast(diceType, faceValue, playerId, _resolvedLang), true);
         }
         else
         {
-            ShowToast($"Gift failed: {message}", false);
+            ShowToast(CoopHudStrings.GiftFailedToast(message, _resolvedLang), false);
         }
     }
 
@@ -712,12 +906,15 @@ public sealed class CoopNativeHud : System.IDisposable
         {
             if (!activeIds.Contains(id))
             {
-                UnityEngine.Object.Destroy(_worldWidgets[id].Root);
+                DestroyWorldWidget(_worldWidgets[id]);
                 _worldWidgets.Remove(id);
             }
         }
 
-        int localId = session.LocalPlayerId.Value;
+        float scale = _canvas != null && _canvas.scaleFactor > 0f ? _canvas.scaleFactor : 1f;
+        Sprite? nativeHeart = _controller.TeammateVisual.NativeHealthSprite;
+        Sprite? nativeBlock = _controller.TeammateVisual.NativeBlockSprite;
+        string langCode = HudLanguageResolved;
         foreach (TeammateAvatarSnapshot snap in snapshots)
         {
             if (!_worldWidgets.TryGetValue(snap.PlayerId, out WorldWidget? widget) || widget == null)
@@ -725,30 +922,107 @@ public sealed class CoopNativeHud : System.IDisposable
                 widget = CreateWorldWidget(snap.PlayerId);
                 _worldWidgets[snap.PlayerId] = widget;
             }
+            widget.HeadRoot.SetActive(true);
             widget.Root.SetActive(true);
-            RectTransform rt = widget.Root.GetComponent<RectTransform>();
-            float scale = _canvas != null && _canvas.scaleFactor > 0f ? _canvas.scaleFactor : 1f;
-            float px = Mathf.Clamp(snap.FootScreenX / scale, 80f, Screen.width / scale - 80f);
-            float py = Mathf.Clamp(snap.FootScreenY / scale, 70f, Screen.height / scale - 10f);
-            if (rt != null)
-                rt.anchoredPosition = new Vector2(px, py);
 
-            string slot = FormatSlot(snap.OrderIndex);
-            widget.NameText.text = $"{snap.CharacterName} [{slot}]";
+            // 头顶原生红心/蓝盾位置与本地玩家红心对齐
+            RectTransform headRt = widget.HeadRoot.GetComponent<RectTransform>();
+            float headX = Mathf.Clamp(snap.HeadScreenX / scale, 36f, Screen.width / scale - 36f);
+            float headY = Mathf.Clamp(snap.HeadScreenY / scale, 34f, Screen.height / scale - 36f);
+            if (headRt != null)
+                headRt.anchoredPosition = new Vector2(headX, headY);
+
+            // 脚下紧凑名牌严格正对脚底居中
+            RectTransform footRt = widget.Root.GetComponent<RectTransform>();
+            float footX = Mathf.Clamp(snap.FootScreenX / scale, NameplateWidth / 2f, Screen.width / scale - NameplateWidth / 2f);
+            float footY = Mathf.Clamp(snap.FootScreenY / scale - 4f, 46f, Screen.height / scale - 24f);
+            if (footRt != null)
+                footRt.anchoredPosition = new Vector2(footX, footY);
+
             TeammateStatusMessage? status = null;
             session.Teammates.TryGetValue(snap.PlayerId, out status);
             int hp = status?.Hp ?? 0;
             int maxHp = status?.MaxHp ?? 0;
             int block = status?.Block ?? 0;
-            bool downed = snap.IsDowned || status?.IsDowned == true;
+            bool downed = snap.IsDowned || status?.IsDowned == true || session.DownedPlayerIds.Contains(snap.PlayerId);
             if (downed) hp = 0;
-            float ratio = maxHp > 0 ? Math.Max(0f, Math.Min(1f, (float)hp / maxHp)) : 0f;
-            widget.HpFill.rectTransform.sizeDelta = new Vector2(WorldBarWidth * ratio, 7f);
-            float shieldRatio = maxHp > 0 ? Math.Max(0f, Math.Min(1f, (float)block / Math.Max(1, maxHp))) : 0f;
-            if (block > 0) shieldRatio = Math.Max(shieldRatio, Math.Min(1f, block * 0.08f));
-            widget.ShieldFill.rectTransform.sizeDelta = new Vector2(WorldBarWidth * shieldRatio, 3f);
-            widget.HpText.text = downed ? $"[DOWNED] HP 0/{maxHp}" : $"HP {hp}/{maxHp} Blk {block}";
-            widget.HpText.color = downed ? new Color(1f, 0.5f, 0.5f, 1f) : new Color(0.94f, 0.9f, 0.82f, 1f);
+
+            // 原生像素红心（缺失时退回紧凑红心色块）
+            string heartKey = nativeHeart != null ? nativeHeart.name : "fallback";
+            if (widget.LastHeartSprite != heartKey)
+            {
+                widget.LastHeartSprite = heartKey;
+                try
+                {
+                    bool hasNativeHeart = nativeHeart != null && nativeHeart.Pointer != IntPtr.Zero;
+                    if (hasNativeHeart)
+                    {
+                        widget.HeartImage.sprite = nativeHeart;
+                        widget.HeartImage.color = Color.white;
+                        widget.HeartImage.preserveAspect = true;
+                    }
+                    else
+                    {
+                        widget.HeartImage.sprite = null;
+                        widget.HeartImage.color = new Color(0f, 0f, 0f, 0f);
+                    }
+                    widget.HeartImage.type = Image.Type.Simple;
+                    if (widget.HeartBg != null)
+                        widget.HeartBg.color = hasNativeHeart ? new Color(0f, 0f, 0f, 0f) : new Color(0.55f, 0.12f, 0.12f, 0.9f);
+                }
+                catch { }
+            }
+
+            string blockKey = (block > 0 && !downed && nativeBlock != null) ? nativeBlock.name : (block > 0 ? "fallback" : string.Empty);
+            if (widget.LastBlockSprite != blockKey)
+            {
+                widget.LastBlockSprite = blockKey;
+                try
+                {
+                    if (block > 0 && !downed)
+                    {
+                        if (nativeBlock != null && nativeBlock.Pointer != IntPtr.Zero)
+                        {
+                            widget.BlockImage.sprite = nativeBlock;
+                            widget.BlockImage.color = Color.white;
+                            widget.BlockImage.preserveAspect = true;
+                        }
+                        else
+                        {
+                            widget.BlockImage.sprite = null;
+                            widget.BlockImage.color = new Color(0.3f, 0.72f, 0.95f, 1f);
+                        }
+                        widget.BlockImage.type = Image.Type.Simple;
+                    }
+                }
+                catch { }
+            }
+            bool showBlock = block > 0 && !downed;
+            widget.BlockImage.gameObject.SetActive(showBlock);
+            widget.HeadBlockText.gameObject.SetActive(showBlock);
+            if (widget.HeadHpText != null)
+            {
+                if (downed)
+                {
+                    widget.HeadHpText.text = CoopHudStrings.FormatDownedHeadLabel(_resolvedLang);
+                    widget.HeadHpText.color = new Color(1f, 0.35f, 0.35f, 1f);
+                    widget.HeadHpText.fontSize = 14f;
+                }
+                else
+                {
+                    widget.HeadHpText.text = CoopHudStrings.FormatHpHeadText(hp, _resolvedLang);
+                    widget.HeadHpText.color = new Color(1f, 0.97f, 0.9f, 1f);
+                    widget.HeadHpText.fontSize = 18f;
+                }
+            }
+            if (showBlock && widget.HeadBlockText != null)
+            {
+                widget.HeadBlockText.text = block.ToString();
+                widget.HeadBlockText.color = new Color(0.72f, 0.93f, 1f, 1f);
+            }
+
+            widget.NameText.text = CoopHudStrings.FormatWorldName(snap.CharacterName, snap.OrderIndex, _resolvedLang);
+            widget.SwapText.text = CoopHudStrings.SwapButton(_resolvedLang);
 
             // 附着药水快捷条（SelectDice 阶段仅展示可支援药水）
             bool selectDice = _controller.BattleAdapter?.IsInSelectDicePhase() == true;
@@ -785,8 +1059,9 @@ public sealed class CoopNativeHud : System.IDisposable
                 ? string.Join("|", supportPotions.Select(p => $"{p.Index}:{p.Title}:{p.BaseValue}:{BuildPotionSummary(p)}"))
                 : string.Empty;
             string donateKey = canDonate ? $"{snap.PlayerId}:{localHp}:{hp}:{maxHp}:{evenAmount}" : string.Empty;
-            if (widget.PotionKey != potionKey || widget.DonateKey != donateKey)
+            if (widget.LangKey != langCode || widget.PotionKey != potionKey || widget.DonateKey != donateKey)
             {
+                widget.LangKey = langCode;
                 widget.PotionKey = potionKey;
                 widget.DonateKey = donateKey;
                 RebuildExtraButtons(widget, snap.PlayerId, supportPotions, canDonate, localHp, hp, maxHp, evenAmount);
@@ -794,22 +1069,22 @@ public sealed class CoopNativeHud : System.IDisposable
         }
     }
 
-    private static string BuildPotionSummary(LocalPotionSummary potion)
+    private string BuildPotionSummary(LocalPotionSummary potion)
     {
-        var parts = new List<string>();
+        var effects = new List<(string Kind, int Amount, bool Full)>();
         foreach (DitdFramework.SupportEffectDto effect in potion.Effects)
         {
             switch (effect.Kind)
             {
-                case DitdFramework.SupportEffectKind.Block: parts.Add($"+{effect.Amount} Blk"); break;
-                case DitdFramework.SupportEffectKind.Heal: parts.Add($"+{effect.Amount} HP"); break;
-                case DitdFramework.SupportEffectKind.HealFull: parts.Add("Full HP"); break;
-                case DitdFramework.SupportEffectKind.Energy: parts.Add($"+{effect.Amount} E"); break;
-                case DitdFramework.SupportEffectKind.DrawDice: parts.Add($"+{effect.Amount} Draw"); break;
-                case DitdFramework.SupportEffectKind.AddPlayerModifier: parts.Add($"+{effect.Amount} Buff"); break;
+                case DitdFramework.SupportEffectKind.Block: effects.Add(("Block", effect.Amount, false)); break;
+                case DitdFramework.SupportEffectKind.Heal: effects.Add(("Heal", effect.Amount, false)); break;
+                case DitdFramework.SupportEffectKind.HealFull: effects.Add(("HealFull", effect.Amount, true)); break;
+                case DitdFramework.SupportEffectKind.Energy: effects.Add(("Energy", effect.Amount, false)); break;
+                case DitdFramework.SupportEffectKind.DrawDice: effects.Add(("DrawDice", effect.Amount, false)); break;
+                case DitdFramework.SupportEffectKind.AddPlayerModifier: effects.Add(("AddPlayerModifier", effect.Amount, false)); break;
             }
         }
-        return parts.Count > 0 ? string.Join("/", parts) : potion.Title;
+        return CoopHudStrings.BuildPotionEffectSummary(effects, potion.Title, _resolvedLang);
     }
 
     private void RebuildExtraButtons(
@@ -826,49 +1101,55 @@ public sealed class CoopNativeHud : System.IDisposable
             UnityEngine.Object.Destroy(go);
         widget.ExtraButtons.Clear();
 
-        float x = 0f;
+        var specs = new List<(string Name, string Label, float Width, Action OnClick)>();
         if (canDonate)
         {
-            CreateExtraButton(widget, $"Donate+1_P{playerId}", "[+1]", x, () =>
+            specs.Add(($"Donate+1_P{playerId}", CoopHudStrings.Plus1Button, 42f, () =>
             {
-                try { _controller.RequestDonateHealth(playerId, 1); ShowToast($"Donated +1 -> P{playerId}", true); }
-                catch (Exception ex) { ShowToast($"Donate failed: {ex.Message}", false); }
-            });
-            x += 46f;
-            CreateExtraButton(widget, $"Donate+3_P{playerId}", "[+3]", x, () =>
+                try { _controller.RequestDonateHealth(playerId, 1); ShowToast(CoopHudStrings.DonatedToast(1, playerId, _resolvedLang), true); }
+                catch (Exception ex) { ShowToast(CoopHudStrings.DonateFailedToast(ex.Message, _resolvedLang), false); }
+            }));
+            specs.Add(($"Donate+3_P{playerId}", CoopHudStrings.Plus3Button, 42f, () =>
             {
-                try { _controller.RequestDonateHealth(playerId, 3); ShowToast($"Donated +3 -> P{playerId}", true); }
-                catch (Exception ex) { ShowToast($"Donate failed: {ex.Message}", false); }
-            });
-            x += 46f;
+                try { _controller.RequestDonateHealth(playerId, 3); ShowToast(CoopHudStrings.DonatedToast(3, playerId, _resolvedLang), true); }
+                catch (Exception ex) { ShowToast(CoopHudStrings.DonateFailedToast(ex.Message, _resolvedLang), false); }
+            }));
             int even = evenAmount;
-            CreateExtraButton(widget, $"DonateEven_P{playerId}", "[Even]", x, () =>
+            specs.Add(($"DonateEven_P{playerId}", CoopHudStrings.EvenButton(_resolvedLang), 50f, () =>
             {
-                try { _controller.RequestDonateHealth(playerId, even); ShowToast($"Donated {even} -> P{playerId}", true); }
-                catch (Exception ex) { ShowToast($"Donate failed: {ex.Message}", false); }
-            });
-            x += 56f;
+                try { _controller.RequestDonateHealth(playerId, even); ShowToast(CoopHudStrings.DonatedToast(even, playerId, _resolvedLang), true); }
+                catch (Exception ex) { ShowToast(CoopHudStrings.DonateFailedToast(ex.Message, _resolvedLang), false); }
+            }));
         }
         foreach (LocalPotionSummary potion in potions.Take(3))
         {
             LocalPotionSummary captured = potion;
             string label = $"[{potion.Title}:{BuildPotionSummary(potion)}]";
-            CreateExtraButton(widget, $"Potion_{potion.Index}_P{playerId}", label, x, () =>
+            specs.Add(($"Potion_{potion.Index}_P{playerId}", label, 112f, () =>
             {
                 bool ok = _controller.TryUseSupportPotionFromUi(captured.Index, playerId, out string message);
-                ShowToast(ok ? $"Used {captured.Title} -> P{playerId}" : $"Potion failed: {message}", ok);
-            }, 116f);
-            x += 120f;
+                ShowToast(ok ? CoopHudStrings.UsedPotionToast(captured.Title, playerId, _resolvedLang) : CoopHudStrings.PotionFailedToast(message, _resolvedLang), ok);
+            }));
+        }
+        if (specs.Count == 0) return;
+
+        float gap = 4f;
+        float totalWidth = specs.Sum(s => s.Width) + gap * Math.Max(0, specs.Count - 1);
+        float x = -totalWidth / 2f;
+        foreach (var spec in specs)
+        {
+            CreateExtraButton(widget, spec.Name, spec.Label, x, spec.Width, spec.OnClick);
+            x += spec.Width + gap;
         }
     }
 
-    private void CreateExtraButton(WorldWidget widget, string name, string label, float x, Action onClick, float width = 44f)
+    private void CreateExtraButton(WorldWidget widget, string name, string label, float x, float width, Action onClick)
     {
         var go = new GameObject(name);
         go.transform.SetParent(widget.ExtraRow.transform, false);
         RectTransform rt = EnsureRect(go);
-        rt.anchorMin = new Vector2(0f, 1f);
-        rt.anchorMax = new Vector2(0f, 1f);
+        rt.anchorMin = new Vector2(0.5f, 1f);
+        rt.anchorMax = new Vector2(0.5f, 1f);
         rt.pivot = new Vector2(0f, 1f);
         rt.anchoredPosition = new Vector2(x, 0f);
         rt.sizeDelta = new Vector2(width, 20f);
@@ -878,81 +1159,125 @@ public sealed class CoopNativeHud : System.IDisposable
         Button button = go.AddComponent<Button>();
         button.targetGraphic = img;
         button.onClick.AddListener((UnityAction)(() => onClick()));
-        TMP_Text text = CreateText("Text", go.transform, new Vector2(0, 0), new Vector2(1, 1), new Vector2(0.5f, 0.5f), Vector2.zero, Vector2.zero, 9f, new Color(0.98f, 0.92f, 0.78f, 1f), TextAlignmentOptions.Center);
-        text.rectTransform.anchorMin = Vector2.zero;
-        text.rectTransform.anchorMax = Vector2.one;
-        text.rectTransform.offsetMin = Vector2.zero;
-        text.rectTransform.offsetMax = Vector2.zero;
+        TMP_Text text = CreateStretchText("Text", go.transform, Vector2.zero, Vector2.zero, 9f, new Color(0.98f, 0.92f, 0.78f, 1f), TextAlignmentOptions.Center);
         text.text = label;
         widget.ExtraButtons.Add(go);
     }
 
     private WorldWidget CreateWorldWidget(int playerId)
     {
-        var root = new GameObject($"CoopWorldBar_P{playerId}");
-        root.transform.SetParent(_worldLayer!.transform, false);
-        RectTransform rt = EnsureRect(root);
-        rt.anchorMin = new Vector2(0f, 0f);
-        rt.anchorMax = new Vector2(0f, 0f);
-        rt.pivot = new Vector2(0.5f, 1f);
-        rt.anchoredPosition = Vector2.zero;
-        rt.sizeDelta = new Vector2(180f, 66f);
+        // 头顶红心/蓝盾组件（无黑底长条）
+        var headRoot = new GameObject($"CoopHeadHud_P{playerId}");
+        headRoot.transform.SetParent(_worldLayer!.transform, false);
+        RectTransform headRt = EnsureRect(headRoot);
+        headRt.anchorMin = new Vector2(0f, 0f);
+        headRt.anchorMax = new Vector2(0f, 0f);
+        headRt.pivot = new Vector2(0.5f, 0.5f);
+        headRt.anchoredPosition = Vector2.zero;
+        headRt.sizeDelta = new Vector2(150f, 36f);
 
-        Image bg = CreateImage("Bg", root.transform, new Vector2(0, 1), new Vector2(1, 1), new Vector2(0.5f, 1f), Vector2.zero, new Vector2(180f, WorldBarHeight), new Color(0.1f, 0.08f, 0.07f, 0.78f), false);
-        bg.rectTransform.anchorMin = new Vector2(0f, 1f);
-        bg.rectTransform.anchorMax = new Vector2(1f, 1f);
+        Image heartBg = CreateImage("HeartBg", headRoot.transform, new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f), new Vector2(0f, 0f), new Vector2(30f, 28f), new Color(0.55f, 0.12f, 0.12f, 0.9f), false);
+        heartBg.rectTransform.anchorMin = new Vector2(0.5f, 0.5f);
+        heartBg.rectTransform.anchorMax = new Vector2(0.5f, 0.5f);
+        heartBg.rectTransform.pivot = new Vector2(0.5f, 0.5f);
+        Image heartImage = CreateImage("Heart", heartBg.transform, new Vector2(0f, 0f), new Vector2(1f, 1f), new Vector2(0.5f, 0.5f), Vector2.zero, Vector2.zero, Color.white, false);
+        heartImage.rectTransform.anchorMin = Vector2.zero;
+        heartImage.rectTransform.anchorMax = Vector2.one;
+        heartImage.rectTransform.offsetMin = Vector2.zero;
+        heartImage.rectTransform.offsetMax = Vector2.zero;
+        heartImage.preserveAspect = true;
 
-        TMP_Text nameText = CreateText("Name", root.transform, new Vector2(0, 1), new Vector2(0, 1), new Vector2(0, 1), new Vector2(4f, -2f), new Vector2(122f, 14f), 11f, new Color(0.98f, 0.93f, 0.82f, 1f), TextAlignmentOptions.MidlineLeft);
+        TMP_Text headHpText = CreateText("HeadHpText", headRoot.transform, new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f), new Vector2(0f, 0.5f), new Vector2(14f, 0f), new Vector2(84f, 26f), 18f, new Color(1f, 0.97f, 0.9f, 1f), TextAlignmentOptions.MidlineLeft);
+        ApplyOutline(headHpText, new Color32(18, 12, 10, 245), 0.22f);
+
+        Image blockImage = CreateImage("Block", headRoot.transform, new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f), new Vector2(-36f, 0f), new Vector2(26f, 24f), new Color(0.3f, 0.72f, 0.95f, 1f), false);
+        blockImage.preserveAspect = true;
+        blockImage.gameObject.SetActive(false);
+        TMP_Text headBlockText = CreateText("HeadBlockText", headRoot.transform, new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f), new Vector2(1f, 0.5f), new Vector2(-50f, 0f), new Vector2(30f, 24f), 14f, new Color(0.72f, 0.93f, 1f, 1f), TextAlignmentOptions.MidlineRight);
+        ApplyOutline(headBlockText, new Color32(14, 20, 30, 245), 0.2f);
+        headBlockText.gameObject.SetActive(false);
+
+        // 脚下极简名牌（固定 132x22，背景拉伸但父容器固定宽度）
+        var footRoot = new GameObject($"CoopNameplate_P{playerId}");
+        footRoot.transform.SetParent(_worldLayer.transform, false);
+        RectTransform footRt = EnsureRect(footRoot);
+        footRt.anchorMin = new Vector2(0f, 0f);
+        footRt.anchorMax = new Vector2(0f, 0f);
+        footRt.pivot = new Vector2(0.5f, 1f);
+        footRt.anchoredPosition = Vector2.zero;
+        footRt.sizeDelta = new Vector2(NameplateWidth, NameplateHeight);
+
+        Image footBg = CreateStretchImage("Bg", footRoot.transform, Vector2.zero, Vector2.zero, new Color(0.1f, 0.08f, 0.07f, 0.72f), false);
+        footBg.rectTransform.anchorMin = Vector2.zero;
+        footBg.rectTransform.anchorMax = Vector2.one;
+        footBg.rectTransform.offsetMin = Vector2.zero;
+        footBg.rectTransform.offsetMax = Vector2.zero;
+
+        TMP_Text nameText = CreateText("Name", footRoot.transform, new Vector2(0f, 0f), new Vector2(1f, 1f), new Vector2(0f, 0.5f), new Vector2(0f, 0f), new Vector2(-34f, 0f), 10f, new Color(0.98f, 0.93f, 0.82f, 1f), TextAlignmentOptions.MidlineLeft);
+        nameText.rectTransform.anchorMin = Vector2.zero;
+        nameText.rectTransform.anchorMax = Vector2.one;
+        nameText.rectTransform.offsetMin = new Vector2(4f, 0f);
+        nameText.rectTransform.offsetMax = new Vector2(-32f, 0f);
 
         var swapGo = new GameObject("SwapButton");
-        swapGo.transform.SetParent(root.transform, false);
+        swapGo.transform.SetParent(footRoot.transform, false);
         RectTransform swapRt = EnsureRect(swapGo);
-        swapRt.anchorMin = new Vector2(1f, 1f);
-        swapRt.anchorMax = new Vector2(1f, 1f);
-        swapRt.pivot = new Vector2(1f, 1f);
-        swapRt.anchoredPosition = new Vector2(-3f, -2f);
-        swapRt.sizeDelta = new Vector2(48f, 15f);
+        swapRt.anchorMin = new Vector2(1f, 0.5f);
+        swapRt.anchorMax = new Vector2(1f, 0.5f);
+        swapRt.pivot = new Vector2(1f, 0.5f);
+        swapRt.anchoredPosition = new Vector2(-2f, 0f);
+        swapRt.sizeDelta = new Vector2(30f, 17f);
         Image swapImg = swapGo.AddComponent<Image>();
         swapImg.color = new Color(0.26f, 0.2f, 0.14f, 0.95f);
         swapImg.raycastTarget = true;
         Button swapButton = swapGo.AddComponent<Button>();
         swapButton.targetGraphic = swapImg;
+        try
+        {
+            ColorBlock colors = swapButton.colors;
+            colors.normalColor = Color.white;
+            colors.highlightedColor = new Color(1.35f, 1.2f, 0.85f, 1f);
+            colors.pressedColor = new Color(1.5f, 1.35f, 0.9f, 1f);
+            swapButton.colors = colors;
+        }
+        catch { }
         int capturedId = playerId;
         swapButton.onClick.AddListener((UnityAction)(() => OnSwapClicked(capturedId)));
-        TMP_Text swapText = CreateText("SwapText", swapGo.transform, new Vector2(0, 0), new Vector2(1, 1), new Vector2(0.5f, 0.5f), Vector2.zero, Vector2.zero, 9f, new Color(0.98f, 0.9f, 0.72f, 1f), TextAlignmentOptions.Center);
-        swapText.rectTransform.anchorMin = Vector2.zero;
-        swapText.rectTransform.anchorMax = Vector2.one;
-        swapText.rectTransform.offsetMin = Vector2.zero;
-        swapText.rectTransform.offsetMax = Vector2.zero;
-        swapText.text = "[Swap]";
-
-        Image hpBg = CreateImage("HpBg", root.transform, new Vector2(0, 1), new Vector2(0, 1), new Vector2(0, 1), new Vector2(4f, -18f), new Vector2(WorldBarWidth, 7f), new Color(0.06f, 0.05f, 0.04f, 0.95f), false);
-        Image hpFill = CreateImage("HpFill", hpBg.transform, new Vector2(0, 0), new Vector2(0, 0), new Vector2(0, 0), Vector2.zero, new Vector2(WorldBarWidth, 7f), new Color(0.86f, 0.27f, 0.24f, 1f), false);
-        Image shieldFill = CreateImage("ShieldFill", hpBg.transform, new Vector2(0, 0), new Vector2(0, 0), new Vector2(0, 0), new Vector2(0f, 4f), new Vector2(0f, 3f), new Color(0.3f, 0.78f, 0.95f, 0.95f), false);
-        TMP_Text hpText = CreateText("HpText", root.transform, new Vector2(0, 1), new Vector2(0, 1), new Vector2(0, 1), new Vector2(4f, -27f), new Vector2(172f, 13f), 10f, new Color(0.94f, 0.9f, 0.82f, 1f), TextAlignmentOptions.MidlineLeft);
+        TMP_Text swapText = CreateStretchText("SwapText", swapGo.transform, Vector2.zero, Vector2.zero, 9f, new Color(0.98f, 0.9f, 0.72f, 1f), TextAlignmentOptions.Center);
+        swapText.text = CoopHudStrings.SwapButton(_resolvedLang);
 
         var extraRow = new GameObject("ExtraRow");
-        extraRow.transform.SetParent(root.transform, false);
+        extraRow.transform.SetParent(footRoot.transform, false);
         RectTransform extraRt = EnsureRect(extraRow);
-        extraRt.anchorMin = new Vector2(0f, 1f);
-        extraRt.anchorMax = new Vector2(0f, 1f);
-        extraRt.pivot = new Vector2(0f, 1f);
-        extraRt.anchoredPosition = new Vector2(0f, -42f);
-        extraRt.sizeDelta = new Vector2(380f, 22f);
+        extraRt.anchorMin = new Vector2(0.5f, 0f);
+        extraRt.anchorMax = new Vector2(0.5f, 0f);
+        extraRt.pivot = new Vector2(0.5f, 1f);
+        extraRt.anchoredPosition = new Vector2(0f, -2f);
+        extraRt.sizeDelta = new Vector2(260f, 22f);
 
         return new WorldWidget
         {
             PlayerId = playerId,
-            Root = root,
-            ExtraRow = extraRow,
-            Bg = bg,
-            HpFill = hpFill,
-            ShieldFill = shieldFill,
+            HeadRoot = headRoot,
+            HeartImage = heartImage,
+            HeartBg = heartBg,
+            HeadHpText = headHpText,
+            BlockImage = blockImage,
+            HeadBlockText = headBlockText,
+            Root = footRoot,
+            FootBg = footBg,
             NameText = nameText,
-            HpText = hpText,
             SwapButton = swapButton,
+            SwapImage = swapImg,
             SwapText = swapText,
+            ExtraRow = extraRow,
         };
+    }
+
+    private void DestroyWorldWidget(WorldWidget widget)
+    {
+        try { if (widget.HeadRoot != null) UnityEngine.Object.Destroy(widget.HeadRoot); } catch { }
+        try { if (widget.Root != null) UnityEngine.Object.Destroy(widget.Root); } catch { }
     }
 
     private void OnSwapClicked(int playerId)
@@ -962,7 +1287,7 @@ public sealed class CoopNativeHud : System.IDisposable
         bool ok = _controller.RequestAttackOrderSwap();
         if (ok)
             _controller.TeammateVisual.Update();
-        ShowToast(ok ? "Requested attack order swap" : "Swap unavailable", ok);
+        ShowToast(ok ? CoopHudStrings.SwapRequestedToast(_resolvedLang) : CoopHudStrings.SwapUnavailableToast(_resolvedLang), ok);
     }
 
     private void UpdateHotZones(CoopSession session)
@@ -995,8 +1320,8 @@ public sealed class CoopNativeHud : System.IDisposable
             if (!show) continue;
             GiftHighlightVisibleCount++;
             RectTransform rt = zone.Root.GetComponent<RectTransform>();
-            float cx = Mathf.Clamp(snap.ScreenX / scale, HotZoneWidth / 2f, Screen.width / scale - HotZoneWidth / 2f);
-            float cy = Mathf.Clamp(snap.ScreenY / scale, HotZoneHeight / 2f + 10f, Screen.height / scale - HotZoneHeight / 2f);
+            float cx = Mathf.Clamp(snap.BodyScreenX / scale, HotZoneWidth / 2f, Screen.width / scale - HotZoneWidth / 2f);
+            float cy = Mathf.Clamp(snap.BodyScreenY / scale, HotZoneHeight / 2f, Screen.height / scale - HotZoneHeight / 2f);
             if (rt != null)
                 rt.anchoredPosition = new Vector2(cx, cy);
             zone.Fill.color = new Color(0.2f, 0.85f, 0.95f, 0.07f + 0.07f * pulse);
@@ -1004,7 +1329,7 @@ public sealed class CoopNativeHud : System.IDisposable
             {
                 if (border != null) border.color = borderColor;
             }
-            zone.Hint.text = "[Click -> Gift Dice]";
+            zone.Hint.text = CoopHudStrings.GiftHint(_resolvedLang);
             zone.Hint.color = borderColor;
         }
     }
@@ -1028,16 +1353,17 @@ public sealed class CoopNativeHud : System.IDisposable
         int capturedId = playerId;
         button.onClick.AddListener((UnityAction)(() => OnAvatarHotZoneClicked(capturedId)));
 
-        Image top = CreateImage("Top", root.transform, new Vector2(0, 1), new Vector2(1, 1), new Vector2(0.5f, 1f), Vector2.zero, new Vector2(0f, 3f), Color.cyan, false);
-        Image bottom = CreateImage("Bottom", root.transform, new Vector2(0, 0), new Vector2(1, 0), new Vector2(0.5f, 0f), Vector2.zero, new Vector2(0f, 3f), Color.cyan, false);
-        Image left = CreateImage("Left", root.transform, new Vector2(0, 0), new Vector2(0, 1), new Vector2(0f, 0.5f), Vector2.zero, new Vector2(3f, 0f), Color.cyan, false);
-        Image right = CreateImage("Right", root.transform, new Vector2(1, 0), new Vector2(1, 1), new Vector2(1f, 0.5f), Vector2.zero, new Vector2(3f, 0f), Color.cyan, false);
+        Image top = CreateImage("Top", root.transform, new Vector2(0, 1), new Vector2(1, 1), new Vector2(0.5f, 1f), Vector2.zero, new Vector2(0f, 2f), Color.cyan, false);
+        Image bottom = CreateImage("Bottom", root.transform, new Vector2(0, 0), new Vector2(1, 0), new Vector2(0.5f, 0f), Vector2.zero, new Vector2(0f, 2f), Color.cyan, false);
+        Image left = CreateImage("Left", root.transform, new Vector2(0, 0), new Vector2(0, 1), new Vector2(0f, 0.5f), Vector2.zero, new Vector2(2f, 0f), Color.cyan, false);
+        Image right = CreateImage("Right", root.transform, new Vector2(1, 0), new Vector2(1, 1), new Vector2(1f, 0.5f), Vector2.zero, new Vector2(2f, 0f), Color.cyan, false);
         TMP_Text hint = CreateText("Hint", root.transform, new Vector2(0, 1), new Vector2(1, 1), new Vector2(0.5f, 1f), new Vector2(0f, -6f), new Vector2(0f, 18f), 11f, Color.cyan, TextAlignmentOptions.Center);
         hint.rectTransform.anchorMin = new Vector2(0f, 1f);
         hint.rectTransform.anchorMax = new Vector2(1f, 1f);
         hint.rectTransform.pivot = new Vector2(0.5f, 1f);
         hint.rectTransform.anchoredPosition = new Vector2(0f, -6f);
         hint.rectTransform.sizeDelta = new Vector2(0f, 18f);
+        ApplyOutline(hint, new Color32(18, 12, 10, 235), 0.16f);
 
         return new HotZoneWidget
         {
@@ -1074,23 +1400,24 @@ public sealed class CoopNativeHud : System.IDisposable
                 {
                     if (session.DisconnectedPlayerIds.Contains(p.PlayerId))
                     {
-                        charName = $" ({p.CharacterName})";
+                        charName = p.CharacterName;
                         break;
                     }
                 }
             }
-            return $"{who}{charName} Disconnected - Waiting for rejoin...";
+            return CoopHudStrings.TopDisconnected(who, charName, _resolvedLang);
         }
         if (!session.IsHost && session.State != CoopSessionState.Lobby && !session.RemoteConnected)
-            return "Disconnected from Host - Waiting for rejoin...";
+            return CoopHudStrings.TopLocalDisconnected(_resolvedLang);
         string notice = _controller.RunAdapter?.StatusNotice ?? string.Empty;
-        if (!string.IsNullOrWhiteSpace(notice)) return notice;
+        if (!string.IsNullOrWhiteSpace(notice))
+            return CoopHudStrings.LocalizeStatusNotice(notice, _resolvedLang);
         CoopBattleAdapter? battle = _controller.BattleAdapter;
         if (session.State == CoopSessionState.InBattle && battle != null)
         {
-            if (battle.IsLocalDowned) return "You are DOWNED - spectating teammate...";
-            if (battle.LocalReady) return "Waiting for teammate to finish turn...";
-            if (battle.WaitingEndTurnBarrier) return "Waiting for turn resolution...";
+            if (battle.IsLocalDowned) return CoopHudStrings.TopDowned(_resolvedLang);
+            if (battle.LocalReady) return CoopHudStrings.TopWaitingTeammateTurn(_resolvedLang);
+            if (battle.WaitingEndTurnBarrier) return CoopHudStrings.TopWaitingTurnResolution(_resolvedLang);
         }
         return string.Empty;
     }
@@ -1107,11 +1434,15 @@ public sealed class CoopNativeHud : System.IDisposable
     private void DestroyUiObjects()
     {
         foreach (CardWidget card in _cards.Values) { try { UnityEngine.Object.Destroy(card.Root); } catch { } }
-        foreach (WorldWidget w in _worldWidgets.Values) { try { UnityEngine.Object.Destroy(w.Root); } catch { } }
+        foreach (WorldWidget w in _worldWidgets.Values) { DestroyWorldWidget(w); }
         foreach (HotZoneWidget z in _hotZones.Values) { try { UnityEngine.Object.Destroy(z.Root); } catch { } }
         _cards.Clear();
         _worldWidgets.Clear();
         _hotZones.Clear();
+        if (_partyToggleRoot != null) { try { UnityEngine.Object.Destroy(_partyToggleRoot); } catch { } _partyToggleRoot = null; }
+        _partyToggleBg = null;
+        _partyToggleText = null;
+        _partyToggleButton = null;
         if (_canvasGo != null)
         {
             try { UnityEngine.Object.Destroy(_canvasGo); } catch { }
