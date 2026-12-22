@@ -513,6 +513,11 @@ def main():
             log(True, f"{tag}: save isolation SHA-256 verified; coop_files={coop_files}")
 
         log(True, "phase 2 full-combat E2E verification PASSED")
+        record("pass", {
+            "script": "e2e_phase2_combat.py",
+            "elapsed": round(args.timeout - max(0.0, overall_deadline - time.time()), 3),
+            "vanilla_unchanged": True,
+        })
         return 0
 
     except Exception as e:

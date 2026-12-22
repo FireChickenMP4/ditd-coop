@@ -165,7 +165,8 @@ public sealed record GiftDicePlaceMessage(
     int FaceValue,
     int EnergyCost,
     int PreferredSlotX = -1,
-    int PreferredSlotY = -1);
+    int PreferredSlotY = -1,
+    IReadOnlyList<string>? Properties = null);
 
 public sealed record GiftDiceAckMessage(
     string GiftId,
@@ -183,6 +184,16 @@ public sealed record GiftDiceRejectMessage(
     int FromPlayerId,
     int ToPlayerId,
     string Reason);
+
+/// <summary>赠骰退回原因中需要适配层区别处理的固定取值。</summary>
+public static class GiftRejectReasons
+{
+    /// <summary>
+    /// SelectReady 放行时接收方仍未 Ack 的赠骰由 Host 统一退回：同时通知发送方（退还手牌与能量）
+    /// 和接收方（若已落盘则移除）；此时屏障已放行，发送方无需也不应再取消 Ready。
+    /// </summary>
+    public const string UnconfirmedAtResolution = "unconfirmed_at_resolution";
+}
 
 public enum SupportEffectKind
 {

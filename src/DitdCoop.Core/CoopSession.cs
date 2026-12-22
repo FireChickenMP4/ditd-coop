@@ -43,6 +43,7 @@ public sealed class CoopSession
     private readonly CoopSupportManager _support = new();
     private readonly HashSet<string> _processedGiftPlaceIds = new();
     private readonly HashSet<string> _processedGiftRejectIds = new();
+    private Func<SupportPotionUseMessage, string?>? _supportPotionValidator;
     private readonly HashSet<string> _processedSupportRejectIds = new();
     private readonly HashSet<string> _processedDonationIds = new();
     private readonly HashSet<(int BattleId, int TurnNumber, string PhaseName, int DefenderId)> _seenEnemyPhaseGrants = new();
@@ -124,6 +125,12 @@ public sealed class CoopSession
             ? new List<int>(_lobbyState.AttackOrder)
             : GetLobbyPlayerIdsRaw();
     public IReadOnlyList<int> DownedPlayerIds => _downedPlayers.OrderBy(id => id).ToArray();
+    /// <summary>Host 侧由适配层注入药水效果校验器（校验 PotionTitle 与 Effects 匹配，关闭客户端伪造空间）。</summary>
+    public void SetSupportPotionValidator(Func<SupportPotionUseMessage, string?>? validator)
+    {
+        _supportPotionValidator = validator;
+    }
+
     public IReadOnlyList<GiftDiceRecord> ActiveGifts =>
         _support.GetActiveGifts(_currentBattleId, _currentTurnNumber);
 
@@ -592,7 +599,8 @@ public sealed class CoopSession
         int energyCost,
         int preferredSlotX = -1,
         int preferredSlotY = -1,
-        string? giftId = null)
+        string? giftId = null,
+        IReadOnlyList<string>? properties = null)
     {
         if (_state != CoopSessionState.InBattle)
             throw new InvalidOperationException("gift dice is only allowed in battle");
@@ -618,7 +626,8 @@ public sealed class CoopSession
             faceValue,
             energyCost,
             preferredSlotX,
-            preferredSlotY);
+            preferredSlotY,
+            properties == null ? null : new List<string>(properties));
         if (IsHost)
         {
             HandleGiftDicePlaceOnHost(message);
@@ -1238,6 +1247,10 @@ public sealed class CoopSession
         TurnBarrierPhase phase = _barrier.CurrentPhase;
         int nextTurnNumber = phase == TurnBarrierPhase.EndTurn ? turnNumber + 1 : turnNumber;
 
+        // 退回消息必须先于释放消息发出：TCP 有序保证接收方先移除未确认赠骰，再进入结算
+        if (phase == TurnBarrierPhase.SelectReady)
+            RejectUnconfirmedGiftsBeforeResolution(battleId, turnNumber);
+
         EnemyStateDeltaMessage snapshot = _ledger.CreateSnapshot();
         _latestEnemySnapshot = snapshot;
         if (phase == TurnBarrierPhase.EndTurn)
@@ -1263,6 +1276,33 @@ public sealed class CoopSession
         SendEnvelope(MessageTypes.TurnBarrierRelease, EnvelopeCodec.EncodePayload(release));
         RaiseTurnBarrierRelease(release);
         Log($"barrier released battle={battleId} turn={turnNumber} phase={phase} next={nextTurnNumber}");
+    }
+
+    /// <summary>
+    /// SelectReady 放行前，把接收方仍未 Ack 的赠骰统一退回发送方并通知接收方移除，
+    /// 避免回合结束时静默清理 Pending 记录导致发送方手牌与能量悬空。
+    /// </summary>
+    private void RejectUnconfirmedGiftsBeforeResolution(int battleId, int turnNumber)
+    {
+        foreach (GiftDiceRecord record in _support.GetActiveGifts(battleId, turnNumber))
+        {
+            if (record.Status != GiftDiceStatus.Pending) continue;
+            var reject = new GiftDiceRejectMessage(
+                record.GiftId,
+                record.BattleId,
+                record.TurnNumber,
+                record.FromPlayerId,
+                record.ToPlayerId,
+                GiftRejectReasons.UnconfirmedAtResolution);
+            if (!_support.TryRejectGift(reject, out _)) continue;
+
+            DispatchGiftRejectFromHost(reject);
+            if (record.ToPlayerId == _localPlayerId.Value)
+                GiftDiceRejectReceived?.Invoke(reject);
+            else if (record.ToPlayerId != record.FromPlayerId)
+                SendEnvelope(MessageTypes.GiftDiceReject, EnvelopeCodec.EncodePayload(reject));
+            Log($"gift dice rejected before resolution id={record.GiftId} from={record.FromPlayerId} to={record.ToPlayerId}");
+        }
     }
 
     private void HandleTurnBarrierRelease(TurnBarrierReleaseMessage release)
@@ -2195,6 +2235,19 @@ public sealed class CoopSession
             rejectReason = "invalid_potion";
         else if (!AreSupportEffectsValid(message.Effects))
             rejectReason = "invalid_effects";
+        else
+        {
+            try
+            {
+                string? customReason = _supportPotionValidator?.Invoke(message);
+                if (!string.IsNullOrWhiteSpace(customReason)) rejectReason = customReason!.Trim();
+            }
+            catch (Exception ex)
+            {
+                rejectReason = "validator_error";
+                Log($"support potion validator failed id={message.SupportId} err={ex.Message}");
+            }
+        }
 
         if (rejectReason != null)
         {
@@ -2324,15 +2377,34 @@ public sealed class CoopSession
     private void HandleGiftDiceRejectOnClient(GiftDiceRejectMessage message, int? senderId = null)
     {
         if (IsHost) return;
-        if (senderId.HasValue)
+        if (senderId.HasValue && !IsExpectedPeerSender(senderId.Value))
         {
-            if (!IsExpectedPeerSender(senderId.Value))
+            Log($"ignore gift dice reject from unexpected sender {senderId.Value}");
+            return;
+        }
+
+        // 接收方通知：仅 Host 放行前统一退回未确认赠骰时下发，接收方据此移除已落盘或待落盘的镜像骰子
+        if (message.ToPlayerId == _localPlayerId.Value
+            && message.FromPlayerId != _localPlayerId.Value
+            && message.Reason == GiftRejectReasons.UnconfirmedAtResolution)
+        {
+            if (message.BattleId != _currentBattleId || message.TurnNumber != _currentTurnNumber)
             {
-                Log($"ignore gift dice reject from unexpected sender {senderId.Value}");
+                Log($"ignore stale receiver gift reject battle={message.BattleId} turn={message.TurnNumber}");
                 return;
             }
-            message = message with { ToPlayerId = senderId.Value };
+            if (!_processedGiftRejectIds.Add("recv:" + message.GiftId))
+            {
+                Log($"ignore duplicate receiver gift reject id={message.GiftId}");
+                return;
+            }
+            GiftDiceRejectReceived?.Invoke(message);
+            Log($"receiver gift reject received id={message.GiftId} reason={message.Reason}");
+            return;
         }
+
+        if (senderId.HasValue)
+            message = message with { ToPlayerId = senderId.Value };
         if (message.BattleId != _currentBattleId || message.TurnNumber != _currentTurnNumber || message.FromPlayerId != _localPlayerId.Value)
         {
             Log($"ignore stale gift dice reject battle={message.BattleId} turn={message.TurnNumber} from={message.FromPlayerId}");
@@ -2343,6 +2415,15 @@ public sealed class CoopSession
             // 客户端也要防重复退回通知，避免一次赠骰触发多次能量返还
             Log($"ignore duplicate gift reject id={message.GiftId}");
             return;
+        }
+        // Host 已在屏障中取消发送方 Ready；同步清掉本地待重发的 Ready，防止看门狗重发把 Ready 又补回去
+        if (message.Reason != GiftRejectReasons.UnconfirmedAtResolution
+            && _pendingBarrier is TurnBarrierMessage pendingReady
+            && pendingReady.Phase == TurnBarrierPhase.SelectReady
+            && pendingReady.BattleId == message.BattleId
+            && pendingReady.TurnNumber == message.TurnNumber)
+        {
+            _pendingBarrier = null;
         }
         GiftDiceRejectReceived?.Invoke(message);
         Log($"gift dice reject received id={message.GiftId} reason={message.Reason}");

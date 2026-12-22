@@ -4,6 +4,8 @@ using System.Linq;
 using System.Text;
 using DitdCoop.Core;
 using DitdCoop.Protocol;
+using DitdFramework;
+using Il2Cpp;
 using MelonLoader;
 using UnityEngine;
 
@@ -17,7 +19,7 @@ public sealed class CoopOverlayUi
 {
     private const float BarWidth = 720f;
     private const float PanelWidth = 400f;
-    private const float PanelHeight = 440f;
+    private const float PanelHeight = 600f;
 
     private readonly CoopRuntimeController _controller;
     private bool _expanded;
@@ -25,6 +27,7 @@ public sealed class CoopOverlayUi
     private string _portInput = "17900";
     private string _lastResult = string.Empty;
     private long _lastErrorLogMs;
+    private Vector2 _panelScroll;
 
     public CoopOverlayUi(CoopRuntimeController controller)
     {
@@ -117,6 +120,7 @@ public sealed class CoopOverlayUi
         float x = Math.Max(8f, Screen.width - PanelWidth - 8f);
         var area = new Rect(x, 38f, PanelWidth, PanelHeight);
         GUILayout.BeginArea(area, GUI.skin.box);
+        _panelScroll = GUILayout.BeginScrollView(_panelScroll);
 
         GUILayout.BeginHorizontal();
         GUILayout.Label("IP", GUILayout.Width(28f));
@@ -151,6 +155,7 @@ public sealed class CoopOverlayUi
 
         DrawAttackOrderSection();
         DrawDonationSection();
+        DrawSupportSection();
 
         GUILayout.BeginHorizontal();
         if (GUILayout.Button("[Force Resync]"))
@@ -173,10 +178,132 @@ public sealed class CoopOverlayUi
 
         GUILayout.Label("--- Status ---");
         GUILayout.Label(BuildCompactStatusSummary());
+        if (DitdFramework.ProfileAndComplianceService.IsStickyUntilRestart)
+            GUILayout.Label("Co-op save isolation stays on until you restart the game.");
         if (!string.IsNullOrEmpty(_lastResult))
             GUILayout.Label(_lastResult);
 
+        GUILayout.EndScrollView();
         GUILayout.EndArea();
+    }
+
+    private void DrawSupportSection()
+    {
+        CoopSession? session = _controller.Session;
+        CoopBattleAdapter? adapter = _controller.BattleAdapter;
+        if (session == null || adapter == null)
+            return;
+
+        GUILayout.Label("--- Teammate Support ---");
+        bool inSelectDice = adapter.IsInSelectDicePhase();
+        if (!inSelectDice)
+            GUILayout.Label("Gift dice and teammate potions are only usable during SelectDice.");
+
+        int localId = session.LocalPlayerId.Value;
+        var otherIds = new List<int>();
+        foreach (int id in session.AttackOrder)
+        {
+            if (id != localId && !otherIds.Contains(id)) otherIds.Add(id);
+        }
+        foreach (int id in session.Teammates.Keys.OrderBy(k => k))
+        {
+            if (id != localId && !otherIds.Contains(id)) otherIds.Add(id);
+        }
+        if (otherIds.Count == 0)
+        {
+            GUILayout.Label("No teammate yet.");
+            return;
+        }
+        int targetId = otherIds[0];
+
+        GUILayout.BeginHorizontal();
+        GUILayout.Label($"Gift Hand Die -> P{targetId}", GUILayout.ExpandWidth(true));
+        GUILayout.EndHorizontal();
+        BattleSystem? bs = DitdFramework.SafeGameApi.FindBattleSystem();
+        List<HandDiceSummary> hand = bs != null ? DitdFramework.SafeGameApi.ReadHandDice(bs) : new List<HandDiceSummary>();
+        if (hand.Count == 0)
+        {
+            GUILayout.Label("No hand dice.");
+        }
+        else
+        {
+            foreach (HandDiceSummary die in hand.Take(8))
+            {
+                GUILayout.BeginHorizontal();
+                GUILayout.Label($"#{die.HandIndex} {die.DiceType} {die.FaceValue} ({die.EnergyCost}E)", GUILayout.ExpandWidth(true));
+                bool prev = GUI.enabled;
+                GUI.enabled = prev && inSelectDice;
+                if (GUILayout.Button($"[Gift -> P{targetId}]", GUILayout.Width(110f)))
+                {
+                    int idx = die.HandIndex;
+                    _lastResult = RunSafely(() =>
+                    {
+                        bool ok = _controller.TryGiftDiceFromUi(idx, targetId, out string msg);
+                        return ok ? $"gifted hand[{idx}] to P{targetId}" : $"ERR {msg}";
+                    });
+                }
+                GUI.enabled = prev;
+                GUILayout.EndHorizontal();
+            }
+        }
+
+        List<Dictionary<string, object?>> received = adapter.GetReceivedGiftSummaries();
+        GUILayout.Label($"Received Gifts ({received.Count})");
+        if (received.Count > 0)
+        {
+            foreach (Dictionary<string, object?> gift in received)
+            {
+                string giftId = gift.TryGetValue("gift_id", out object? gidObj) ? gidObj?.ToString() ?? string.Empty : string.Empty;
+                string from = gift.TryGetValue("from", out object? fromObj) ? fromObj?.ToString() ?? "?" : "?";
+                string dtype = gift.TryGetValue("dice_type", out object? typeObj) ? typeObj?.ToString() ?? "?" : "?";
+                string face = gift.TryGetValue("face_value", out object? faceObj) ? faceObj?.ToString() ?? "?" : "?";
+                string sx = gift.TryGetValue("slot_x", out object? sxObj) ? sxObj?.ToString() ?? "?" : "?";
+                string sy = gift.TryGetValue("slot_y", out object? syObj) ? syObj?.ToString() ?? "?" : "?";
+                GUILayout.BeginHorizontal();
+                GUILayout.Label($"From P{from}: {dtype} {face} @({sx},{sy})", GUILayout.ExpandWidth(true));
+                bool prevReject = GUI.enabled;
+                GUI.enabled = prevReject && inSelectDice;
+                if (GUILayout.Button("[Reject]", GUILayout.Width(80f)))
+                {
+                    string id = giftId;
+                    _lastResult = RunSafely(() =>
+                    {
+                        bool ok = _controller.TryRejectGiftFromUi(id, out string msg);
+                        return ok ? $"reject queued {id}" : $"ERR {msg}";
+                    });
+                }
+                GUI.enabled = prevReject;
+                GUILayout.EndHorizontal();
+            }
+        }
+
+        GUILayout.Label($"Support Potion -> P{targetId}");
+        List<LocalPotionSummary> potions = bs != null ? DitdFramework.SafeGameApi.ReadLocalPotions() : new List<LocalPotionSummary>();
+        if (potions.Count == 0)
+        {
+            GUILayout.Label("No potions.");
+        }
+        else
+        {
+            foreach (LocalPotionSummary potion in potions.Take(8))
+            {
+                GUILayout.BeginHorizontal();
+                GUILayout.Label($"[{potion.Index}] {potion.Title} ({potion.BaseValue})", GUILayout.ExpandWidth(true));
+                bool prev = GUI.enabled;
+                GUI.enabled = prev && inSelectDice && potion.CanTargetTeammate;
+                if (GUILayout.Button($"[Use on P{targetId}]", GUILayout.Width(110f)))
+                {
+                    int idx = potion.Index;
+                    _lastResult = RunSafely(() =>
+                    {
+                        bool ok = _controller.TryUseSupportPotionFromUi(idx, targetId, out string msg);
+                        return ok ? $"used potion[{idx}] on P{targetId}" : $"ERR {msg}";
+                    });
+                }
+                GUI.enabled = prev;
+                GUILayout.EndHorizontal();
+            }
+        }
     }
 
     private void DrawAttackOrderSection()

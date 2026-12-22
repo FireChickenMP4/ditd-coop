@@ -46,14 +46,18 @@ public static class SeedOverrideService
                 : AccessTools.Method(targetType, methodName, paramTypes);
             if (target == null)
             {
-                MelonLogger.Warning($"[SeedOverride] patch target not found: {targetType.FullName}.{methodName}");
+                string missing = $"target not found: {targetType.FullName}.{methodName}";
+                MelonLogger.Warning($"[SeedOverride] {missing}");
+                registry.RecordFailure(id, missing);
                 return;
             }
 
             MethodInfo? postfixMethod = typeof(SeedOverrideService).GetMethod(postfix, BindingFlags.Static | BindingFlags.NonPublic);
             if (postfixMethod == null)
             {
-                MelonLogger.Warning($"[SeedOverride] patch method not found: {postfix}");
+                string missing = $"patch method not found: {postfix}";
+                MelonLogger.Warning($"[SeedOverride] {missing}");
+                registry.RecordFailure(id, missing);
                 return;
             }
 
@@ -62,6 +66,7 @@ public static class SeedOverrideService
         catch (Exception ex)
         {
             MelonLogger.Warning($"[SeedOverride] install '{id}' failed: {ex.Message}");
+            registry.RecordFailure(id, ex.Message);
         }
     }
 
@@ -72,6 +77,7 @@ public static class SeedOverrideService
 
     private static void StartRunPostfix(SeedSystem __instance)
     {
+        ProfileAndComplianceService.NotifyRunStarted();
         ApplyForcedSeed(__instance, "StartRun");
     }
 

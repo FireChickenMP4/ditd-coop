@@ -64,6 +64,18 @@ public sealed class SafePatchRegistry
         }
     }
 
+    public void RecordFailure(string id, string reason)
+    {
+        string safeId = string.IsNullOrWhiteSpace(id) ? "unknown" : id;
+        string safeReason = string.IsNullOrWhiteSpace(reason) ? "unknown" : reason;
+        lock (_sync)
+        {
+            _failureCount++;
+            _failures.Add($"{safeId}: {safeReason}");
+        }
+        MelonLogger.Warning($"Patch '{safeId}' failed: {safeReason}");
+    }
+
     public void ResetStats()
     {
         lock (_sync)

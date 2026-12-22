@@ -601,6 +601,12 @@ def main():
         record("save_isolation", save_summary)
 
         log(True, "phase 1 first-battle E2E verification passed")
+        record("pass", {
+            "script": "e2e_phase1_battle.py",
+            "elapsed": round(args.timeout - remaining_budget(), 3),
+            "seeds": seeds,
+            "vanilla_unchanged": True,
+        })
         return 0
 
     except Exception as e:

@@ -5,6 +5,7 @@ using HarmonyLib;
 using Il2Cpp;
 using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using MelonLoader;
+using UnityEngine.EventSystems;
 
 namespace DitdFramework;
 
@@ -213,6 +214,73 @@ public sealed class BattleLoseEnteringEventArgs : EventArgs
     public bool IsApplyingRemote { get; }
 }
 
+public sealed class BoardSlotClickEventArgs : EventArgs
+{
+    public BoardSlotClickEventArgs(BoardSlot slot, PointerEventData? pointerEventData)
+    {
+        Slot = slot;
+        PointerEventData = pointerEventData;
+        IsApplyingRemote = SyncGuard.IsApplyingRemote;
+    }
+
+    public BoardSlot Slot { get; }
+    public PointerEventData? PointerEventData { get; }
+    public bool Cancel { get; set; }
+    public bool IsApplyingRemote { get; }
+}
+
+public sealed class BoardDiceSelectEventArgs : EventArgs
+{
+    public BoardDiceSelectEventArgs(GameObjectDice dice, BoardSlot? slot, bool selectDice)
+    {
+        Dice = dice;
+        Slot = slot;
+        SelectDice = selectDice;
+        IsApplyingRemote = SyncGuard.IsApplyingRemote;
+    }
+
+    public GameObjectDice Dice { get; }
+    public BoardSlot? Slot { get; }
+    public bool SelectDice { get; }
+    public bool Cancel { get; set; }
+    public bool IsApplyingRemote { get; }
+}
+
+public sealed class BoardSlotCanPlaceEventArgs : EventArgs
+{
+    public BoardSlotCanPlaceEventArgs(BoardSlot slot, bool originalResult)
+    {
+        Slot = slot;
+        OriginalResult = originalResult;
+        Result = originalResult;
+        IsApplyingRemote = SyncGuard.IsApplyingRemote;
+    }
+
+    public BoardSlot Slot { get; }
+    public bool OriginalResult { get; }
+    public bool Result { get; set; }
+    public bool IsApplyingRemote { get; }
+}
+
+public sealed class BoardDicePlacingEventArgs : EventArgs
+{
+    public BoardDicePlacingEventArgs(BoardSlot slot, GameObjectDice dice, Entity entityPlacingDice, BattleBoard.PlaceDiceContext placeContext)
+    {
+        Slot = slot;
+        Dice = dice;
+        EntityPlacingDice = entityPlacingDice;
+        PlaceContext = placeContext;
+        IsApplyingRemote = SyncGuard.IsApplyingRemote;
+    }
+
+    public BoardSlot Slot { get; }
+    public GameObjectDice Dice { get; }
+    public Entity EntityPlacingDice { get; }
+    public BattleBoard.PlaceDiceContext PlaceContext { get; }
+    public bool Cancel { get; set; }
+    public bool IsApplyingRemote { get; }
+}
+
 /// <summary>
 /// 面向所有 Mod 的强类型游戏事件总线：只暴露安全参数与取消/修改开关，
 /// 任一订阅者抛异常仅记录日志，不拖垮游戏主循环或其他 Mod。
@@ -234,6 +302,10 @@ public static class GameEventHub
     public static event EventHandler<PlayerDeathCompletingEventArgs>? PlayerDeathCompleting;
     public static event EventHandler<PlayerDamagingEventArgs>? PlayerDamaging;
     public static event EventHandler<BattleLoseEnteringEventArgs>? BattleLoseEntering;
+    public static event EventHandler<BoardSlotClickEventArgs>? BoardSlotClicking;
+    public static event EventHandler<BoardDiceSelectEventArgs>? BoardDiceSelecting;
+    public static event EventHandler<BoardSlotCanPlaceEventArgs>? BoardSlotCanPlaceChecking;
+    public static event EventHandler<BoardDicePlacingEventArgs>? BoardDicePlacing;
 
     public static void InstallPatches(SafePatchRegistry registry)
     {
@@ -289,6 +361,19 @@ public static class GameEventHub
 
         TryInstall(registry, "Event.BattleSystem.EnterLoseBattle", typeof(BattleSystem), "EnterLoseBattle",
             Array.Empty<Type>(), prefix: nameof(BattleLoseEnteringPrefix));
+
+        TryInstall(registry, "Event.BoardSlot.OnPointerClick", typeof(BoardSlot), "OnPointerClick",
+            new[] { typeof(PointerEventData) }, prefix: nameof(BoardSlotClickPrefix));
+
+        TryInstall(registry, "Event.BattleBoard.SelectDiceFromBoard", typeof(BattleBoard), "SelectDiceFromBoard",
+            new[] { typeof(GameObjectDice), typeof(BoardSlot), typeof(bool) }, prefix: nameof(BoardDiceSelectPrefix));
+
+        TryInstall(registry, "Event.BoardSlot.CanPlaceDice", typeof(BoardSlot), "CanPlaceDice",
+            Array.Empty<Type>(), postfix: nameof(BoardSlotCanPlacePostfix));
+
+        TryInstall(registry, "Event.BattleBoard.PlaceDiceOnBoard", typeof(BattleBoard), "PlaceDiceOnBoard",
+            new[] { typeof(BoardSlot), typeof(GameObjectDice), typeof(Entity), typeof(BattleBoard.PlaceDiceContext) },
+            prefix: nameof(BoardDicePlacingPrefix));
     }
 
     private static void TryInstall(SafePatchRegistry registry, string id, Type targetType, string methodName, Type[]? paramTypes,
@@ -301,12 +386,14 @@ public static class GameEventHub
                 : AccessTools.Method(targetType, methodName, paramTypes);
             if (target == null)
             {
-                MelonLogger.Warning($"[GameEventHub] patch target not found: {targetType.FullName}.{methodName}");
+                string missing = $"target not found: {targetType.FullName}.{methodName}";
+                MelonLogger.Warning($"[GameEventHub] {missing}");
+                registry.RecordFailure(id, missing);
                 return;
             }
 
-            HarmonyMethod? prefixMethod = ResolvePatchMethod(prefix, id);
-            HarmonyMethod? postfixMethod = ResolvePatchMethod(postfix, id);
+            HarmonyMethod? prefixMethod = ResolvePatchMethod(prefix, id, registry);
+            HarmonyMethod? postfixMethod = ResolvePatchMethod(postfix, id, registry);
             if ((prefix != null && prefixMethod == null) || (postfix != null && postfixMethod == null)) return;
 
             registry.TryPatch(id, target, prefixMethod, postfixMethod);
@@ -314,16 +401,19 @@ public static class GameEventHub
         catch (Exception ex)
         {
             MelonLogger.Warning($"[GameEventHub] install '{id}' failed: {ex.Message}");
+            registry.RecordFailure(id, ex.Message);
         }
     }
 
-    private static HarmonyMethod? ResolvePatchMethod(string? name, string id)
+    private static HarmonyMethod? ResolvePatchMethod(string? name, string id, SafePatchRegistry registry)
     {
         if (name == null) return null;
         MethodInfo? method = typeof(GameEventHub).GetMethod(name, BindingFlags.Static | BindingFlags.NonPublic);
         if (method == null)
         {
-            MelonLogger.Warning($"[GameEventHub] patch method not found for '{id}': {name}");
+            string missing = $"patch method not found: {name}";
+            MelonLogger.Warning($"[GameEventHub] {missing} for '{id}'");
+            registry.RecordFailure(id, missing);
             return null;
         }
         return new HarmonyMethod(method);
@@ -643,6 +733,69 @@ public static class GameEventHub
         catch (Exception ex)
         {
             MelonLogger.Warning($"[GameEventHub] BattleLoseEntering raise failed: {ex.Message}");
+            return true;
+        }
+    }
+
+    private static bool BoardSlotClickPrefix(BoardSlot __instance, PointerEventData pointerEventData)
+    {
+        try
+        {
+            if (__instance == null) return true;
+            var args = new BoardSlotClickEventArgs(__instance, pointerEventData);
+            Raise(BoardSlotClicking, __instance, args, nameof(BoardSlotClicking));
+            return !args.Cancel;
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[GameEventHub] BoardSlotClicking raise failed: {ex.Message}");
+            return true;
+        }
+    }
+
+    private static bool BoardDiceSelectPrefix(GameObjectDice dice, BoardSlot slot, bool selectDice)
+    {
+        try
+        {
+            if (dice == null) return true;
+            var args = new BoardDiceSelectEventArgs(dice, slot, selectDice);
+            Raise(BoardDiceSelecting, dice, args, nameof(BoardDiceSelecting));
+            return !args.Cancel;
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[GameEventHub] BoardDiceSelecting raise failed: {ex.Message}");
+            return true;
+        }
+    }
+
+    private static void BoardSlotCanPlacePostfix(BoardSlot __instance, ref bool __result)
+    {
+        try
+        {
+            if (__instance == null) return;
+            var args = new BoardSlotCanPlaceEventArgs(__instance, __result);
+            Raise(BoardSlotCanPlaceChecking, __instance, args, nameof(BoardSlotCanPlaceChecking));
+            if (args.Result != __result) __result = args.Result;
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[GameEventHub] BoardSlotCanPlaceChecking raise failed: {ex.Message}");
+        }
+    }
+
+    private static bool BoardDicePlacingPrefix(BoardSlot slot, GameObjectDice dice, Entity entityPlacingDice, BattleBoard.PlaceDiceContext placeDiceContext)
+    {
+        try
+        {
+            if (slot == null || dice == null) return true;
+            var args = new BoardDicePlacingEventArgs(slot, dice, entityPlacingDice, placeDiceContext);
+            Raise(BoardDicePlacing, slot, args, nameof(BoardDicePlacing));
+            return !args.Cancel;
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[GameEventHub] BoardDicePlacing raise failed: {ex.Message}");
             return true;
         }
     }

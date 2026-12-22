@@ -3,8 +3,47 @@ using System.Collections.Generic;
 using Il2Cpp;
 using Il2CppCollections = Il2CppSystem.Collections.Generic;
 using MelonLoader;
+using UnityEngine;
+using UnityEngine.EventSystems;
 
 namespace DitdFramework;
+
+public enum SupportEffectKind
+{
+    Block = 0,
+    Heal = 1,
+    HealFull = 2,
+    Energy = 3,
+    DrawDice = 4,
+    AddPlayerModifier = 5,
+}
+
+public sealed record SupportEffectDto(SupportEffectKind Kind, int Amount, int ModifierType = 0);
+
+public sealed record HandDiceSummary(
+    int HandIndex,
+    string DiceType,
+    int FaceValue,
+    int FaceIndex,
+    int EnergyCost,
+    string CompressedDice,
+    IReadOnlyList<string> Properties);
+
+public sealed record GiftedDiceSnapshot(
+    string CompressedDice,
+    string DiceType,
+    int FaceValue,
+    int FaceIndex,
+    int EnergyCost,
+    IReadOnlyList<string> Properties);
+
+public sealed record LocalPotionSummary(
+    int Index,
+    string Title,
+    int BaseValue,
+    List<SupportEffectDto> Effects,
+    bool CanTargetTeammate,
+    string RejectReason);
 
 /// <summary>
 /// 面向所有 Mod 的安全游戏读写封装：统一做空值与异常保护，
@@ -759,5 +798,984 @@ public static class SafeGameApi
     {
         try { return modifier.TurnsLeft; }
         catch { return 0; }
+    }
+
+    // ---------------------------------------------------------------------
+    // Phase 2.5: 赠骰与跨玩家药水支援（全部主线程安全访问，异常只记录不抛出）
+    // ---------------------------------------------------------------------
+
+    public static int GetPlayerEnergy(BattleSystem? bs)
+    {
+        try
+        {
+            DiceManager? dm = DiceManager.Instance;
+            return dm != null ? Math.Max(0, dm.currentEnergy) : 0;
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[SafeGameApi] GetPlayerEnergy failed: {ex.Message}");
+            return 0;
+        }
+    }
+
+    public static List<HandDiceSummary> ReadHandDice(BattleSystem? bs)
+    {
+        var result = new List<HandDiceSummary>();
+        try
+        {
+            DiceManager? dm = DiceManager.Instance;
+            if (dm == null) return result;
+            List<GameObjectDice> handDice = GetHandGameObjectDice(dm);
+            for (int i = 0; i < handDice.Count; i++)
+            {
+                GameObjectDice go = handDice[i];
+                ActiveDice? ad = GetActiveDiceFromGo(go);
+                if (ad == null) continue;
+                int faceIndex = SafeGetLastFaceIndex(ad);
+                int faceValue = SafeGetFaceValue(ad, faceIndex);
+                string diceType = SafeGetFirstTypeName(ad);
+                int cost = SafeGetEnergyCost(ad);
+                string compressed = SafeGetCompressed(ad);
+                List<string> props = SnapshotDiceProperties(ad);
+                result.Add(new HandDiceSummary(i, diceType, faceValue, faceIndex, cost, compressed, props));
+            }
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[SafeGameApi] ReadHandDice failed: {ex.Message}");
+        }
+        return result;
+    }
+
+    public static bool TakeHandDiceForGift(
+        BattleSystem? bs,
+        int handIndex,
+        out GiftedDiceSnapshot? snapshot,
+        out ActiveDice? takenDice,
+        out string error)
+    {
+        snapshot = null;
+        takenDice = null;
+        error = string.Empty;
+        try
+        {
+            DiceManager? dm = DiceManager.Instance;
+            if (dm == null) { error = "dice_manager_missing"; return false; }
+            List<GameObjectDice> handDice = GetHandGameObjectDice(dm);
+            if (handIndex < 0 || handIndex >= handDice.Count) { error = "invalid_hand_index"; return false; }
+
+            GameObjectDice go = handDice[handIndex];
+            ActiveDice? ad = GetActiveDiceFromGo(go);
+            if (ad == null) { error = "active_dice_missing"; return false; }
+
+            int energyCost = SafeGetEnergyCost(ad);
+            if (dm.currentEnergy < energyCost) { error = "insufficient_energy"; return false; }
+
+            int faceIndex = SafeGetLastFaceIndex(ad);
+            int faceValue = SafeGetFaceValue(ad, faceIndex);
+            string diceType = SafeGetFirstTypeName(ad);
+            string compressed = SafeGetCompressed(ad);
+            if (string.IsNullOrWhiteSpace(compressed)) { error = "dice_snapshot_failed"; return false; }
+
+            List<string> props = SnapshotDiceProperties(ad);
+            int costRef = energyCost;
+            dm.RemoveEnergy(ref costRef);
+            dm.DestroyDiceInHand(go);
+
+            snapshot = new GiftedDiceSnapshot(compressed, diceType, faceValue, faceIndex, energyCost, props);
+            takenDice = ad;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = $"take_hand_dice_exception:{ex.Message}";
+            MelonLogger.Warning($"[SafeGameApi] TakeHandDiceForGift failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    public static bool RefundGiftedDiceToHand(BattleSystem? bs, ActiveDice? dice, int energyCost)
+    {
+        if (dice == null) return false;
+        try
+        {
+            DiceManager? dm = DiceManager.Instance;
+            if (dm == null) return false;
+            if (energyCost > 0) dm.AddEnergy(energyCost);
+            dm.AddDiceToHand(dice);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[SafeGameApi] RefundGiftedDiceToHand failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    public static bool PlaceGiftedDiceOnBoard(
+        BattleSystem? bs,
+        string compressedDice,
+        int faceIndex,
+        int prefX,
+        int prefY,
+        out BoardSlot? placedSlot,
+        out GameObjectDice? placedGo,
+        out ActiveDice? placedActive,
+        out int actualX,
+        out int actualY,
+        out string error,
+        IReadOnlyList<string>? properties = null)
+    {
+        placedSlot = null;
+        placedGo = null;
+        placedActive = null;
+        actualX = -1;
+        actualY = -1;
+        error = string.Empty;
+        try
+        {
+            if (bs == null) { error = "battle_system_missing"; return false; }
+            if (string.IsNullOrWhiteSpace(compressedDice)) { error = "compressed_dice_missing"; return false; }
+            BattleBoard? board = FindBattleBoard();
+            if (board == null) { error = "battle_board_missing"; return false; }
+            Player? player = FindActivePlayer(bs);
+            if (player == null) { error = "player_missing"; return false; }
+
+            var active = new ActiveDice(compressedDice);
+            if (active.faces != null && faceIndex >= 0)
+                active.faces.SetFace(faceIndex);
+            ApplyDicePropertiesSnapshot(active, properties);
+
+            BoardSlot? slot = null;
+            if (prefX >= 0 && prefY >= 0)
+            {
+                BoardSlot? preferred = board.FindSlotWithThisCoord(new Vector2Int(prefX, prefY));
+                if (preferred != null && SafeSlotEmptyAndAvailable(preferred)) slot = preferred;
+            }
+            if (slot == null)
+            {
+                BoardSlot? randomSlot = board.GetRandomEmptySlot();
+                if (randomSlot != null && SafeSlotEmptyAndAvailable(randomSlot)) slot = randomSlot;
+            }
+            if (slot == null)
+            {
+                // GetRandomEmptySlot 在部分棋盘布局返回 null，扫描 boardSlots 兼容所有角色棋盘
+                try
+                {
+                    Il2CppCollections.List<BoardSlot>? slots = board.boardSlots;
+                    if (slots != null)
+                    {
+                        for (int i = 0; i < slots.Count; i++)
+                        {
+                            BoardSlot candidate = slots[i];
+                            if (candidate == null) continue;
+                            if (candidate.gameObject == null || !candidate.gameObject.activeInHierarchy) continue;
+                            if (SafeSlotEmptyAndAvailable(candidate)) { slot = candidate; break; }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    MelonLogger.Warning($"[SafeGameApi] scan board slots failed: {ex.Message}");
+                }
+            }
+            if (slot == null) { error = "board_full"; return false; }
+
+            using (SyncGuard.ApplyingRemote())
+            {
+                DiceManager? dm = DiceManager.Instance;
+                int energyBefore = dm != null ? dm.currentEnergy : 0;
+                GameObjectDice? go = board.PlaceDiceOnSlot(
+                    active,
+                    player,
+                    slot,
+                    BattleBoard.PlaceDiceContext.System,
+                    forceRollAnimation: false);
+                // 接收方最高优先级规则：赠骰落盘不消耗接收方能量；部分棋盘仍会经
+                // PlaceDiceContext.System 扣费，此处按落盘前快照补回差额。
+                if (dm != null && energyBefore > dm.currentEnergy)
+                {
+                    try { dm.AddEnergy(energyBefore - dm.currentEnergy); } catch { }
+                }
+                if (go == null)
+                {
+                    try { go = slot.CurrentPlacedDice; } catch { }
+                }
+                if (go == null)
+                {
+                    try { go = slot.currentPlacedDice; } catch { }
+                }
+                if (go == null)
+                {
+                    // 落盘调用半成功但无法取得实体引用时回滚，避免接收方残影 + 发送方退骰复制
+                    try
+                    {
+                        GameObjectDice? leftover = null;
+                        try { leftover = slot.CurrentPlacedDice; } catch { }
+                        if (leftover != null)
+                        {
+                            bool rollbackRefresh = true;
+                            board.DestroyDiceFromBoard(slot, leftover, ref rollbackRefresh);
+                        }
+                    }
+                    catch { }
+                    PurgeGiftedDiceFromAllPiles(active);
+                    error = "place_dice_failed";
+                    return false;
+                }
+
+                placedSlot = slot;
+                placedGo = go;
+                placedActive = active;
+                try { actualX = slot.coord.x; actualY = slot.coord.y; }
+                catch { actualX = prefX; actualY = prefY; }
+                try { slot.HighlightAsGroup(); } catch { }
+                return true;
+            }
+        }
+        catch (Exception ex)
+        {
+            error = $"place_gifted_dice_exception:{ex.Message}";
+            MelonLogger.Warning($"[SafeGameApi] PlaceGiftedDiceOnBoard failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    public static bool DestroyGiftedDiceFromBoard(BattleSystem? bs, BoardSlot? slot, GameObjectDice? goDice)
+    {
+        if (slot == null && goDice == null) return false;
+        try
+        {
+            BattleBoard? board = FindBattleBoard();
+            if (board == null) return false;
+            if (slot == null && goDice != null)
+            {
+                try { slot = board.GetSlotThisDiceIsIn(goDice); } catch { }
+            }
+            if (goDice == null && slot != null)
+            {
+                try { goDice = slot.CurrentPlacedDice; } catch { }
+            }
+            if (slot == null || goDice == null) return false;
+            bool refresh = true;
+            board.DestroyDiceFromBoard(slot, goDice, ref refresh);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[SafeGameApi] DestroyGiftedDiceFromBoard failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>从全部牌堆/手牌/弃牌/棋盘/临时列表中按原生指针移除指定赠骰，防止污染接收方牌库。</summary>
+    public static int PurgeGiftedDiceFromAllPiles(ActiveDice? dice)
+    {
+        if (dice == null || dice.Pointer == IntPtr.Zero) return 0;
+        int removed = 0;
+        try
+        {
+            DiceManager? dm = DiceManager.Instance;
+            if (dm == null) return 0;
+            Il2Cpp.DiceManager.DiceList?[] lists =
+            {
+                dm.diceInDrawPile,
+                dm.diceInHand,
+                dm.diceInDiscardPile,
+                dm.diceOnBoard,
+                dm.tempDiceInDrawPile,
+                dm.tempDiceInHand,
+                dm.tempDiceForcedToHandFromSacredMaulRelic,
+                dm.tempDiceInDiscardPile,
+                dm.tempDiceOnBoard,
+                dm.tempDiceInExilePile,
+            };
+            IntPtr targetPointer = dice.Pointer;
+            foreach (Il2Cpp.DiceManager.DiceList? list in lists)
+            {
+                if (list == null) continue;
+                try
+                {
+                    Il2CppCollections.List<ActiveDice> all = list.AllDice;
+                    if (all == null) continue;
+                    for (int i = all.Count - 1; i >= 0; i--)
+                    {
+                        ActiveDice? candidate = all[i];
+                        if (candidate == null) continue;
+                        if (candidate.Pointer != targetPointer) continue;
+                        list.Remove(candidate);
+                        removed++;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    MelonLogger.Warning($"[SafeGameApi] PurgeGiftedDice list failed: {ex.Message}");
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[SafeGameApi] PurgeGiftedDiceFromAllPiles failed: {ex.Message}");
+        }
+        return removed;
+    }
+
+    public static List<LocalPotionSummary> ReadLocalPotions()
+    {
+        var result = new List<LocalPotionSummary>();
+        try
+        {
+            Runestones? runes = Runestones.Instance;
+            if (runes == null) return result;
+            BattleSystem? bs = FindBattleSystem();
+            Il2CppCollections.List<ActivePotion>? potions = runes.CurrentRunestones;
+            if (potions == null) return result;
+            for (int i = 0; i < potions.Count; i++)
+            {
+                ActivePotion? potion = potions[i];
+                if (potion == null) continue;
+                PotionData? pdata = null;
+                try { pdata = potion.PotionData; } catch { }
+                if (pdata == null) { try { pdata = potion.potionData; } catch { } }
+                if (pdata == null) continue;
+                string title = "Unknown";
+                int baseValue = 0;
+                try { title = pdata.title.ToString(); } catch { }
+                try { baseValue = pdata.baseValue; } catch { }
+                List<SupportEffectDto> effects = BuildSupportEffectsFromPotion(pdata, bs, out bool canTarget, out string reason);
+                result.Add(new LocalPotionSummary(i, title, baseValue, effects, canTarget, reason));
+            }
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[SafeGameApi] ReadLocalPotions failed: {ex.Message}");
+        }
+        return result;
+    }
+
+    public static bool GrantRunestoneLocal(string titleName, out string error)
+    {
+        error = string.Empty;
+        try
+        {
+            if (!Enum.TryParse(titleName?.Trim(), true, out PotionData.Title title) || !Enum.IsDefined(typeof(PotionData.Title), title))
+            {
+                error = $"invalid_potion_title:{titleName}";
+                return false;
+            }
+            Runestones? runes = Runestones.Instance;
+            if (runes == null) { error = "runestones_missing"; return false; }
+            runes.AddRunestone(title);
+            try { runes.RefreshRunestonesVisuals(); } catch { }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = $"grant_runestone_exception:{ex.Message}";
+            MelonLogger.Warning($"[SafeGameApi] GrantRunestoneLocal failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    public static bool ConsumeLocalPotionForSupport(
+        int potionIndex,
+        out string potionTitle,
+        out List<SupportEffectDto> effects,
+        out ActivePotion? removedPotion,
+        out string error)
+    {
+        potionTitle = string.Empty;
+        effects = new List<SupportEffectDto>();
+        removedPotion = null;
+        error = string.Empty;
+        try
+        {
+            Runestones? runes = Runestones.Instance;
+            if (runes == null) { error = "runestones_missing"; return false; }
+            Il2CppCollections.List<ActivePotion>? potions = runes.CurrentRunestones;
+            if (potions == null || potionIndex < 0 || potionIndex >= potions.Count)
+            {
+                error = "invalid_potion_index";
+                return false;
+            }
+            List<LocalPotionSummary> summaries = ReadLocalPotions();
+            LocalPotionSummary? summary = null;
+            foreach (LocalPotionSummary s in summaries)
+            {
+                if (s.Index == potionIndex) { summary = s; break; }
+            }
+            if (summary == null) { error = "potion_summary_missing"; return false; }
+            if (!summary.CanTargetTeammate || summary.Effects.Count == 0)
+            {
+                error = string.IsNullOrEmpty(summary.RejectReason) ? "unsupported_teammate_target" : summary.RejectReason;
+                return false;
+            }
+
+            ActivePotion potion = potions[potionIndex];
+            if (potion == null) { error = "potion_missing"; return false; }
+            potionTitle = summary.Title;
+            effects = new List<SupportEffectDto>(summary.Effects);
+            removedPotion = potion;
+            runes.RemoveRunestone(potion);
+            try { runes.RefreshRunestonesVisuals(); } catch { }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = $"consume_potion_exception:{ex.Message}";
+            MelonLogger.Warning($"[SafeGameApi] ConsumeLocalPotionForSupport failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Host 侧校验客户端提交的药水标题与 Effects 是否匹配游戏数据，防止伪造 999 层效果。
+    /// </summary>
+    public static bool ValidateSupportPotionMessage(string potionTitle, IReadOnlyList<SupportEffectDto> effects, out string reason)
+    {
+        reason = string.Empty;
+        if (string.IsNullOrWhiteSpace(potionTitle)) { reason = "invalid_potion"; return false; }
+        if (effects == null || effects.Count == 0) { reason = "invalid_effects"; return false; }
+        try
+        {
+            if (!Enum.TryParse(potionTitle.Trim(), true, out PotionData.Title title) || !Enum.IsDefined(typeof(PotionData.Title), title))
+            {
+                reason = "invalid_potion";
+                return false;
+            }
+            Runestones? runes = Runestones.Instance;
+            if (runes == null) { reason = "runestones_missing"; return false; }
+            PotionData? pdata = runes.GetRunestoneDataByTitle(title);
+            if (pdata == null) { reason = "unknown_potion"; return false; }
+            BattleSystem? bs = FindBattleSystem();
+            List<SupportEffectDto> expected = BuildSupportEffectsFromPotion(pdata, bs, out bool canTarget, out string expectedReason);
+            if (!canTarget || expected.Count == 0)
+            {
+                reason = string.IsNullOrEmpty(expectedReason) ? "unsupported_teammate_target" : expectedReason;
+                return false;
+            }
+            if (expected.Count != effects.Count)
+            {
+                reason = "effects_mismatch";
+                return false;
+            }
+            for (int i = 0; i < expected.Count; i++)
+            {
+                SupportEffectDto want = expected[i];
+                SupportEffectDto got = effects[i];
+                if (want.Kind != got.Kind || want.Amount != got.Amount || want.ModifierType != got.ModifierType)
+                {
+                    reason = "effects_mismatch";
+                    return false;
+                }
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            reason = $"potion_validate_exception:{ex.Message}";
+            MelonLogger.Warning($"[SafeGameApi] ValidateSupportPotionMessage failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    public static bool RefundLocalPotion(string potionTitle)
+    {
+        return GrantRunestoneLocal(potionTitle, out _);
+    }
+
+    public static bool ApplySupportPotionEffects(BattleSystem? bs, IReadOnlyList<SupportEffectDto> effects, out string summary)
+    {
+        summary = string.Empty;
+        if (effects == null || effects.Count == 0) return false;
+        try
+        {
+            using (SyncGuard.ApplyingRemote())
+            {
+                var parts = new List<string>();
+                Player? player = FindActivePlayer(bs);
+                DiceManager? dm = DiceManager.Instance;
+                foreach (SupportEffectDto effect in effects)
+                {
+                    switch (effect.Kind)
+                    {
+                        case SupportEffectKind.Block:
+                        {
+                            (int hp, int maxHp, int block) = GetPlayerHealth(bs);
+                            int newBlock = Math.Max(0, block + Math.Max(0, effect.Amount));
+                            if (SetPlayerBlock(bs, player, newBlock))
+                                parts.Add($"Block+{effect.Amount}");
+                            break;
+                        }
+                        case SupportEffectKind.Heal:
+                        {
+                            (int hp, int maxHp, int block) = GetPlayerHealth(bs);
+                            int target = maxHp > 0 ? Math.Min(maxHp, hp + Math.Max(0, effect.Amount)) : hp + Math.Max(0, effect.Amount);
+                            if (SetPlayerHealth(bs, target))
+                                parts.Add($"Heal+{Math.Max(0, target - hp)}");
+                            break;
+                        }
+                        case SupportEffectKind.HealFull:
+                        {
+                            (int hp, int maxHp, int block) = GetPlayerHealth(bs);
+                            int target = maxHp > 0 ? maxHp : hp;
+                            if (SetPlayerHealth(bs, target))
+                                parts.Add("HealFull");
+                            break;
+                        }
+                        case SupportEffectKind.Energy:
+                        {
+                            if (dm != null)
+                            {
+                                dm.AddEnergy(Math.Max(0, effect.Amount));
+                                parts.Add($"Energy+{effect.Amount}");
+                            }
+                            break;
+                        }
+                        case SupportEffectKind.DrawDice:
+                        {
+                            if (dm != null)
+                            {
+                                dm.TryDrawDiceFromDrawPileToHand(Math.Max(0, effect.Amount), canFillIfEmpty: true);
+                                parts.Add($"Draw+{effect.Amount}");
+                            }
+                            break;
+                        }
+                        case SupportEffectKind.AddPlayerModifier:
+                        {
+                            if (player != null && effect.ModifierType > 0
+                                && Enum.IsDefined(typeof(ModifierData.Modifier), effect.ModifierType))
+                            {
+                                ModifierData? modifier = CreateModifierData(
+                                    (ModifierData.Modifier)effect.ModifierType,
+                                    player,
+                                    Math.Max(1, effect.Amount));
+                                if (modifier != null)
+                                {
+                                    player.AddModifier(modifier);
+                                    parts.Add($"Modifier:{effect.ModifierType}+{effect.Amount}");
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+                summary = string.Join(",", parts);
+                return parts.Count > 0;
+            }
+        }
+        catch (Exception ex)
+        {
+            summary = $"exception:{ex.Message}";
+            MelonLogger.Warning($"[SafeGameApi] ApplySupportPotionEffects failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>读取当前各牌堆骰子数量，供 E2E 验证赠骰清理后零牌库污染。</summary>
+    public static Dictionary<string, int> ReadDicePileCounts()
+    {
+        var result = new Dictionary<string, int>
+        {
+            ["draw"] = 0,
+            ["hand"] = 0,
+            ["discard"] = 0,
+            ["board"] = 0,
+            ["temp"] = 0,
+        };
+        try
+        {
+            DiceManager? dm = DiceManager.Instance;
+            if (dm == null) return result;
+            result["draw"] = dm.diceInDrawPile != null ? dm.diceInDrawPile.DiceAmount : 0;
+            result["hand"] = dm.diceInHand != null ? dm.diceInHand.DiceAmount : 0;
+            result["discard"] = dm.diceInDiscardPile != null ? dm.diceInDiscardPile.DiceAmount : 0;
+            result["board"] = dm.diceOnBoard != null ? dm.diceOnBoard.DiceAmount : 0;
+            int temp = 0;
+            if (dm.tempDiceInDrawPile != null) temp += dm.tempDiceInDrawPile.DiceAmount;
+            if (dm.tempDiceInHand != null) temp += dm.tempDiceInHand.DiceAmount;
+            if (dm.tempDiceForcedToHandFromSacredMaulRelic != null) temp += dm.tempDiceForcedToHandFromSacredMaulRelic.DiceAmount;
+            if (dm.tempDiceInDiscardPile != null) temp += dm.tempDiceInDiscardPile.DiceAmount;
+            if (dm.tempDiceOnBoard != null) temp += dm.tempDiceOnBoard.DiceAmount;
+            if (dm.tempDiceInExilePile != null) temp += dm.tempDiceInExilePile.DiceAmount;
+            result["temp"] = temp;
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[SafeGameApi] ReadDicePileCounts failed: {ex.Message}");
+        }
+        return result;
+    }
+
+    /// <summary>DevBridge 验收辅助：真实触发一次 SaveDataManager 保存入口，验证粘性隔离仍重定向到 COOP 档。</summary>
+    public static string TriggerSaveForIsolationProbe()
+    {
+        if (!ProfileAndComplianceService.IsIsolationEnabled)
+        {
+            MelonLogger.Warning("[SafeGameApi] TriggerSaveForIsolationProbe refused: profile isolation disabled");
+            return string.Empty;
+        }
+        string path = string.Empty;
+        try
+        {
+            path = SaveDataManager.GetSavePath(SaveDataManager.CurrentActiveSlot);
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[SafeGameApi] probe GetSavePath failed: {ex.Message}");
+        }
+        try
+        {
+            SaveDataManager.SaveGameData();
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[SafeGameApi] probe SaveGameData failed: {ex.Message}");
+        }
+        return path;
+    }
+
+    private static bool SetPlayerBlock(BattleSystem? bs, Player? player, int newBlock)
+    {
+        try
+        {
+            int safe = Math.Max(0, newBlock);
+            if (player != null)
+            {
+                try
+                {
+                    ActiveEntity? activeData = player.ActiveData;
+                    if (activeData != null && activeData.CurrentBlock != safe)
+                        activeData.ChangeCurrentBlock(safe);
+                }
+                catch (Exception ex)
+                {
+                    MelonLogger.Warning($"[SafeGameApi] update Player.ActiveData block failed: {ex.Message}");
+                }
+                try { player.ChangeBlockValue(safe); } catch (Exception ex) { MelonLogger.Warning($"[SafeGameApi] ChangeBlockValue failed: {ex.Message}"); }
+                try { player.ForceHealthRefresh(); } catch { }
+            }
+            ActiveEntity? runEntity = null;
+            try { runEntity = RunInfo.CurrentRun?.PlayerEntity; } catch { }
+            if (runEntity != null)
+            {
+                try
+                {
+                    if (runEntity.CurrentBlock != safe)
+                        runEntity.ChangeCurrentBlock(safe);
+                }
+                catch { }
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[SafeGameApi] SetPlayerBlock failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    private static List<GameObjectDice> GetHandGameObjectDice(DiceManager dm)
+    {
+        var result = new List<GameObjectDice>();
+        try
+        {
+            Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppReferenceArray<GameObjectDice>? arr = dm.GetAllGODicesOnHand();
+            if (arr != null)
+            {
+                for (int i = 0; i < arr.Length; i++)
+                {
+                    GameObjectDice go = arr[i];
+                    if (go != null) result.Add(go);
+                }
+                if (result.Count > 0) return result;
+            }
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[SafeGameApi] GetAllGODicesOnHand failed: {ex.Message}");
+        }
+
+        try
+        {
+            GameObjectDice[] all = UnityEngine.Object.FindObjectsOfType<GameObjectDice>();
+            foreach (GameObjectDice go in all)
+            {
+                if (go == null) continue;
+                bool isOnHand = false;
+                try { isOnHand = go.IsOnHand; } catch { }
+                if (isOnHand) result.Add(go);
+            }
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[SafeGameApi] FindObjectsOfType<GameObjectDice> failed: {ex.Message}");
+        }
+        return result;
+    }
+
+    private static ActiveDice? GetActiveDiceFromGo(GameObjectDice? go)
+    {
+        if (go == null) return null;
+        try
+        {
+            ActiveDice? ad = go.CurrentActiveDice;
+            if (ad != null) return ad;
+        }
+        catch { }
+        try { return go.activeDice; } catch { return null; }
+    }
+
+    private static bool SafeSlotEmptyAndAvailable(BoardSlot slot)
+    {
+        try
+        {
+            if (slot == null || slot.gameObject == null) return false;
+            return slot.IsEmptyAndAvailable();
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static int SafeGetLastFaceIndex(ActiveDice ad)
+    {
+        try { return ad.faces != null ? ad.faces.GetLastFaceIndex() : 0; }
+        catch { return 0; }
+    }
+
+    private static int SafeGetFaceValue(ActiveDice ad, int faceIndex)
+    {
+        try
+        {
+            if (ad.faces != null)
+            {
+                Il2CppCollections.List<ActiveFace> ordered = ad.faces.GetOrderedFaces();
+                if (ordered != null && ordered.Count > 0)
+                {
+                    int idx = Math.Max(0, Math.Min(faceIndex, ordered.Count - 1));
+                    ActiveFace? face = ordered[idx];
+                    if (face != null) return (int)face.currentFaceValue;
+                }
+            }
+        }
+        catch { }
+        try { return ad.CurrentFaceValue; } catch { return 0; }
+    }
+
+    private static string SafeGetFirstTypeName(ActiveDice ad)
+    {
+        try
+        {
+            Il2CppCollections.List<DiceData.Type>? types = ad.types;
+            if (types != null && types.Count > 0) return types[0].ToString();
+        }
+        catch { }
+        try { return ad.FirstType.ToString(); } catch { return "Unknown"; }
+    }
+
+    private static int SafeGetEnergyCost(ActiveDice ad)
+    {
+        try { return Math.Max(0, ad.InternalEnergyCost()); } catch { return 0; }
+    }
+
+    private static string SafeGetCompressed(ActiveDice ad)
+    {
+        try { return ad.ToCompressedStringForRunHistory() ?? string.Empty; } catch { return string.Empty; }
+    }
+
+    private static List<string> SnapshotDiceProperties(ActiveDice ad)
+    {
+        var props = new List<string>();
+        try
+        {
+            Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppStructArray<DiceData.Property>? perm = ad.PermanentProperties;
+            if (perm != null)
+            {
+                for (int i = 0; i < perm.Length; i++)
+                {
+                    if (perm[i] != DiceData.Property.None) props.Add("perm:" + perm[i]);
+                }
+            }
+        }
+        catch (Exception ex) { MelonLogger.Warning($"[SafeGameApi] Snapshot permanent props failed: {ex.Message}"); }
+        try
+        {
+            Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppStructArray<DiceData.Property>? temp = ad.TempProperties;
+            if (temp != null)
+            {
+                for (int i = 0; i < temp.Length; i++)
+                {
+                    if (temp[i] != DiceData.Property.None) props.Add("temp:" + temp[i]);
+                }
+            }
+        }
+        catch (Exception ex) { MelonLogger.Warning($"[SafeGameApi] Snapshot temp props failed: {ex.Message}"); }
+        return props;
+    }
+
+    private static void ApplyDicePropertiesSnapshot(ActiveDice dice, IReadOnlyList<string>? properties)
+    {
+        if (dice == null || properties == null) return;
+        foreach (string raw in properties)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            try
+            {
+                bool isTemp = raw.StartsWith("temp:", StringComparison.OrdinalIgnoreCase);
+                bool isPerm = raw.StartsWith("perm:", StringComparison.OrdinalIgnoreCase);
+                string name = (isTemp || isPerm) ? raw.Substring(raw.IndexOf(':') + 1) : raw;
+                if (!Enum.TryParse(name, true, out DiceData.Property prop) || prop == DiceData.Property.None) continue;
+                if (isTemp)
+                {
+                    if (!dice.ContainsTempProperty(ref prop, out _))
+                    {
+                        int turns = int.MaxValue;
+                        dice.AddTempProperty(ref prop, ref turns);
+                    }
+                }
+                else
+                {
+                    if (!dice.HasThisProperty(ref prop)) dice.AddProperty(prop);
+                }
+            }
+            catch (Exception ex)
+            {
+                MelonLogger.Warning($"[SafeGameApi] restore property '{raw}' failed: {ex.Message}");
+            }
+        }
+    }
+
+    private static List<SupportEffectDto> BuildSupportEffectsFromPotion(
+        PotionData pdata,
+        BattleSystem? bs,
+        out bool canTargetTeammate,
+        out string rejectReason)
+    {
+        var effects = new List<SupportEffectDto>();
+        string unsupported = string.Empty;
+        int baseValue = 0;
+        try { baseValue = Math.Max(0, pdata.baseValue); } catch { }
+        // 骰子结果型药水（如 Block Potion +3d6）在跨玩家支援中不经过本地掷骰 UI，
+        // 使用确定的固定值避免双端结果不一致；固定原值药水直接使用其 rawValue。
+        int fallbackValue = baseValue > 0 ? baseValue : 6;
+
+        int aliveEnemies = 0;
+        try
+        {
+            foreach (Enemy e in GetActiveEnemies(bs))
+            {
+                if (e != null && !e.IsDead) aliveEnemies++;
+            }
+        }
+        catch { }
+        aliveEnemies = Math.Max(1, aliveEnemies);
+
+        void AppendResults(Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppReferenceArray<PotionData.ActionResult>? results)
+        {
+            if (results == null) return;
+            for (int i = 0; i < results.Length; i++)
+            {
+                PotionData.ActionResult? r = results[i];
+                if (r == null) continue;
+                int amount = r.valueMode == PotionData.ActionResult.ValueMode.RawValue
+                    ? r.rawValue
+                    : fallbackValue;
+                if (amount <= 0) amount = fallbackValue;
+                switch (r.effect)
+                {
+                    case PotionData.ActionResult.Effect.GrantBlockPlayer:
+                        if (amount > 0) effects.Add(new SupportEffectDto(SupportEffectKind.Block, amount));
+                        break;
+                    case PotionData.ActionResult.Effect.GrantBlockForEachEnemyAlive:
+                        if (amount > 0) effects.Add(new SupportEffectDto(SupportEffectKind.Block, amount * aliveEnemies));
+                        break;
+                    case PotionData.ActionResult.Effect.GrantHealPlayer:
+                        if (amount > 0) effects.Add(new SupportEffectDto(SupportEffectKind.Heal, amount));
+                        break;
+                    case PotionData.ActionResult.Effect.GrantHealForEachEnemyAlive:
+                        if (amount > 0) effects.Add(new SupportEffectDto(SupportEffectKind.Heal, amount * aliveEnemies));
+                        break;
+                    case PotionData.ActionResult.Effect.HealFullPlayer:
+                        effects.Add(new SupportEffectDto(SupportEffectKind.HealFull, 0));
+                        break;
+                    case PotionData.ActionResult.Effect.GainEnergy:
+                        if (amount > 0) effects.Add(new SupportEffectDto(SupportEffectKind.Energy, amount));
+                        break;
+                    case PotionData.ActionResult.Effect.DrawDice:
+                        if (amount <= 0) amount = 1;
+                        effects.Add(new SupportEffectDto(SupportEffectKind.DrawDice, amount));
+                        break;
+                    case PotionData.ActionResult.Effect.GrantLuckyModPlayer:
+                        AddModifierEffect(effects, ModifierData.Modifier.Lucky, amount);
+                        break;
+                    case PotionData.ActionResult.Effect.GrantBonusModPlayer:
+                        AddModifierEffect(effects, ModifierData.Modifier.Bonus, amount);
+                        break;
+                    case PotionData.ActionResult.Effect.GrantMightModPlayer:
+                        AddModifierEffect(effects, ModifierData.Modifier.Might, amount);
+                        break;
+                    case PotionData.ActionResult.Effect.GrantThornsModPlayer:
+                        AddModifierEffect(effects, ModifierData.Modifier.Thorns, amount);
+                        break;
+                    case PotionData.ActionResult.Effect.GrantFortifyModPlayer:
+                        AddModifierEffect(effects, ModifierData.Modifier.Fortify, amount);
+                        break;
+                    case PotionData.ActionResult.Effect.GrantBoostedModPlayer:
+                        AddModifierEffect(effects, ModifierData.Modifier.Boosted, amount);
+                        break;
+                    case PotionData.ActionResult.Effect.GrantHastyModPlayer:
+                        AddModifierEffect(effects, ModifierData.Modifier.Hasty, amount);
+                        break;
+                    case PotionData.ActionResult.Effect.GrantExtraModPlayer:
+                        AddModifierEffect(effects, ModifierData.Modifier.Extra, amount);
+                        break;
+                    case PotionData.ActionResult.Effect.GrantBrewmasterModPlayer:
+                        AddModifierEffect(effects, ModifierData.Modifier.Brewmaster, amount);
+                        break;
+                    case PotionData.ActionResult.Effect.GrantPureModPlayer:
+                        AddModifierEffect(effects, ModifierData.Modifier.Pure, amount);
+                        break;
+                    case PotionData.ActionResult.Effect.GrantTungstenModPlayer:
+                        if (string.IsNullOrEmpty(unsupported))
+                            unsupported = "unsupported_effect:GrantTungstenModPlayer";
+                        break;
+                    case PotionData.ActionResult.Effect.GrantRandomModPlayer:
+                        AddModifierEffect(effects, ModifierData.Modifier.Lucky, amount <= 0 ? 1 : amount);
+                        break;
+                    default:
+                        if (string.IsNullOrEmpty(unsupported))
+                            unsupported = $"unsupported_effect:{r.effect}";
+                        break;
+                }
+            }
+        }
+
+        AppendResults(pdata.alwaysResults);
+        AppendResults(pdata.successResults);
+
+        if (!string.IsNullOrEmpty(unsupported))
+        {
+            canTargetTeammate = false;
+            rejectReason = unsupported;
+        }
+        else if (effects.Count == 0)
+        {
+            canTargetTeammate = false;
+            rejectReason = "no_teammate_effect";
+        }
+        else
+        {
+            canTargetTeammate = true;
+            rejectReason = string.Empty;
+        }
+        return effects;
+    }
+
+    private static void AddModifierEffect(List<SupportEffectDto> effects, ModifierData.Modifier modifier, int amount)
+    {
+        if (modifier == ModifierData.Modifier.None) return;
+        effects.Add(new SupportEffectDto(SupportEffectKind.AddPlayerModifier, Math.Max(1, amount), (int)modifier));
     }
 }

@@ -74,6 +74,54 @@ public sealed class CoopBattleAdapter : System.IDisposable
     private int _victoryNotifiedBattleId;
     private bool _disposed;
 
+    // Phase 2.5 赠骰与跨玩家药水支援追踪（全部以 GiftId/SupportId 幂等）
+    private sealed class SentGiftEntry
+    {
+        public ActiveDice? Dice;
+        public int EnergyCost;
+        public int BattleId;
+        public int TurnNumber;
+        public int FromPlayerId;
+        public int ToPlayerId;
+        public string DiceType = string.Empty;
+        public int FaceValue;
+        public string Status = "Pending";
+        public int SlotX = -1;
+        public int SlotY = -1;
+        public bool Refunded;
+    }
+
+    private sealed class ReceivedGiftEntry
+    {
+        public string GiftId = string.Empty;
+        public ActiveDice? Dice;
+        public BoardSlot? Slot;
+        public GameObjectDice? Go;
+        public int FromPlayerId;
+        public int ToPlayerId;
+        public int SlotX;
+        public int SlotY;
+        public int BattleId;
+        public int TurnNumber;
+        public string DiceType = string.Empty;
+        public int FaceValue;
+        public string Status = "Placed";
+    }
+
+    private sealed class PendingSupportPotion
+    {
+        public string SupportId = string.Empty;
+        public string PotionTitle = string.Empty;
+        public int ToPlayerId;
+    }
+
+    private readonly Dictionary<string, SentGiftEntry> _sentGiftedDice = new();
+    private readonly Dictionary<string, ReceivedGiftEntry> _receivedGiftedDice = new();
+    private readonly Dictionary<IntPtr, string> _receivedGiftBySlot = new();
+    private readonly Dictionary<IntPtr, string> _receivedGiftByDice = new();
+    private readonly Dictionary<string, PendingSupportPotion> _pendingSupportPotions = new();
+    private int _supportPotionAckCount;
+
     public CoopBattleAdapter(CoopSession session)
     {
         _session = session ?? throw new ArgumentNullException(nameof(session));
@@ -91,6 +139,10 @@ public sealed class CoopBattleAdapter : System.IDisposable
         GameEventHub.PlayerDeathCompleting += OnPlayerDeathCompleting;
         GameEventHub.PlayerDamaging += OnPlayerDamaging;
         GameEventHub.BattleLoseEntering += OnBattleLoseEntering;
+        GameEventHub.BoardSlotClicking += OnBoardSlotClicking;
+        GameEventHub.BoardDiceSelecting += OnBoardDiceSelecting;
+        GameEventHub.BoardSlotCanPlaceChecking += OnBoardSlotCanPlaceChecking;
+        GameEventHub.BoardDicePlacing += OnBoardDicePlacing;
 
         _session.RunStartReceived += OnRunStartReceived;
         _session.BattleInitialized += OnBattleInitialized;
@@ -103,6 +155,40 @@ public sealed class CoopBattleAdapter : System.IDisposable
         _session.TeamDefeated += OnTeamDefeated;
         _session.BattleVictoryReviveReceived += OnBattleVictoryReviveReceived;
         _session.DonateHealthAppliedReceived += OnDonateHealthAppliedReceived;
+        _session.GiftDicePlaceReceived += OnGiftDicePlaceReceived;
+        _session.GiftDiceAckReceived += OnGiftDiceAckReceived;
+        _session.GiftDiceRejectReceived += OnGiftDiceRejectReceived;
+        _session.SupportPotionReceived += OnSupportPotionReceived;
+        _session.SupportPotionAckReceived += OnSupportPotionAckReceived;
+        _session.SupportPotionRejectReceived += OnSupportPotionRejectReceived;
+        // Host 侧用本地 PotionData 校验标题与效果匹配，关闭客户端伪造 Effects 的信任边界
+        _session.SetSupportPotionValidator(ValidateSupportPotionMessageOnHost);
+    }
+
+    private static string? ValidateSupportPotionMessageOnHost(SupportPotionUseMessage msg)
+    {
+        try
+        {
+            var effects = new List<DitdFramework.SupportEffectDto>();
+            if (msg.Effects != null)
+            {
+                foreach (DitdCoop.Protocol.SupportEffectDto e in msg.Effects)
+                {
+                    if (e == null) { effects.Add(null!); continue; }
+                    effects.Add(new DitdFramework.SupportEffectDto(
+                        (DitdFramework.SupportEffectKind)(int)e.Kind,
+                        e.Amount,
+                        e.ModifierType));
+                }
+            }
+            bool ok = SafeGameApi.ValidateSupportPotionMessage(msg.PotionTitle, effects, out string reason);
+            return ok ? null : reason;
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopBattleAdapter] potion validator failed: {ex.Message}");
+            return "validator_error";
+        }
     }
 
     public bool LocalReady => _localReady;
@@ -276,6 +362,7 @@ public sealed class CoopBattleAdapter : System.IDisposable
             _isLocalDowned = false;
             _teamDefeated = false;
             _victoryNotifiedBattleId = 0;
+            EnqueueCleanupSupportState("new_run");
 
             Difficulty.Level diff = Difficulty.Level.D1;
             if (!Enum.TryParse(msg.Difficulty, true, out diff))
@@ -1485,6 +1572,7 @@ public sealed class CoopBattleAdapter : System.IDisposable
             SetWaitingEndTurn(false);
             SetLocalReadyInternal(false);
             _pendingNextTurnReleaseForTurn = -1;
+            EnqueueCleanupSupportState("next_turn");
 
             EnqueueSceneAction(() =>
             {
@@ -2033,6 +2121,7 @@ public sealed class CoopBattleAdapter : System.IDisposable
             _isLocalDowned = false;
             _teamDefeated = false;
             _victoryNotifiedBattleId = 0;
+            EnqueueCleanupSupportState("peer_disconnected");
         }
         catch (Exception ex)
         {
@@ -2207,6 +2296,7 @@ public sealed class CoopBattleAdapter : System.IDisposable
         _pendingEnemyDelta = null;
         _lastWatchdogActionMs = long.MinValue;
         _lastEnemyPhaseWatchdogMs = long.MinValue;
+        EnqueueCleanupSupportState("reset_scene");
     }
 
     private int ResolveCurrentBattleId()
@@ -2327,6 +2417,677 @@ public sealed class CoopBattleAdapter : System.IDisposable
         return _session.LatestEnemySnapshot?.StateHash ?? string.Empty;
     }
 
+    // ------------------------------------------------------------------
+    // Phase 2.5: 赠骰与跨玩家药水支援
+    // ------------------------------------------------------------------
+
+    /// <summary>仅 SelectDice 阶段且 SelectReady 屏障尚未释放时允许赠骰与药水支援。</summary>
+    public bool IsInSelectDicePhase()
+    {
+        try
+        {
+            if (_session.State != CoopSessionState.InBattle || _isLocalDowned) return false;
+            BattleSystem? bs = SafeGameApi.FindBattleSystem();
+            if (bs == null || bs.CurrentTurnState != BattleSystem.TurnState.SelectDice) return false;
+            int turn = ResolveCurrentTurn();
+            if (_session.IsBarrierReleased(_session.CurrentBattleId, turn, TurnBarrierPhase.SelectReady)) return false;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public bool TrySendGiftDice(int handIndex, int? toPlayerId, int prefX, int prefY, out string giftId, out string message)
+    {
+        giftId = string.Empty;
+        message = string.Empty;
+        try
+        {
+            if (_session.State != CoopSessionState.InBattle) { message = "battle_not_active"; return false; }
+            if (!IsInSelectDicePhase()) { message = "not_select_dice_phase"; return false; }
+            int localId = _session.LocalPlayerId.Value;
+            int target = toPlayerId ?? ResolveDefaultTeammate(localId);
+            if (target <= 0 || target == localId) { message = "invalid_target"; return false; }
+
+            BattleSystem? bs = SafeGameApi.FindBattleSystem();
+            if (!SafeGameApi.TakeHandDiceForGift(bs, handIndex, out GiftedDiceSnapshot? snapshot, out ActiveDice? takenDice, out string error)
+                || snapshot == null || takenDice == null)
+            {
+                message = string.IsNullOrEmpty(error) ? "take_hand_dice_failed" : error;
+                return false;
+            }
+
+            int battleId = _session.CurrentBattleId;
+            int turn = Math.Max(1, _session.CurrentTurnNumber);
+            string id = $"gift_{localId}_{battleId}_{turn}_{Guid.NewGuid():N}";
+            var entry = new SentGiftEntry
+            {
+                Dice = takenDice,
+                EnergyCost = snapshot.EnergyCost,
+                BattleId = battleId,
+                TurnNumber = turn,
+                FromPlayerId = localId,
+                ToPlayerId = target,
+                DiceType = snapshot.DiceType,
+                FaceValue = snapshot.FaceValue,
+                Status = "Pending",
+            };
+            // 先登记再发送：Host 本地同步 Reject 时事件处理器才能找到该条目
+            _sentGiftedDice[id] = entry;
+            try
+            {
+                _session.SendGiftDice(
+                    target,
+                    snapshot.CompressedDice,
+                    snapshot.FaceIndex,
+                    snapshot.DiceType,
+                    snapshot.FaceValue,
+                    snapshot.EnergyCost,
+                    prefX,
+                    prefY,
+                    giftId: id,
+                    properties: snapshot.Properties);
+            }
+            catch (Exception ex)
+            {
+                _sentGiftedDice.Remove(id);
+                SafeGameApi.RefundGiftedDiceToHand(bs, takenDice, snapshot.EnergyCost);
+                message = ex.Message;
+                return false;
+            }
+            giftId = id;
+            message = "sent";
+            PublishLocalStatusNow();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            message = ex.Message;
+            MelonLogger.Warning($"[CoopBattleAdapter] TrySendGiftDice failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    public bool TryRejectReceivedGift(string giftId, string reason, out string message)
+    {
+        message = string.Empty;
+        if (!IsInSelectDicePhase())
+        {
+            message = "not_select_dice_phase";
+            return false;
+        }
+        if (string.IsNullOrWhiteSpace(giftId) || !_receivedGiftedDice.TryGetValue(giftId, out ReceivedGiftEntry? entry) || entry == null)
+        {
+            message = "gift_not_found";
+            return false;
+        }
+        string normalizedReason = string.IsNullOrWhiteSpace(reason) ? "rejected_by_receiver" : reason.Trim();
+        EnqueueSceneAction(() => RemoveReceivedGiftCore(giftId, normalizedReason, notifySender: true));
+        message = "reject_queued";
+        return true;
+    }
+
+    public bool TrySendSupportPotion(int potionIndex, int? toPlayerId, out string supportId, out string message)
+    {
+        supportId = string.Empty;
+        message = string.Empty;
+        try
+        {
+            if (_session.State != CoopSessionState.InBattle) { message = "battle_not_active"; return false; }
+            if (!IsInSelectDicePhase()) { message = "not_select_dice_phase"; return false; }
+            int localId = _session.LocalPlayerId.Value;
+            int target = toPlayerId ?? ResolveDefaultTeammate(localId);
+            if (target <= 0 || target == localId) { message = "invalid_target"; return false; }
+
+            if (!SafeGameApi.ConsumeLocalPotionForSupport(potionIndex, out string potionTitle, out List<DitdFramework.SupportEffectDto> effects, out _, out string error))
+            {
+                message = string.IsNullOrEmpty(error) ? "consume_potion_failed" : error;
+                return false;
+            }
+
+            var protocolEffects = new List<DitdCoop.Protocol.SupportEffectDto>();
+            foreach (DitdFramework.SupportEffectDto effect in effects)
+            {
+                protocolEffects.Add(new DitdCoop.Protocol.SupportEffectDto(
+                    (DitdCoop.Protocol.SupportEffectKind)(int)effect.Kind,
+                    effect.Amount,
+                    effect.ModifierType));
+            }
+
+            int battleId = _session.CurrentBattleId;
+            int turn = Math.Max(1, _session.CurrentTurnNumber);
+            string id = $"support_{localId}_{battleId}_{turn}_{Guid.NewGuid():N}";
+            _pendingSupportPotions[id] = new PendingSupportPotion
+            {
+                SupportId = id,
+                PotionTitle = potionTitle,
+                ToPlayerId = target,
+            };
+            try
+            {
+                _session.SendSupportPotion(target, potionTitle, protocolEffects, supportId: id);
+            }
+            catch (Exception ex)
+            {
+                _pendingSupportPotions.Remove(id);
+                SafeGameApi.RefundLocalPotion(potionTitle);
+                message = ex.Message;
+                return false;
+            }
+            supportId = id;
+            message = "sent";
+            PublishLocalStatusNow();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            message = ex.Message;
+            MelonLogger.Warning($"[CoopBattleAdapter] TrySendSupportPotion failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    public List<Dictionary<string, object?>> GetSentGiftSummaries()
+    {
+        var list = new List<Dictionary<string, object?>>();
+        foreach (KeyValuePair<string, SentGiftEntry> pair in _sentGiftedDice.OrderBy(p => p.Key))
+        {
+            SentGiftEntry e = pair.Value;
+            list.Add(new Dictionary<string, object?>
+            {
+                ["gift_id"] = pair.Key,
+                ["status"] = e.Status,
+                ["from"] = e.FromPlayerId,
+                ["to"] = e.ToPlayerId,
+                ["slot_x"] = e.SlotX,
+                ["slot_y"] = e.SlotY,
+                ["dice_type"] = e.DiceType,
+                ["face_value"] = e.FaceValue,
+                ["energy_cost"] = e.EnergyCost,
+                ["refunded"] = e.Refunded,
+            });
+        }
+        return list;
+    }
+
+    public List<Dictionary<string, object?>> GetReceivedGiftSummaries()
+    {
+        var list = new List<Dictionary<string, object?>>();
+        foreach (KeyValuePair<string, ReceivedGiftEntry> pair in _receivedGiftedDice.OrderBy(p => p.Key))
+        {
+            ReceivedGiftEntry e = pair.Value;
+            list.Add(new Dictionary<string, object?>
+            {
+                ["gift_id"] = pair.Key,
+                ["status"] = e.Status,
+                ["from"] = e.FromPlayerId,
+                ["to"] = e.ToPlayerId,
+                ["slot_x"] = e.SlotX,
+                ["slot_y"] = e.SlotY,
+                ["dice_type"] = e.DiceType,
+                ["face_value"] = e.FaceValue,
+            });
+        }
+        return list;
+    }
+
+    public int PendingSupportPotionCount => _pendingSupportPotions.Count;
+    public int SupportPotionAckCount => _supportPotionAckCount;
+
+    private int ResolveDefaultTeammate(int localId)
+    {
+        foreach (int id in _session.AttackOrder)
+        {
+            if (id > 0 && id != localId) return id;
+        }
+        foreach (int id in _session.Teammates.Keys.OrderBy(k => k))
+        {
+            if (id > 0 && id != localId) return id;
+        }
+        return 0;
+    }
+
+    private void OnGiftDicePlaceReceived(GiftDicePlaceMessage msg)
+    {
+        try
+        {
+            if (msg == null) return;
+            string giftId = msg.GiftId;
+            EnqueueSceneAction(() => HandleGiftDicePlaceDeferred(msg));
+            MelonLogger.Msg($"[CoopBattleAdapter] gift place queued id={giftId}");
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopBattleAdapter] OnGiftDicePlaceReceived failed: {ex.Message}");
+        }
+    }
+
+    private void HandleGiftDicePlaceDeferred(GiftDicePlaceMessage msg)
+    {
+        try
+        {
+            if (msg.ToPlayerId != _session.LocalPlayerId.Value) return;
+            if (_receivedGiftedDice.TryGetValue(msg.GiftId, out ReceivedGiftEntry? existing) && existing != null)
+            {
+                _session.AckGiftDice(msg.GiftId, msg.BattleId, msg.TurnNumber, msg.FromPlayerId, existing.SlotX, existing.SlotY);
+                return;
+            }
+            BattleSystem? bs = SafeGameApi.FindBattleSystem();
+            if (bs == null || bs.CurrentTurnState != BattleSystem.TurnState.SelectDice || _isLocalDowned)
+            {
+                _session.RejectGiftDice(msg.GiftId, msg.BattleId, msg.TurnNumber, msg.FromPlayerId, "invalid_state");
+                return;
+            }
+            if (!SafeGameApi.PlaceGiftedDiceOnBoard(
+                    bs,
+                    msg.CompressedDice,
+                    msg.FaceIndex,
+                    msg.PreferredSlotX,
+                    msg.PreferredSlotY,
+                    out BoardSlot? slot,
+                    out GameObjectDice? go,
+                    out ActiveDice? active,
+                    out int actualX,
+                    out int actualY,
+                    out string error,
+                    msg.Properties)
+                || slot == null || go == null || active == null)
+            {
+                string reason = error == "board_full" ? "board_full" : (string.IsNullOrEmpty(error) ? "place_failed" : error);
+                _session.RejectGiftDice(msg.GiftId, msg.BattleId, msg.TurnNumber, msg.FromPlayerId, reason);
+                return;
+            }
+
+            var entry = new ReceivedGiftEntry
+            {
+                GiftId = msg.GiftId,
+                Dice = active,
+                Slot = slot,
+                Go = go,
+                FromPlayerId = msg.FromPlayerId,
+                ToPlayerId = msg.ToPlayerId,
+                SlotX = actualX,
+                SlotY = actualY,
+                BattleId = msg.BattleId,
+                TurnNumber = msg.TurnNumber,
+                DiceType = msg.DiceType,
+                FaceValue = msg.FaceValue,
+                Status = "Placed",
+            };
+            _receivedGiftedDice[msg.GiftId] = entry;
+            if (slot.Pointer != IntPtr.Zero) _receivedGiftBySlot[slot.Pointer] = msg.GiftId;
+            if (go.Pointer != IntPtr.Zero) _receivedGiftByDice[go.Pointer] = msg.GiftId;
+            _session.AckGiftDice(msg.GiftId, msg.BattleId, msg.TurnNumber, msg.FromPlayerId, actualX, actualY);
+            MelonLogger.Msg($"[CoopBattleAdapter] received gift placed id={msg.GiftId} slot=({actualX},{actualY}) type={msg.DiceType} face={msg.FaceValue}");
+            PublishLocalStatusNow();
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopBattleAdapter] HandleGiftDicePlaceDeferred failed: {ex.Message}");
+            try { _session.RejectGiftDice(msg.GiftId, msg.BattleId, msg.TurnNumber, msg.FromPlayerId, "place_exception"); } catch { }
+        }
+    }
+
+    private void OnGiftDiceAckReceived(GiftDiceAckMessage msg)
+    {
+        try
+        {
+            if (msg == null) return;
+            if (!_sentGiftedDice.TryGetValue(msg.GiftId, out SentGiftEntry? entry) || entry == null)
+            {
+                MelonLogger.Warning($"[CoopBattleAdapter] ack for unknown gift id={msg.GiftId}");
+                return;
+            }
+            entry.Status = "Placed";
+            entry.SlotX = msg.ActualSlotX;
+            entry.SlotY = msg.ActualSlotY;
+            MelonLogger.Msg($"[CoopBattleAdapter] gift acked id={msg.GiftId} slot=({msg.ActualSlotX},{msg.ActualSlotY})");
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopBattleAdapter] OnGiftDiceAckReceived failed: {ex.Message}");
+        }
+    }
+
+    private void OnGiftDiceRejectReceived(GiftDiceRejectMessage msg)
+    {
+        try
+        {
+            if (msg == null) return;
+            int localId = _session.LocalPlayerId.Value;
+            if (msg.FromPlayerId == localId)
+            {
+                string giftId = msg.GiftId;
+                if (!_sentGiftedDice.TryGetValue(giftId, out SentGiftEntry? entry) || entry == null)
+                {
+                    MelonLogger.Msg($"[CoopBattleAdapter] reject for unknown/expired gift id={giftId}");
+                    return;
+                }
+                // Host 已在屏障中取消 Ready；本地同步清标记，避免继续显示 Ready
+                if (msg.Reason != GiftRejectReasons.UnconfirmedAtResolution && _localReady)
+                {
+                    SetLocalReadyInternal(false);
+                }
+                if (entry.Refunded) return;
+                entry.Status = "Rejected";
+                entry.SlotX = -1;
+                entry.SlotY = -1;
+                EnqueueSceneAction(() =>
+                {
+                    if (entry.Refunded) return;
+                    try
+                    {
+                        if (entry.Dice != null)
+                        {
+                            SafeGameApi.PurgeGiftedDiceFromAllPiles(entry.Dice);
+                            SafeGameApi.RefundGiftedDiceToHand(SafeGameApi.FindBattleSystem(), entry.Dice, entry.EnergyCost);
+                        }
+                        entry.Refunded = true;
+                        MelonLogger.Msg($"[CoopBattleAdapter] gift rejected/refunded id={giftId} reason={msg.Reason} energy+={entry.EnergyCost}");
+                        PublishLocalStatusNow();
+                    }
+                    catch (Exception ex)
+                    {
+                        MelonLogger.Warning($"[CoopBattleAdapter] refund gift failed id={giftId}: {ex.Message}");
+                    }
+                });
+                return;
+            }
+            if (msg.ToPlayerId == localId && msg.Reason == GiftRejectReasons.UnconfirmedAtResolution)
+            {
+                string giftId = msg.GiftId;
+                EnqueueSceneAction(() => RemoveReceivedGiftCore(giftId, msg.Reason, notifySender: false));
+            }
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopBattleAdapter] OnGiftDiceRejectReceived failed: {ex.Message}");
+        }
+    }
+
+    private void OnSupportPotionReceived(SupportPotionUseMessage msg)
+    {
+        try
+        {
+            if (msg == null) return;
+            EnqueueSceneAction(() =>
+            {
+                try
+                {
+                    var effects = new List<DitdFramework.SupportEffectDto>();
+                    foreach (DitdCoop.Protocol.SupportEffectDto e in msg.Effects)
+                    {
+                        effects.Add(new DitdFramework.SupportEffectDto(
+                            (DitdFramework.SupportEffectKind)(int)e.Kind,
+                            e.Amount,
+                            e.ModifierType));
+                    }
+                    bool ok = SafeGameApi.ApplySupportPotionEffects(SafeGameApi.FindBattleSystem(), effects, out string summary);
+                    MelonLogger.Msg($"[CoopBattleAdapter] support potion applied id={msg.SupportId} title={msg.PotionTitle} ok={ok} summary={summary}");
+                    PublishLocalStatusNow();
+                }
+                catch (Exception ex)
+                {
+                    MelonLogger.Warning($"[CoopBattleAdapter] apply support potion failed: {ex.Message}");
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopBattleAdapter] OnSupportPotionReceived failed: {ex.Message}");
+        }
+    }
+
+    private void OnSupportPotionAckReceived(SupportPotionAckMessage msg)
+    {
+        try
+        {
+            if (msg == null) return;
+            if (_pendingSupportPotions.Remove(msg.SupportId))
+            {
+                _supportPotionAckCount++;
+                MelonLogger.Msg($"[CoopBattleAdapter] support potion acked id={msg.SupportId}");
+            }
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopBattleAdapter] OnSupportPotionAckReceived failed: {ex.Message}");
+        }
+    }
+
+    private void OnSupportPotionRejectReceived(SupportPotionRejectMessage msg)
+    {
+        try
+        {
+            if (msg == null) return;
+            if (!_pendingSupportPotions.TryGetValue(msg.SupportId, out PendingSupportPotion? pending) || pending == null)
+                return;
+            _pendingSupportPotions.Remove(msg.SupportId);
+            string title = pending.PotionTitle;
+            EnqueueSceneAction(() =>
+            {
+                try
+                {
+                    SafeGameApi.RefundLocalPotion(title);
+                    MelonLogger.Msg($"[CoopBattleAdapter] support potion rejected/refunded id={msg.SupportId} reason={msg.Reason} title={title}");
+                    PublishLocalStatusNow();
+                }
+                catch (Exception ex)
+                {
+                    MelonLogger.Warning($"[CoopBattleAdapter] refund support potion failed: {ex.Message}");
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopBattleAdapter] OnSupportPotionRejectReceived failed: {ex.Message}");
+        }
+    }
+
+    private void OnBoardSlotClicking(object? sender, BoardSlotClickEventArgs e)
+    {
+        try
+        {
+            if (e.IsApplyingRemote || SyncGuard.IsApplyingRemote) return;
+            if (!IsInSelectDicePhase()) return;
+            if (e.Slot == null) return;
+            IntPtr pointer = e.Slot.Pointer;
+            if (pointer == IntPtr.Zero) return;
+            if (!_receivedGiftBySlot.TryGetValue(pointer, out string? giftId) || string.IsNullOrEmpty(giftId)) return;
+            e.Cancel = true;
+            EnqueueSceneAction(() => RemoveReceivedGiftCore(giftId, "rejected_by_receiver", notifySender: true));
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopBattleAdapter] OnBoardSlotClicking failed: {ex.Message}");
+        }
+    }
+
+    private void OnBoardDiceSelecting(object? sender, BoardDiceSelectEventArgs e)
+    {
+        try
+        {
+            if (e.IsApplyingRemote || SyncGuard.IsApplyingRemote) return;
+            if (!IsInSelectDicePhase()) return;
+            if (e.Dice == null) return;
+            IntPtr dicePtr = e.Dice.Pointer;
+            string? giftId = null;
+            if (dicePtr != IntPtr.Zero) _receivedGiftByDice.TryGetValue(dicePtr, out giftId);
+            if (string.IsNullOrEmpty(giftId) && e.Slot != null && e.Slot.Pointer != IntPtr.Zero)
+                _receivedGiftBySlot.TryGetValue(e.Slot.Pointer, out giftId);
+            if (string.IsNullOrEmpty(giftId)) return;
+            e.Cancel = true;
+            string captured = giftId;
+            EnqueueSceneAction(() => RemoveReceivedGiftCore(captured, "rejected_by_receiver", notifySender: true));
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopBattleAdapter] OnBoardDiceSelecting failed: {ex.Message}");
+        }
+    }
+
+    private void OnBoardSlotCanPlaceChecking(object? sender, BoardSlotCanPlaceEventArgs e)
+    {
+        try
+        {
+            if (!IsInSelectDicePhase()) return;
+            if (e.Slot == null) return;
+            IntPtr pointer = e.Slot.Pointer;
+            if (pointer == IntPtr.Zero) return;
+            if (_receivedGiftBySlot.ContainsKey(pointer))
+                e.Result = true;
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopBattleAdapter] OnBoardSlotCanPlaceChecking failed: {ex.Message}");
+        }
+    }
+
+    private void OnBoardDicePlacing(object? sender, BoardDicePlacingEventArgs e)
+    {
+        try
+        {
+            if (e.IsApplyingRemote || SyncGuard.IsApplyingRemote) return;
+            if (!IsInSelectDicePhase()) return;
+            if (e.Slot == null || e.Dice == null) return;
+            IntPtr slotPtr = e.Slot.Pointer;
+            if (slotPtr == IntPtr.Zero) return;
+            if (!_receivedGiftBySlot.TryGetValue(slotPtr, out string? giftId) || string.IsNullOrEmpty(giftId)) return;
+            if (!_receivedGiftedDice.TryGetValue(giftId, out ReceivedGiftEntry? entry) || entry == null) return;
+            // 自己放置赠骰本身时不触发驱逐
+            if (entry.Go != null && entry.Go.Pointer != IntPtr.Zero && e.Dice.Pointer == entry.Go.Pointer) return;
+
+            // 必须在原版落子前同步清空该槽，网络 Reject 延后到帧边界发送
+            _receivedGiftedDice.Remove(giftId);
+            RemoveReverseGiftMaps(entry, giftId);
+            SafeGameApi.DestroyGiftedDiceFromBoard(null, entry.Slot, entry.Go);
+            SafeGameApi.PurgeGiftedDiceFromAllPiles(entry.Dice);
+            int battleId = entry.BattleId;
+            int turn = entry.TurnNumber;
+            int from = entry.FromPlayerId;
+            EnqueueSceneAction(() =>
+            {
+                try
+                {
+                    _session.RejectGiftDice(giftId, battleId, turn, from, "overwritten_by_receiver");
+                    MelonLogger.Msg($"[CoopBattleAdapter] gifted die overwritten by receiver id={giftId}");
+                    PublishLocalStatusNow();
+                }
+                catch (Exception ex)
+                {
+                    MelonLogger.Warning($"[CoopBattleAdapter] overwritten gift reject failed: {ex.Message}");
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopBattleAdapter] OnBoardDicePlacing failed: {ex.Message}");
+        }
+    }
+
+    private void RemoveReceivedGiftCore(string giftId, string reason, bool notifySender)
+    {
+        try
+        {
+            if (!_receivedGiftedDice.TryGetValue(giftId, out ReceivedGiftEntry? entry) || entry == null) return;
+            _receivedGiftedDice.Remove(giftId);
+            RemoveReverseGiftMaps(entry, giftId);
+            SafeGameApi.DestroyGiftedDiceFromBoard(null, entry.Slot, entry.Go);
+            SafeGameApi.PurgeGiftedDiceFromAllPiles(entry.Dice);
+            if (notifySender)
+                _session.RejectGiftDice(giftId, entry.BattleId, entry.TurnNumber, entry.FromPlayerId, reason);
+            MelonLogger.Msg($"[CoopBattleAdapter] received gift removed id={giftId} reason={reason} notify={notifySender}");
+            PublishLocalStatusNow();
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopBattleAdapter] RemoveReceivedGiftCore failed: {ex.Message}");
+        }
+    }
+
+    private void RemoveReverseGiftMaps(ReceivedGiftEntry entry, string giftId)
+    {
+        if (entry.Slot != null && entry.Slot.Pointer != IntPtr.Zero)
+        {
+            if (_receivedGiftBySlot.TryGetValue(entry.Slot.Pointer, out string? slotGift) && slotGift == giftId)
+                _receivedGiftBySlot.Remove(entry.Slot.Pointer);
+        }
+        if (entry.Go != null && entry.Go.Pointer != IntPtr.Zero)
+        {
+            if (_receivedGiftByDice.TryGetValue(entry.Go.Pointer, out string? diceGift) && diceGift == giftId)
+                _receivedGiftByDice.Remove(entry.Go.Pointer);
+        }
+    }
+
+    private void EnqueueCleanupSupportState(string reason)
+    {
+        EnqueueSceneAction(() => CleanupSupportStateNow(reason));
+    }
+
+    private void CleanupSupportStateNow(string reason)
+    {
+        try
+        {
+            BattleSystem? bs = SafeGameApi.FindBattleSystem();
+            // 成功赠出的骰子只归还实体不返能量；未确认/断线的赠骰同时退还手牌与能量，避免永久丢失
+            foreach (KeyValuePair<string, SentGiftEntry> pair in _sentGiftedDice.ToList())
+            {
+                SentGiftEntry entry = pair.Value;
+                if (entry.Refunded || entry.Dice == null) continue;
+                try
+                {
+                    bool wasPlaced = entry.Status == "Placed";
+                    SafeGameApi.PurgeGiftedDiceFromAllPiles(entry.Dice);
+                    SafeGameApi.RefundGiftedDiceToHand(bs, entry.Dice, wasPlaced ? 0 : entry.EnergyCost);
+                    entry.Refunded = true;
+                    if (!wasPlaced) entry.Status = "Rejected";
+                    MelonLogger.Msg($"[CoopBattleAdapter] cleanup returned gift id={pair.Key} wasPlaced={wasPlaced} energyRefund={(wasPlaced ? 0 : entry.EnergyCost)} reason={reason}");
+                }
+                catch (Exception ex)
+                {
+                    MelonLogger.Warning($"[CoopBattleAdapter] cleanup return gift {pair.Key} failed: {ex.Message}");
+                }
+            }
+            foreach (KeyValuePair<string, PendingSupportPotion> pair in _pendingSupportPotions.ToList())
+            {
+                try
+                {
+                    SafeGameApi.RefundLocalPotion(pair.Value.PotionTitle);
+                    MelonLogger.Msg($"[CoopBattleAdapter] cleanup refunded potion id={pair.Key} title={pair.Value.PotionTitle} reason={reason}");
+                }
+                catch (Exception ex)
+                {
+                    MelonLogger.Warning($"[CoopBattleAdapter] cleanup refund potion {pair.Key} failed: {ex.Message}");
+                }
+            }
+            foreach (KeyValuePair<string, ReceivedGiftEntry> pair in _receivedGiftedDice.ToList())
+            {
+                ReceivedGiftEntry entry = pair.Value;
+                try
+                {
+                    SafeGameApi.DestroyGiftedDiceFromBoard(null, entry.Slot, entry.Go);
+                    SafeGameApi.PurgeGiftedDiceFromAllPiles(entry.Dice);
+                }
+                catch (Exception ex)
+                {
+                    MelonLogger.Warning($"[CoopBattleAdapter] cleanup gift {pair.Key} failed: {ex.Message}");
+                }
+            }
+            _receivedGiftedDice.Clear();
+            _receivedGiftBySlot.Clear();
+            _receivedGiftByDice.Clear();
+            _sentGiftedDice.Clear();
+            _pendingSupportPotions.Clear();
+            MelonLogger.Msg($"[CoopBattleAdapter] support state cleaned reason={reason}");
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopBattleAdapter] CleanupSupportStateNow failed: {ex.Message}");
+        }
+    }
+
     public void Dispose()
     {
         if (_disposed) return;
@@ -2346,6 +3107,10 @@ public sealed class CoopBattleAdapter : System.IDisposable
         GameEventHub.PlayerDeathCompleting -= OnPlayerDeathCompleting;
         GameEventHub.PlayerDamaging -= OnPlayerDamaging;
         GameEventHub.BattleLoseEntering -= OnBattleLoseEntering;
+        GameEventHub.BoardSlotClicking -= OnBoardSlotClicking;
+        GameEventHub.BoardDiceSelecting -= OnBoardDiceSelecting;
+        GameEventHub.BoardSlotCanPlaceChecking -= OnBoardSlotCanPlaceChecking;
+        GameEventHub.BoardDicePlacing -= OnBoardDicePlacing;
 
         _session.RunStartReceived -= OnRunStartReceived;
         _session.BattleInitialized -= OnBattleInitialized;
@@ -2358,5 +3123,16 @@ public sealed class CoopBattleAdapter : System.IDisposable
         _session.TeamDefeated -= OnTeamDefeated;
         _session.BattleVictoryReviveReceived -= OnBattleVictoryReviveReceived;
         _session.DonateHealthAppliedReceived -= OnDonateHealthAppliedReceived;
+        _session.GiftDicePlaceReceived -= OnGiftDicePlaceReceived;
+        _session.GiftDiceAckReceived -= OnGiftDiceAckReceived;
+        _session.GiftDiceRejectReceived -= OnGiftDiceRejectReceived;
+        _session.SupportPotionReceived -= OnSupportPotionReceived;
+        _session.SupportPotionAckReceived -= OnSupportPotionAckReceived;
+        _session.SupportPotionRejectReceived -= OnSupportPotionRejectReceived;
+        _sentGiftedDice.Clear();
+        _receivedGiftedDice.Clear();
+        _receivedGiftBySlot.Clear();
+        _receivedGiftByDice.Clear();
+        _pendingSupportPotions.Clear();
     }
 }

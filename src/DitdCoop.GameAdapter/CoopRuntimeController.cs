@@ -47,6 +47,12 @@ public sealed class CoopRuntimeController
         CommandBridgeRegistry.Register("coop_add_modifier", args => SafeCommand(() => AddModifierCommand(args)));
         CommandBridgeRegistry.Register("coop_set_block", args => SafeCommand(() => SetBlockCommand(args)));
         CommandBridgeRegistry.Register("coop_kill_all", _ => SafeCommand(KillAllCommand));
+        CommandBridgeRegistry.Register("coop_gift_dice", args => SafeCommand(() => GiftDiceCommand(args)));
+        CommandBridgeRegistry.Register("coop_reject_gift", args => SafeCommand(() => RejectGiftCommand(args)));
+        CommandBridgeRegistry.Register("coop_gift_potion", args => SafeCommand(() => GiftPotionCommand(args)));
+        CommandBridgeRegistry.Register("coop_give_potion", args => SafeCommand(() => GivePotionCommand(args)));
+        CommandBridgeRegistry.Register("coop_test_compliance", _ => SafeCommand(TestComplianceCommand));
+        CommandBridgeRegistry.Register("coop_trigger_save", _ => SafeCommand(TriggerSaveCommand));
     }
 
     public CoopSession? Session => _session;
@@ -410,7 +416,7 @@ public sealed class CoopRuntimeController
         }
 
         bool localDowned = adapter?.IsLocalDowned ?? false;
-        (int localHp, int localMaxHp, int _) = GetLocalHealthSnapshot();
+        (int localHp, int localMaxHp, int localBlock) = GetLocalHealthSnapshot();
         if (localDowned) localHp = 0;
 
         List<int> attackOrder = new();
@@ -442,8 +448,7 @@ public sealed class CoopRuntimeController
         }
 
         var payload = new Dictionary<string, object?>
-        {
-            ["ok"] = true,
+        {            ["ok"] = true,
             ["active"] = session != null && session.State != CoopSessionState.Disconnected,
             ["role"] = _role,
             ["state"] = session?.State.ToString() ?? "Disconnected",
@@ -458,6 +463,7 @@ public sealed class CoopRuntimeController
             ["barrier_wait_sec"] = adapter != null ? Math.Round(adapter.BarrierWaitSeconds, 3) : 0d,
             ["peer_disconnected_reason"] = session?.PeerDisconnectedReason ?? string.Empty,
             ["isolation_enabled"] = ProfileAndComplianceService.IsIsolationEnabled,
+            ["isolation_sticky"] = ProfileAndComplianceService.IsStickyUntilRestart,
             ["unlock_force_mode"] = forceMode,
             ["available_characters"] = availableCharacters,
             ["last_error"] = lastError,
@@ -476,9 +482,134 @@ public sealed class CoopRuntimeController
             ["executing_enemy_phase"] = executingEnemyPhase,
             ["enemies"] = enemies,
             ["teammates"] = teammates,
+            ["local_player_hp"] = localHp,
+            ["local_player_max_hp"] = localMaxHp,
+            ["local_player_block"] = localDowned ? 0 : localBlock,
         };
 
+        AppendSupportAndDiagnosticStatus(payload, adapter, session);
         return Json(payload);
+    }
+
+    private static void AppendSupportAndDiagnosticStatus(
+        Dictionary<string, object?> payload,
+        CoopBattleAdapter? adapter,
+        CoopSession? session)
+    {
+        BattleSystem? bs = null;
+        var localHand = new List<Dictionary<string, object?>>();
+        var localPotions = new List<Dictionary<string, object?>>();
+        int energy = 0;
+        try
+        {
+            bs = SafeGameApi.FindBattleSystem();
+            if (bs != null)
+            {
+                energy = SafeGameApi.GetPlayerEnergy(bs);
+                foreach (HandDiceSummary die in SafeGameApi.ReadHandDice(bs))
+                {
+                    localHand.Add(new Dictionary<string, object?>
+                    {
+                        ["hand_index"] = die.HandIndex,
+                        ["dice_type"] = die.DiceType,
+                        ["face_value"] = die.FaceValue,
+                        ["face_index"] = die.FaceIndex,
+                        ["energy_cost"] = die.EnergyCost,
+                        ["properties"] = die.Properties,
+                    });
+                }
+            }
+            if (bs != null || session != null)
+            {
+                foreach (LocalPotionSummary potion in SafeGameApi.ReadLocalPotions())
+                {
+                    var effects = new List<Dictionary<string, object?>>();
+                    foreach (DitdFramework.SupportEffectDto effect in potion.Effects)
+                    {
+                        effects.Add(new Dictionary<string, object?>
+                        {
+                            ["kind"] = effect.Kind.ToString(),
+                            ["amount"] = effect.Amount,
+                            ["modifier_type"] = effect.ModifierType,
+                        });
+                    }
+                    localPotions.Add(new Dictionary<string, object?>
+                    {
+                        ["index"] = potion.Index,
+                        ["title"] = potion.Title,
+                        ["base_value"] = potion.BaseValue,
+                        ["can_target_teammate"] = potion.CanTargetTeammate,
+                        ["reject_reason"] = potion.RejectReason,
+                        ["effects"] = effects,
+                    });
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopRuntime] read local hand/potions failed: {ex.Message}");
+        }
+
+        payload["local_energy"] = energy;
+        payload["local_hand_count"] = localHand.Count;
+        payload["local_hand"] = localHand;
+        payload["local_potions"] = localPotions;
+        Dictionary<string, int> pileCounts = SafeGameApi.ReadDicePileCounts();
+        payload["local_piles"] = pileCounts;
+        payload["local_total_dice"] = pileCounts["draw"] + pileCounts["hand"] + pileCounts["discard"] + pileCounts["board"] + pileCounts["temp"];
+        payload["sent_gifts"] = adapter?.GetSentGiftSummaries() ?? new List<Dictionary<string, object?>>();
+        payload["received_gifts"] = adapter?.GetReceivedGiftSummaries() ?? new List<Dictionary<string, object?>>();
+        payload["pending_support_potions"] = adapter?.PendingSupportPotionCount ?? 0;
+        payload["support_potion_acks"] = adapter?.SupportPotionAckCount ?? 0;
+
+        int patchSucceeded = 0;
+        int patchFailed = 0;
+        var patchFailures = new List<string>();
+        try
+        {
+            SafePatchRegistry? registry = DitdFrameworkMod.PatchRegistry;
+            if (registry != null)
+            {
+                patchSucceeded = registry.SuccessCount;
+                patchFailed = registry.FailureCount;
+                patchFailures = registry.Failures.ToList();
+            }
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopRuntime] read patch registry failed: {ex.Message}");
+        }
+        payload["patch_succeeded"] = patchSucceeded;
+        payload["patch_failed"] = patchFailed;
+        payload["patch_failures"] = patchFailures;
+
+        (int blockedAchievements, int blockedLeaderboards, int blockedStats) =
+            ProfileAndComplianceService.GetComplianceBlockedCounts();
+        payload["compliance_blocked"] = blockedAchievements + blockedLeaderboards + blockedStats;
+        payload["compliance_blocked_counts"] = new Dictionary<string, object?>
+        {
+            ["achievements"] = blockedAchievements,
+            ["leaderboards"] = blockedLeaderboards,
+            ["stats"] = blockedStats,
+        };
+
+        int unlockedCharacters = 0;
+        try
+        {
+            if (Unlockables.IsUnlockable(Player.CharacterName.Cinder)) unlockedCharacters++;
+            if (Unlockables.IsUnlockable(Player.CharacterName.Lisver)) unlockedCharacters++;
+            if (Unlockables.IsUnlockable(Player.CharacterName.Nera)) unlockedCharacters++;
+            if (Unlockables.IsUnlockable(Player.CharacterName.Mango)) unlockedCharacters++;
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopRuntime] read Unlockables.IsUnlockable failed: {ex.Message}");
+        }
+        string forceModeNow = string.Empty;
+        try { forceModeNow = Unlockables.ForceMode.ToString(); } catch { }
+        payload["unlocked_characters"] = unlockedCharacters;
+        payload["unlockables_verified"] = string.Equals(forceModeNow, "ForceAllUnlockedAndSeen", StringComparison.Ordinal)
+            || unlockedCharacters >= 4;
     }
 
     private string HostCommand(string[] args)
@@ -760,6 +891,147 @@ public sealed class CoopRuntimeController
         {
             ["ok"] = true,
             ["killed"] = killed,
+        });
+    }
+
+    public bool TryGiftDiceFromUi(int handIndex, int? toPlayerId, out string message)
+    {
+        CoopBattleAdapter? adapter = _battleAdapter;
+        if (adapter == null) { message = "no_active_battle_adapter"; return false; }
+        return adapter.TrySendGiftDice(handIndex, toPlayerId, -1, -1, out _, out message);
+    }
+
+    public bool TryRejectGiftFromUi(string giftId, out string message)
+    {
+        CoopBattleAdapter? adapter = _battleAdapter;
+        if (adapter == null) { message = "no_active_battle_adapter"; return false; }
+        return adapter.TryRejectReceivedGift(giftId, "rejected_by_receiver", out message);
+    }
+
+    public bool TryUseSupportPotionFromUi(int potionIndex, int? toPlayerId, out string message)
+    {
+        CoopBattleAdapter? adapter = _battleAdapter;
+        if (adapter == null) { message = "no_active_battle_adapter"; return false; }
+        return adapter.TrySendSupportPotion(potionIndex, toPlayerId, out _, out message);
+    }
+
+    private string GiftDiceCommand(string[] args)
+    {
+        if (_battleAdapter == null) return ErrorJson("no active battle adapter");
+        if (args == null || args.Length < 1 || !int.TryParse(args[0], out int handIndex) || handIndex < 0)
+            return ErrorJson("usage: coop_gift_dice <handIdx> [toPlayerId] [slotX] [slotY]");
+        int? toPlayerId = null;
+        if (args.Length >= 2 && int.TryParse(args[1], out int parsedTo) && parsedTo > 0)
+            toPlayerId = parsedTo;
+        int prefX = -1;
+        int prefY = -1;
+        if (args.Length >= 4)
+        {
+            if (!int.TryParse(args[2], out prefX) || !int.TryParse(args[3], out prefY))
+                return ErrorJson("slotX and slotY must be integers");
+        }
+        if (!_battleAdapter.TrySendGiftDice(handIndex, toPlayerId, prefX, prefY, out string giftId, out string message))
+            return ErrorJson($"gift_dice_failed: {message}");
+        return Json(new Dictionary<string, object?>
+        {
+            ["ok"] = true,
+            ["gift_id"] = giftId,
+            ["hand_index"] = handIndex,
+            ["to_player_id"] = toPlayerId ?? 0,
+            ["preferred_slot_x"] = prefX,
+            ["preferred_slot_y"] = prefY,
+        });
+    }
+
+    private string RejectGiftCommand(string[] args)
+    {
+        if (_battleAdapter == null) return ErrorJson("no active battle adapter");
+        if (args == null || args.Length < 1 || string.IsNullOrWhiteSpace(args[0]))
+            return ErrorJson("usage: coop_reject_gift <giftId> [reason]");
+        string reason = args.Length >= 2 ? string.Join(" ", args.Skip(1)) : "rejected_by_receiver";
+        if (!_battleAdapter.TryRejectReceivedGift(args[0], reason, out string message))
+            return ErrorJson($"reject_gift_failed: {message}");
+        return Json(new Dictionary<string, object?>
+        {
+            ["ok"] = true,
+            ["gift_id"] = args[0],
+            ["reason"] = reason,
+        });
+    }
+
+    private string GiftPotionCommand(string[] args)
+    {
+        if (_battleAdapter == null) return ErrorJson("no active battle adapter");
+        if (args == null || args.Length < 1 || !int.TryParse(args[0], out int potionIndex) || potionIndex < 0)
+            return ErrorJson("usage: coop_gift_potion <potionIdx> [toPlayerId]");
+        int? toPlayerId = null;
+        if (args.Length >= 2 && int.TryParse(args[1], out int parsedTo) && parsedTo > 0)
+            toPlayerId = parsedTo;
+        if (!_battleAdapter.TrySendSupportPotion(potionIndex, toPlayerId, out string supportId, out string message))
+            return ErrorJson($"gift_potion_failed: {message}");
+        return Json(new Dictionary<string, object?>
+        {
+            ["ok"] = true,
+            ["support_id"] = supportId,
+            ["potion_index"] = potionIndex,
+            ["to_player_id"] = toPlayerId ?? 0,
+        });
+    }
+
+    private string GivePotionCommand(string[] args)
+    {
+        if (!ProfileAndComplianceService.IsIsolationEnabled)
+            return ErrorJson("give_potion requires profile isolation");
+        if (_session == null || _session.State != CoopSessionState.InBattle)
+            return ErrorJson("battle not active");
+        if (args == null || args.Length < 1 || string.IsNullOrWhiteSpace(args[0]))
+            return ErrorJson("usage: coop_give_potion <title>");
+        string title = string.Join(" ", args).Trim();
+        if (!SafeGameApi.GrantRunestoneLocal(title, out string error))
+            return ErrorJson($"give_potion_failed: {error}");
+        return Json(new Dictionary<string, object?>
+        {
+            ["ok"] = true,
+            ["title"] = title,
+        });
+    }
+
+    private string TestComplianceCommand()
+    {
+        if (!ProfileAndComplianceService.IsIsolationEnabled)
+            return ErrorJson("compliance probe requires profile isolation");
+        ProfileAndComplianceService.ComplianceProbeResult delta = ProfileAndComplianceService.RunComplianceProbe();
+        if (delta.AchievementsDelta + delta.LeaderboardsDelta + delta.StatsDelta <= 0)
+            return ErrorJson("compliance probe blocked nothing");
+        (int a, int l, int s) = ProfileAndComplianceService.GetComplianceBlockedCounts();
+        return Json(new Dictionary<string, object?>
+        {
+            ["ok"] = true,
+            ["achievements_delta"] = delta.AchievementsDelta,
+            ["leaderboards_delta"] = delta.LeaderboardsDelta,
+            ["stats_delta"] = delta.StatsDelta,
+            ["counts"] = new Dictionary<string, object?>
+            {
+                ["achievements"] = a,
+                ["leaderboards"] = l,
+                ["stats"] = s,
+            },
+        });
+    }
+
+    private string TriggerSaveCommand()
+    {
+        if (!ProfileAndComplianceService.IsIsolationEnabled)
+            return ErrorJson("save probe requires profile isolation");
+        string path = SafeGameApi.TriggerSaveForIsolationProbe();
+        if (string.IsNullOrEmpty(path))
+            return ErrorJson("save probe failed to obtain isolated path");
+        return Json(new Dictionary<string, object?>
+        {
+            ["ok"] = true,
+            ["save_path"] = path,
+            ["isolation_enabled"] = ProfileAndComplianceService.IsIsolationEnabled,
+            ["isolation_sticky"] = ProfileAndComplianceService.IsStickyUntilRestart,
         });
     }
 

@@ -81,6 +81,15 @@ public class Phase25ProtocolTests
         // 新增协议消息后必须升级版本，避免旧端静默丢弃新消息
         Assert.Equal("0.2.0", ProtocolVersions.ProtocolVersion);
         Assert.Equal("0.2.0", ProtocolVersions.CoopVersion);
+
+        // 赠骰属性快照随消息往返，保证接收端重建 ActiveDice 时词条不丢失
+        var withProps = place with { Properties = new List<string> { "perm:Heavy", "temp:Grow" } };
+        GiftDicePlaceMessage decodedProps =
+            EnvelopeCodec.DecodePayload<GiftDicePlaceMessage>(EnvelopeCodec.EncodePayload(withProps));
+        Assert.NotNull(decodedProps.Properties);
+        Assert.Equal(2, decodedProps.Properties!.Count);
+        Assert.Equal("perm:Heavy", decodedProps.Properties[0]);
+        Assert.Equal("temp:Grow", decodedProps.Properties[1]);
     }
 }
 
@@ -119,6 +128,21 @@ public class Phase25SupportManagerTests
         Assert.Equal(4, placed.SlotX);
         Assert.Equal(5, placed.SlotY);
         Assert.False(manager.TryMarkGiftPlaced(ack, out _));
+
+        // 骰子属性快照登记后在 Placed 记录中保持完整
+        GiftDicePlaceMessage withProps = Place(giftId: "gift-props") with
+        {
+            Properties = new List<string> { "perm:Heavy" },
+        };
+        Assert.True(manager.TryRegisterGiftPlace(withProps, out GiftDiceRecord? propsRecord));
+        Assert.NotNull(propsRecord!.Properties);
+        Assert.Equal("perm:Heavy", propsRecord.Properties![0]);
+        Assert.True(manager.TryMarkGiftPlaced(
+            new GiftDiceAckMessage("gift-props", 7, 1, 1, 2, 1, 1), out GiftDiceRecord? propsPlaced));
+        Assert.NotNull(propsPlaced!.Properties);
+        Assert.Equal("perm:Heavy", propsPlaced.Properties![0]);
+        Assert.True(manager.TryRejectGift(
+            new GiftDiceRejectMessage("gift-props", 7, 1, 1, 2, "test_cleanup"), out _));
 
         var reject = new GiftDiceRejectMessage("gift-1", 7, 1, 1, 2, "overwritten_by_receiver");
         Assert.True(manager.TryRejectGift(reject, out GiftDiceRecord? rejected));
@@ -642,6 +666,34 @@ public class Phase25SessionSimulationTests
     }
 
     [Fact]
+    public async Task SupportPotion_CustomHostValidatorRejectsForgedEffects()
+    {
+        var pair = new SimPair();
+        await pair.SetupBattleAsync();
+        pair.Host.SetSupportPotionValidator(msg =>
+            msg.PotionTitle == "Block Potion" && msg.Effects.Count == 1 && msg.Effects[0].Amount == 6
+                ? null
+                : "effects_mismatch");
+
+        string forgedId = pair.Host.SendSupportPotion(2, "Block Potion",
+            new[] { new SupportEffectDto(SupportEffectKind.Energy, 999) });
+        pair.Pump();
+
+        Assert.Equal(1, pair.HostSupportRejects.Count);
+        Assert.Equal(forgedId, pair.HostSupportRejects[0].SupportId);
+        Assert.Equal("effects_mismatch", pair.HostSupportRejects[0].Reason);
+        Assert.Equal(0, pair.HostSupports.Count);
+        Assert.Equal(0, pair.ClientSupports.Count);
+
+        string validId = pair.Host.SendSupportPotion(2, "Block Potion",
+            new[] { new SupportEffectDto(SupportEffectKind.Block, 6) });
+        pair.Pump();
+        Assert.Equal(1, pair.HostSupportAcks.Count);
+        Assert.Equal(validId, pair.HostSupportAcks[0].SupportId);
+        Assert.Equal(1, pair.ClientSupports.Count);
+    }
+
+    [Fact]
     public async Task SupportPotion_DownedTarget_RejectedWithFeedbackToSender()
     {
         var pair = new SimPair();
@@ -682,6 +734,80 @@ public class Phase25SessionSimulationTests
 
         Assert.Equal(0, pair.Host.ActiveGifts.Count);
         Assert.Equal(0, pair.Client.ActiveGifts.Count);
+    }
+
+    [Fact]
+    public async Task PendingGiftAtSelectReadyRelease_RejectedToBothSides_BeforeRelease_AckedGiftKept()
+    {
+        var pair = new SimPair();
+        await pair.SetupBattleAsync();
+        var clientOrder = new List<string>();
+        pair.Client.GiftDiceRejectReceived += r => clientOrder.Add("reject:" + r.GiftId);
+        pair.Client.TurnResolutionReleased += _ => clientOrder.Add("release");
+
+        string pendingId = pair.Host.SendGiftDice(2, "compressed-dice", 0, "Basic", 6, 1);
+        string ackedId = pair.Host.SendGiftDice(2, "compressed-dice-2", 0, "Basic", 4, 1);
+        pair.Pump();
+        pair.Client.AckGiftDice(ackedId, 7, 1, 1, 0, 0);
+        pair.Pump();
+
+        pair.Host.SetTurnReady(7, 1, true);
+        pair.Client.SetTurnReady(7, 1, true);
+        pair.Pump();
+
+        // 发送方（Host 本地）收到退回，接收方（Client）也收到移除通知，且早于放行
+        Assert.Equal(1, pair.HostRejects.Count);
+        Assert.Equal(pendingId, pair.HostRejects[0].GiftId);
+        Assert.Equal(GiftRejectReasons.UnconfirmedAtResolution, pair.HostRejects[0].Reason);
+        Assert.Equal(1, pair.ClientRejects.Count);
+        Assert.Equal(pendingId, pair.ClientRejects[0].GiftId);
+        Assert.Equal(2, pair.ClientRejects[0].ToPlayerId);
+        Assert.Equal("reject:" + pendingId + ",release", string.Join(",", clientOrder));
+
+        // 已 Ack 的赠骰保留到结算
+        Assert.Equal(1, pair.Host.ActiveGifts.Count);
+        Assert.Equal(ackedId, pair.Host.ActiveGifts[0].GiftId);
+        Assert.Equal(1, pair.HostTurnReleases.Count);
+    }
+
+    [Fact]
+    public async Task ClientPendingGiftToHost_AtRelease_HostReceiverAndClientSenderBothNotified()
+    {
+        var pair = new SimPair();
+        await pair.SetupBattleAsync();
+
+        string giftId = pair.Client.SendGiftDice(1, "compressed-dice", 0, "Basic", 6, 1);
+        pair.Pump();
+        pair.Client.SetTurnReady(7, 1, true);
+        pair.Host.SetTurnReady(7, 1, true);
+        pair.Pump();
+
+        Assert.Equal(1, pair.ClientRejects.Count);
+        Assert.Equal(GiftRejectReasons.UnconfirmedAtResolution, pair.ClientRejects[0].Reason);
+        Assert.Equal(1, pair.HostRejects.Count);
+        Assert.Equal(giftId, pair.HostRejects[0].GiftId);
+        Assert.Equal(1, pair.ClientTurnReleases.Count);
+    }
+
+    [Fact]
+    public async Task RejectedClientSender_WatchdogResend_DoesNotRestoreReady()
+    {
+        var pair = new SimPair();
+        await pair.SetupBattleAsync();
+
+        string giftId = pair.Client.SendGiftDice(1, "compressed-dice", 0, "Basic", 6, 1);
+        pair.Client.SetTurnReady(7, 1, true);
+        pair.Pump();
+        pair.Host.RejectGiftDice(giftId, 7, 1, 2, "overwritten_by_receiver");
+        pair.Pump();
+        Assert.Equal(1, pair.ClientRejects.Count);
+
+        // 看门狗重发不得把已被 Host 取消的 Ready 补回去
+        pair.Client.ResendPendingBarrierState();
+        pair.Pump();
+        pair.Host.SetTurnReady(7, 1, true);
+        pair.Pump();
+        Assert.Equal(0, pair.HostTurnReleases.Count);
     }
 
     private static async Task SendRawAsync<T>(

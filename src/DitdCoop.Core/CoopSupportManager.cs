@@ -21,7 +21,8 @@ public sealed record GiftDiceRecord(
     int EnergyCost,
     int SlotX,
     int SlotY,
-    GiftDiceStatus Status);
+    GiftDiceStatus Status,
+    IReadOnlyList<string>? Properties = null);
 
 /// <summary>
 /// 跨玩家赠骰与药水支援的纯规则管理器：
@@ -56,7 +57,8 @@ public sealed class CoopSupportManager
             msg.EnergyCost,
             msg.PreferredSlotX,
             msg.PreferredSlotY,
-            GiftDiceStatus.Pending);
+            GiftDiceStatus.Pending,
+            msg.Properties == null ? null : new List<string>(msg.Properties));
         _gifts[msg.GiftId] = record;
         return true;
     }
