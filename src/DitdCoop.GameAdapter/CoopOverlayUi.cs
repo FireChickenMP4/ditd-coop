@@ -372,43 +372,50 @@ public sealed class CoopOverlayUi
         DrawDonationSection();
         DrawSupportSection();
 
-        GUILayout.BeginHorizontal();
-        if (GUILayout.Button("[Force Resync]"))
-            _lastResult = RunSafely(() =>
-            {
-                if (_controller.Session == null)
-                    return "ERR no active session";
-                _controller.ForceResync();
-                return "force resync sent";
-            });
-        if (GUILayout.Button("[Force Unlock]"))
-            _lastResult = RunSafely(() =>
-            {
-                if (_controller.BattleAdapter == null && _controller.RunAdapter == null)
-                    return "ERR no active adapter";
-                _controller.ForceUnlockLocalBarriers("ui");
-                return "local barriers unlocked";
-            });
-        GUILayout.EndHorizontal();
+        bool debugUi = _controller.DebugUiEnabled;
+        if (debugUi)
+        {
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("[Force Resync]"))
+                _lastResult = RunSafely(() =>
+                {
+                    if (_controller.Session == null)
+                        return "ERR no active session";
+                    _controller.ForceResync();
+                    return "force resync sent";
+                });
+            if (GUILayout.Button("[Force Unlock]"))
+                _lastResult = RunSafely(() =>
+                {
+                    if (_controller.BattleAdapter == null && _controller.RunAdapter == null)
+                        return "ERR no active adapter";
+                    _controller.ForceUnlockLocalBarriers("ui");
+                    return "local barriers unlocked";
+                });
+            GUILayout.EndHorizontal();
+        }
 
         bool zhUi = string.Equals(_controller.HudLanguageResolved, "zh-CN", StringComparison.OrdinalIgnoreCase);
-        GUILayout.BeginHorizontal();
-        if (GUILayout.Button(zhUi ? "[导出日志快照]" : "[Dump Snapshot]"))
-            _lastResult = RunSafely(() =>
-            {
-                Dictionary<string, object?> result = _controller.DumpDiagnosticsSnapshot();
-                string path = result.TryGetValue("path", out object? p) && p is string s ? s : string.Empty;
-                _controller.ShowToast(CoopHudStrings.DumpSnapshotToast(path, _controller.NativeHud.ResolvedLanguage), true);
-                return $"snapshot saved: {path}";
-            });
-        if (GUILayout.Button(CoopHudStrings.TeammateBoardToggleLabel(_controller.NativeHud.BoardViewer.IsOpen, _controller.NativeHud.ResolvedLanguage)))
-            _lastResult = RunSafely(() =>
-            {
-                CoopTeammateBoardViewer viewer = _controller.NativeHud.BoardViewer;
-                bool open = viewer.SetOpen(!viewer.IsOpen, null);
-                return open ? "teammate_board=open" : "teammate_board=closed";
-            });
-        GUILayout.EndHorizontal();
+        string boardToggleLabel = CoopHudStrings.TeammateBoardToggleLabel(_controller.NativeHud.BoardViewer.IsOpen, _controller.NativeHud.ResolvedLanguage);
+        if (debugUi)
+        {
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button(zhUi ? "[导出日志快照]" : "[Dump Snapshot]"))
+                _lastResult = RunSafely(() =>
+                {
+                    Dictionary<string, object?> result = _controller.DumpDiagnosticsSnapshot();
+                    string path = result.TryGetValue("path", out object? p) && p is string s ? s : string.Empty;
+                    _controller.ShowToast(CoopHudStrings.DumpSnapshotToast(path, _controller.NativeHud.ResolvedLanguage), true);
+                    return $"snapshot saved: {path}";
+                });
+            if (GUILayout.Button(boardToggleLabel))
+                _lastResult = RunSafely(() => ToggleTeammateBoard());
+            GUILayout.EndHorizontal();
+        }
+        else if (GUILayout.Button(boardToggleLabel))
+        {
+            _lastResult = RunSafely(() => ToggleTeammateBoard());
+        }
 
         if (GUILayout.Button($"HUD Font: {(_controller.NativeHud.IsPixelFontMode ? "Pixel" : "HD (CJK)")}"))
             _lastResult = RunSafely(() => _controller.ToggleHudFontMode());
@@ -448,18 +455,24 @@ public sealed class CoopOverlayUi
                     : "co-op achievements blocked (default)";
             });
 
-        string unlockLabel = zhResolved
-            ? $"全解锁 (调试): {(_controller.ForceAllUnlockedDebug ? "开" : "关")}"
-            : $"Unlock All (Debug): {(_controller.ForceAllUnlockedDebug ? "On" : "Off")}";
-        if (GUILayout.Button(unlockLabel))
-            _lastResult = RunSafely(() =>
-            {
-                bool on = _controller.ToggleForceAllUnlockedDebug();
-                return on ? "unlock_all_debug=on" : "unlock_all_debug=off";
-            });
+        if (debugUi)
+        {
+            string unlockLabel = zhResolved
+                ? $"全解锁 (调试): {(_controller.ForceAllUnlockedDebug ? "开" : "关")}"
+                : $"Unlock All (Debug): {(_controller.ForceAllUnlockedDebug ? "On" : "Off")}";
+            if (GUILayout.Button(unlockLabel))
+                _lastResult = RunSafely(() =>
+                {
+                    bool on = _controller.ToggleForceAllUnlockedDebug();
+                    return on ? "unlock_all_debug=on" : "unlock_all_debug=off";
+                });
+        }
 
-        GUILayout.Label("--- Status ---");
-        GUILayout.Label(BuildCompactStatusSummary());
+        if (debugUi)
+        {
+            GUILayout.Label("--- Status ---");
+            GUILayout.Label(BuildCompactStatusSummary());
+        }
         if (DitdFramework.ProfileAndComplianceService.IsStickyUntilRestart)
             GUILayout.Label("Co-op save isolation stays on until you restart the game.");
         if (!string.IsNullOrEmpty(_lastResult))
@@ -467,6 +480,13 @@ public sealed class CoopOverlayUi
 
         GUILayout.EndScrollView();
         GUILayout.EndArea();
+    }
+
+    private string ToggleTeammateBoard()
+    {
+        CoopTeammateBoardViewer viewer = _controller.NativeHud.BoardViewer;
+        bool open = viewer.SetOpen(!viewer.IsOpen, null);
+        return open ? "teammate_board=open" : "teammate_board=closed";
     }
 
     private void DrawTransportSection()

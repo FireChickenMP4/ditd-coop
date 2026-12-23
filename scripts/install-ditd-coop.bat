@@ -100,6 +100,42 @@ function Find-SteamGameDir {
     return $null
 }
 
+function Set-CfgKey([string]$content, [string]$section, [string]$key, [string]$value) {
+    $headerPattern = "(?m)^\[" + [regex]::Escape($section) + "\]\s*$"
+    $match = [regex]::Match($content, $headerPattern)
+    if (-not $match.Success) {
+        $separator = if ($content.Length -gt 0 -and -not $content.EndsWith("`n")) { "`n" } else { "" }
+        return $content + $separator + "[" + $section + "]`n" + $key + " = " + $value + "`n"
+    }
+    $start = $match.Index + $match.Length
+    $rest = $content.Substring($start)
+    $next = [regex]::Match($rest, "(?m)^\[[^\]]+\]\s*$")
+    $end = if ($next.Success) { $start + $next.Index } else { $content.Length }
+    $body = $content.Substring($start, $end - $start)
+    $keyPattern = "(?m)^" + [regex]::Escape($key) + "\s*=.*$"
+    $keyRegex = New-Object System.Text.RegularExpressions.Regex($keyPattern)
+    if ($keyRegex.IsMatch($body)) {
+        $body = $keyRegex.Replace($body, ($key + " = " + $value), 1)
+    } else {
+        $body = $body.TrimEnd([char[]]"`r`n") + "`n" + $key + " = " + $value + "`n"
+    }
+    return $content.Substring(0, $start) + $body + $content.Substring($end)
+}
+
+# 写入 UserData\Loader.cfg：隐藏 MelonLoader 控制台窗口并关闭调试模式（保留用户已有其他设置）。
+function Set-LoaderCfg {
+    $userData = Join-Path $GameDir "UserData"
+    $cfgPath = Join-Path $userData "Loader.cfg"
+    if (-not (Test-Path -LiteralPath $userData)) {
+        [IO.Directory]::CreateDirectory($userData) | Out-Null
+    }
+    $text = if (Test-Path -LiteralPath $cfgPath) { [IO.File]::ReadAllText($cfgPath, [Text.Encoding]::UTF8) } else { "" }
+    $text = Set-CfgKey $text "loader" "debug_mode" "false"
+    $text = Set-CfgKey $text "console" "hide_console" "true"
+    [IO.File]::WriteAllText($cfgPath, $text, (New-Object System.Text.UTF8Encoding($false)))
+    Write-Ok "已配置 UserData\Loader.cfg: hide_console=true, debug_mode=false。"
+}
+
 function Test-DefenderBlockException($ex) {
     $cur = $ex
     while ($null -ne $cur) {
@@ -403,6 +439,8 @@ try {
             Write-Ok "MelonLoader v0.7.4 安装完成。"
         }
     }
+
+    Set-LoaderCfg
 
     # 4. 安装 DITD Co-op Mod
     Write-Host ""

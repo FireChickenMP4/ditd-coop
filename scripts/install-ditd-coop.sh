@@ -306,6 +306,52 @@ has_dotnet6_in_prefix() {
     [ -d "$base" ] && ls -d "$base"/6.* >/dev/null 2>&1
 }
 
+# 写入 UserData/Loader.cfg：隐藏 MelonLoader 控制台窗口并关闭调试模式（保留用户已有其他设置）。
+configure_loader_cfg() {
+    local cfg="$GAME_DIR/UserData/Loader.cfg"
+    mkdir -p "$GAME_DIR/UserData"
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$cfg" <<'PY'
+import pathlib
+import re
+import sys
+
+path = pathlib.Path(sys.argv[1])
+text = path.read_text(encoding="utf-8") if path.exists() else ""
+
+
+def set_key(content, section, key, value):
+    header = re.compile(r"(?m)^\[" + re.escape(section) + r"\]\s*$")
+    match = header.search(content)
+    if not match:
+        prefix = content if (not content or content.endswith("\n")) else content + "\n"
+        return prefix + f"[{section}]\n{key} = {value}\n"
+    start = match.end()
+    rest = content[start:]
+    next_header = re.search(r"(?m)^\[[^\]]+\]\s*$", rest)
+    end = start + (next_header.start() if next_header else len(rest))
+    body = content[start:end]
+    key_re = re.compile(r"(?m)^" + re.escape(key) + r"\s*=.*$")
+    if key_re.search(body):
+        body = key_re.sub(f"{key} = {value}", body, count=1)
+    else:
+        body = body.rstrip("\n") + f"\n{key} = {value}\n"
+    return content[:start] + body + content[end:]
+
+
+text = set_key(text, "loader", "debug_mode", "false")
+text = set_key(text, "console", "hide_console", "true")
+path.write_text(text, encoding="utf-8")
+PY
+        log_ok "已配置 UserData/Loader.cfg: hide_console=true, debug_mode=false。"
+    elif [ ! -f "$cfg" ]; then
+        printf '[loader]\ndebug_mode = false\n\n[console]\nhide_console = true\n' > "$cfg"
+        log_ok "已创建 UserData/Loader.cfg: hide_console=true, debug_mode=false。"
+    else
+        log_warn "缺少 python3，跳过修改已有 UserData/Loader.cfg；可手动把 [console] hide_console 设为 true 隐藏控制台。"
+    fi
+}
+
 echo "============================================================"
 echo "  DITD Co-op Linux / Steam Deck 一键安装器"
 echo "  (MelonLoader v0.7.4 + .NET 6 Proton + Co-op Mod)"
@@ -403,6 +449,8 @@ if [ "$NEED_MELON" -eq 1 ]; then
         log_ok "MelonLoader v0.7.4 安装完成。"
     fi
 fi
+
+configure_loader_cfg
 
 # 3. 安装 DITD Co-op Mod
 echo ""

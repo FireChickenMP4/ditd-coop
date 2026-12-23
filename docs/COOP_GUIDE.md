@@ -90,5 +90,6 @@ The scripts losslessly move `winhttp.dll` into/out of the `.ditd-coop-disabled/`
   - `[Force Unlock]`: releases local barriers and replays native finishing when stuck on node/turn barriers;
   - `[Back to Lobby]`: finishes current resolution and returns to the title lobby;
   - Settings section: `Co-op Achievements`, `Unlock All (Debug)`, `HUD Font`, `HUD Lang`, `UI Scale` (100/125/150/175%, default 150%; can be overridden with `DITD_COOP_UI_SCALE`), `Party Panel`.
+  - Debug-only controls (`Force Resync`, `Force Unlock`, `Dump Snapshot`, `Unlock All (Debug)` and the live status block) are hidden by default in release builds; set `DITD_COOP_DEBUG_UI=1` to show them. The installers also set `UserData/Loader.cfg` to `hide_console = true` and `debug_mode = false` so the MelonLoader console window stays hidden; logs still go to `MelonLoader/Latest.log`.
 - `coop_ui_status` exposes live diagnostics including `teammate_board_*` (`face_ratio >= 0.35`, `visual_mode=native_visual_dice`), `missing_cjk_count`, `gift_hotzones`, `teammate_board_slot_hits`, etc.
 - If state becomes severely desynced, both players should return to title and host a new session; save isolation stays sticky until the game process exits.

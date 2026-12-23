@@ -58,6 +58,9 @@ public sealed class CoopRuntimeController
     public bool OverlayExpanded { get; private set; }
     public void SetOverlayExpanded(bool expanded) => OverlayExpanded = expanded;
     public float OverlayUiScale { get; set; } = CoopOverlayUi.DefaultUiScale;
+    // 正式发布默认隐藏面板里的调试入口，开发/排错时设 DITD_COOP_DEBUG_UI=1 重新显示。
+    public bool DebugUiEnabled { get; } =
+        string.Equals(Environment.GetEnvironmentVariable("DITD_COOP_DEBUG_UI"), "1", StringComparison.Ordinal);
 
     public CoopRuntimeController()
     {
