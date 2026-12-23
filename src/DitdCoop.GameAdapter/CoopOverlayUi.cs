@@ -351,8 +351,19 @@ public sealed class CoopOverlayUi
         DrawLobbySection();
 
         GUILayout.BeginHorizontal();
-        if (GUILayout.Button("Start Run"))
+        bool allLobbyReady = true;
+        if (_controller.Session?.State == CoopSessionState.Lobby && _controller.Session.LobbyState?.Players != null)
+        {
+            foreach (LobbyPlayerInfo player in _controller.Session.LobbyState.Players)
+            {
+                if (!player.Ready) { allLobbyReady = false; break; }
+            }
+        }
+        bool prevStartEnabled = GUI.enabled;
+        GUI.enabled = prevStartEnabled && allLobbyReady;
+        if (GUILayout.Button(allLobbyReady ? "Start Run" : "Start Run (wait ready)"))
             _lastResult = RunSafely(() => _controller.RequestStartRun(null, null));
+        GUI.enabled = prevStartEnabled;
         if (GUILayout.Button("Ready"))
             _lastResult = RunSafely(() =>
             {

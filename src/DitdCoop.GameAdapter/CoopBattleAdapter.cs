@@ -3876,7 +3876,6 @@ public sealed class CoopBattleAdapter : System.IDisposable
         ActiveDice? goActive = SafeGameApi.TryGetActiveDice(entry.Go);
         SafeGameApi.DestroyGiftedDiceFromBoard(null, entry.Slot, entry.Go);
         PurgeReceivedGiftCopies(entry, goActive);
-        int ghosts = SafeGameApi.DestroyGiftVisualGhosts(entry.Go, entry.Dice, goActive);
         _receivedGiftedDice.Remove(giftId);
         RemoveReverseGiftMaps(entry, giftId);
         ClampGiftCleanupEnergyRefund(energyBefore, "evict:" + giftId);
@@ -3912,13 +3911,12 @@ public sealed class CoopBattleAdapter : System.IDisposable
             // 保留映射直到移除棋盘完成，让退能钩子能识别并阻断受赠骰退款；之后清映射并兑底夹紧。
             SafeGameApi.DestroyGiftedDiceFromBoard(null, entry.Slot, entry.Go);
             int purged = PurgeReceivedGiftCopies(entry, goActive);
-            int ghosts = SafeGameApi.DestroyGiftVisualGhosts(entry.Go, entry.Dice, goActive);
-            _receivedGiftedDice.Remove(giftId);
+                _receivedGiftedDice.Remove(giftId);
             RemoveReverseGiftMaps(entry, giftId);
             ClampGiftCleanupEnergyRefund(energyBefore, "remove:" + giftId);
             if (_receivedGiftCompressedHistory.Count > 0)
                 purged += SafeGameApi.PurgeForeignGiftCopiesFromMainPiles(_receivedGiftCompressedHistory, _preGiftLocalPointers);
-            MelonLogger.Msg($"[CoopBattleAdapter] RemoveReceivedGiftCore {giftId} purged={purged} ghosts={ghosts} piles={SafeGameApi.ReadDicePileCounts()["draw"]}/{SafeGameApi.ReadDicePileCounts()["hand"]}/{SafeGameApi.ReadDicePileCounts()["discard"]}/{SafeGameApi.ReadDicePileCounts()["board"]}/{SafeGameApi.ReadDicePileCounts()["exile"]}");
+            MelonLogger.Msg($"[CoopBattleAdapter] RemoveReceivedGiftCore {giftId} purged={purged} piles={SafeGameApi.ReadDicePileCounts()["draw"]}/{SafeGameApi.ReadDicePileCounts()["hand"]}/{SafeGameApi.ReadDicePileCounts()["discard"]}/{SafeGameApi.ReadDicePileCounts()["board"]}/{SafeGameApi.ReadDicePileCounts()["exile"]}");
             _receivedGiftPurgedCount++;
             if (string.Equals(reason, "returned_out_of_board", StringComparison.OrdinalIgnoreCase))
                 _giftReturnedOutOfBoardCount++;

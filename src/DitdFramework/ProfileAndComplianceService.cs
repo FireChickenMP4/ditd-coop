@@ -267,6 +267,13 @@ public static class ProfileAndComplianceService
         TryInstall(registry, "Compliance.AddCompleteTitle", typeof(AchievementTracker), "AddCompleteTitle",
             new[] { typeof(Achievements.Title).MakeByRefType() }, prefix: nameof(AddCompleteTitlePrefix));
 
+        // Steamworks 直接解锁入口独立于本地 AchievementTracker，同样需要在联机隔离态拦截。
+        TryInstall(registry, "Compliance.AchievementsCompleteOnSteamworks", typeof(Achievements), "CompleteOnSteamworks",
+            new[] { typeof(Achievements.Title) }, prefix: nameof(AchievementsCompleteOnSteamworksPrefix));
+
+        TryInstall(registry, "Compliance.AchievementsRefreshAll", typeof(Achievements), "RefreshAllAchievements",
+            Array.Empty<Type>(), prefix: nameof(AchievementsRefreshAllPrefix));
+
         TryInstall(registry, "Compliance.UploadUserLeaderboardData", typeof(LeaderBoardData), "UploadUserLeaderboardData",
             new[] { typeof(int), typeof(Il2CppStructArray<int>), typeof(int) }, prefix: nameof(UploadUserLeaderboardDataPrefix));
 
@@ -382,6 +389,22 @@ public static class ProfileAndComplianceService
         if (!Policy.ShouldBlockAchievement) return true;
         Interlocked.Increment(ref _achievementsBlocked);
         MelonLogger.Msg("[Compliance] blocked achievement write");
+        return false;
+    }
+
+    private static bool AchievementsCompleteOnSteamworksPrefix()
+    {
+        if (!Policy.ShouldBlockAchievement) return true;
+        Interlocked.Increment(ref _achievementsBlocked);
+        MelonLogger.Msg("[Compliance] blocked Steamworks achievement unlock");
+        return false;
+    }
+
+    private static bool AchievementsRefreshAllPrefix()
+    {
+        if (!Policy.ShouldBlockAchievement) return true;
+        Interlocked.Increment(ref _achievementsBlocked);
+        MelonLogger.Msg("[Compliance] blocked Steamworks achievement refresh");
         return false;
     }
 

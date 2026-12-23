@@ -24,7 +24,7 @@ $ScriptDir = Split-Path -Parent $BatPath
 $MelonUrl = "https://github.com/LavaGang/MelonLoader/releases/download/v0.7.4/MelonLoader.x64.zip"
 $DotnetUrl = "https://builds.dotnet.microsoft.com/dotnet/WindowsDesktop/6.0.36/windowsdesktop-runtime-6.0.36-win-x64.exe"
 $CoopLatestApi = "https://api.github.com/repos/FireChickenMP4/ditd-coop/releases/latest"
-$CoopFallbackUrl = "https://github.com/FireChickenMP4/ditd-coop/releases/download/v0.5.1/ditd-coop-v0.5.1.zip"
+$CoopFallbackUrl = "https://github.com/FireChickenMP4/ditd-coop/releases/download/v0.5.2/ditd-coop-v0.5.2.zip"
 $GameExeName = "Die in the Dungeon.exe"
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -249,7 +249,7 @@ function Resolve-LatestCoopDownloadUrl {
             }
         }
     } catch {
-        Write-Warn "查询最新版本 API 失败，回退至 v0.5.1 直链。"
+        Write-Warn "查询最新版本 API 失败，回退至 v0.5.2 直链。"
     }
     return $CoopFallbackUrl
 }
@@ -563,7 +563,7 @@ try {
     } else {
         Write-Err "安装失败: $errMsg"
         Write-Host "提示: 已下载成功的离线包保留在缓存目录 ($CacheDir)，重试时无需重新下载。" -ForegroundColor Yellow
-        Write-Host "也可手动把 MelonLoader.x64.zip 和 ditd-coop-v0.5.1.zip 放到本脚本同目录后重试。" -ForegroundColor Yellow
+        Write-Host "也可手动把 MelonLoader.x64.zip 和 ditd-coop-v0.5.2.zip 放到本脚本同目录后重试。" -ForegroundColor Yellow
     }
     exit 1
 } finally {

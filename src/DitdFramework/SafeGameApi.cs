@@ -914,13 +914,48 @@ public static class SafeGameApi
         };
     }
 
-    public static bool StartRunProgrammatically(Player.CharacterName character, Difficulty.Level difficulty, bool skipTransition = true)
+    public static List<RelicData.Title> ReadSelectedInitialRelics(Player.CharacterName character)
+    {
+        var result = new List<RelicData.Title>();
+        try
+        {
+            SelectableCharacter[] chars = UnityEngine.Object.FindObjectsOfType<SelectableCharacter>();
+            if (chars == null) return result;
+            foreach (SelectableCharacter sc in chars)
+            {
+                if (sc == null || sc.Pointer == IntPtr.Zero) continue;
+                try
+                {
+                    if (sc.CharacterName != character) continue;
+                    if (sc.HasInitialRelics)
+                    {
+                        RelicData.Title title = sc.SelectedInitialRelic;
+                        if (title != RelicData.Title.Empty) result.Add(title);
+                    }
+                    break;
+                }
+                catch { }
+            }
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[SafeGameApi] ReadSelectedInitialRelics failed: {ex.Message}");
+        }
+        return result;
+    }
+
+    public static bool StartRunProgrammatically(Player.CharacterName character, Difficulty.Level difficulty, bool skipTransition = true, IReadOnlyList<RelicData.Title>? initialRelics = null)
     {
         try
         {
             GameManager gm = GameManager.Instance;
             if (gm == null) return false;
             var relics = new Il2CppCollections.List<RelicData.Title>();
+            if (initialRelics != null)
+            {
+                foreach (RelicData.Title relic in initialRelics)
+                    relics.Add(relic);
+            }
             var newRunData = new RunInfo.NewRunData(
                 character,
                 GetDefaultSkinForCharacter(character),
@@ -1742,6 +1777,16 @@ public static class SafeGameApi
             ActiveDice? ad = GetActiveDiceFromGo(go);
             if (ad == null) { error = "active_dice_missing"; return false; }
 
+            // 已从牌堆移除但残留在手牌托盘的幽灵实体不能走原生 DestroyDiceInHand，
+            // 否则会触发 ExtraValueUI.RefreshValue 空引用并可能在退还时复制骰子。
+            string locBefore = GetDicePileLocation(ad);
+            if (string.Equals(locBefore, "none", StringComparison.Ordinal) || string.Equals(locBefore, "missing", StringComparison.Ordinal))
+            {
+                error = "stale_hand_dice";
+                MelonLogger.Warning($"[SafeGameApi] TakeHandDiceForGift rejected ghost hand ptr={ad.Pointer.ToInt64():X} loc={locBefore}");
+                return false;
+            }
+
             int energyCost = SafeGetEnergyCost(ad);
             if (dm.currentEnergy < energyCost) { error = "insufficient_energy"; return false; }
 
@@ -1760,17 +1805,25 @@ public static class SafeGameApi
                     go.Unselect();
             }
             catch { }
-            string locBefore = GetDicePileLocation(ad);
+            string locAfter;
             int handBefore = dm.diceInHand != null ? dm.diceInHand.DiceAmount : -1;
-            dm.DestroyDiceInHand(go);
-            string locAfter = GetDicePileLocation(ad);
+            try
+            {
+                dm.DestroyDiceInHand(go);
+            }
+            catch (Exception ex)
+            {
+                if (energyCost > 0) { try { dm.AddEnergy(energyCost); } catch { } }
+                error = $"destroy_hand_dice_exception:{ex.Message}";
+                MelonLogger.Warning($"[SafeGameApi] TakeHandDiceForGift DestroyDiceInHand failed ptr={ad.Pointer.ToInt64():X}: {ex.Message}");
+                return false;
+            }
+            locAfter = GetDicePileLocation(ad);
             int handAfter = dm.diceInHand != null ? dm.diceInHand.DiceAmount : -1;
             if (handBefore >= 0 && handAfter != handBefore - 1)
             {
-                // 手牌托盘里残留已移除赠骰的幽灵 GameObjectDice：DestroyDiceInHand 不会扣手牌，
-                // 若继续赠出，退还时 AddDiceToHand 会凭空多出一张牌，必须就地清除并退还能量。
+                // 兜底：若原生未扣减手牌，不能发送，否则退还时 AddDiceToHand 会复制一张。
                 PurgeGiftedDiceFromAllPiles(ad);
-                try { if (go.gameObject != null) UnityEngine.Object.Destroy(go.gameObject); } catch { }
                 if (energyCost > 0) { try { dm.AddEnergy(energyCost); } catch { } }
                 error = "stale_hand_dice";
                 MelonLogger.Warning($"[SafeGameApi] TakeHandDiceForGift stale hand ghost ptr={ad.Pointer.ToInt64():X} loc={locBefore}->{locAfter} hand={handBefore}->{handAfter}");
@@ -1949,50 +2002,6 @@ public static class SafeGameApi
             MelonLogger.Warning($"[SafeGameApi] PlaceGiftedDiceOnBoard failed: {ex.Message}");
             return false;
         }
-    }
-
-    /// <summary>
-    /// 销毁受赠骰在本地残留的 GameObjectDice 视觉实体（含手牌托盘幽灵），
-    /// 避免已移除的赠骰仍能被当成手牌再次赠出或显示在棋盘上。
-    /// </summary>
-    public static int DestroyGiftVisualGhosts(GameObjectDice? primaryGo, ActiveDice? primaryDice, ActiveDice? alternateDice = null)
-    {
-        var targetPointers = new HashSet<IntPtr>();
-        if (primaryDice != null && primaryDice.Pointer != IntPtr.Zero) targetPointers.Add(primaryDice.Pointer);
-        if (alternateDice != null && alternateDice.Pointer != IntPtr.Zero) targetPointers.Add(alternateDice.Pointer);
-        IntPtr primaryGoPtr = primaryGo != null ? primaryGo.Pointer : IntPtr.Zero;
-        int destroyed = 0;
-        try
-        {
-            GameObjectDice[] all = UnityEngine.Object.FindObjectsOfType<GameObjectDice>(true);
-            if (all == null) return 0;
-            foreach (GameObjectDice go in all)
-            {
-                if (go == null || go.Pointer == IntPtr.Zero) continue;
-                bool match = primaryGoPtr != IntPtr.Zero && go.Pointer == primaryGoPtr;
-                if (!match && targetPointers.Count > 0)
-                {
-                    ActiveDice? active = TryGetActiveDice(go);
-                    if (active != null && active.Pointer != IntPtr.Zero && targetPointers.Contains(active.Pointer))
-                        match = true;
-                }
-                if (!match) continue;
-                try
-                {
-                    if (go.gameObject != null)
-                    {
-                        UnityEngine.Object.Destroy(go.gameObject);
-                        destroyed++;
-                    }
-                }
-                catch { }
-            }
-        }
-        catch (Exception ex)
-        {
-            MelonLogger.Warning($"[SafeGameApi] DestroyGiftVisualGhosts failed: {ex.Message}");
-        }
-        return destroyed;
     }
 
     public static bool DestroyGiftedDiceFromBoard(BattleSystem? bs, BoardSlot? slot, GameObjectDice? goDice)
@@ -3131,7 +3140,9 @@ public static class SafeGameApi
                 for (int i = 0; i < arr.Length; i++)
                 {
                     GameObjectDice go = arr[i];
-                    if (go != null) result.Add(go);
+                    if (go == null) continue;
+                    if (IsGhostHandDice(go)) continue;
+                    result.Add(go);
                 }
                 if (result.Count > 0) return result;
             }
@@ -3149,7 +3160,9 @@ public static class SafeGameApi
                 if (go == null) continue;
                 bool isOnHand = false;
                 try { isOnHand = go.IsOnHand; } catch { }
-                if (isOnHand) result.Add(go);
+                if (!isOnHand) continue;
+                if (IsGhostHandDice(go)) continue;
+                result.Add(go);
             }
         }
         catch (Exception ex)
@@ -3157,6 +3170,18 @@ public static class SafeGameApi
             MelonLogger.Warning($"[SafeGameApi] FindObjectsOfType<GameObjectDice> failed: {ex.Message}");
         }
         return result;
+    }
+
+    private static bool IsGhostHandDice(GameObjectDice go)
+    {
+        try
+        {
+            ActiveDice? ad = GetActiveDiceFromGo(go);
+            if (ad == null) return true;
+            string loc = GetDicePileLocation(ad);
+            return string.Equals(loc, "none", StringComparison.Ordinal) || string.Equals(loc, "missing", StringComparison.Ordinal);
+        }
+        catch { return false; }
     }
 
     private static ActiveDice? GetActiveDiceFromGo(GameObjectDice? go)

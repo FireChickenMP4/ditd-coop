@@ -229,12 +229,14 @@ public sealed class CoopRunAdapter : System.IDisposable
 
             Player.CharacterName resolvedCharacter = character;
             Difficulty.Level resolvedDifficulty = difficulty;
+            // 与原版标题屏新开局一致，带上当前角色所选的初始遗物。
+            List<RelicData.Title> initialRelics = SafeGameApi.ReadSelectedInitialRelics(resolvedCharacter);
             EnqueueSceneAction(() =>
             {
-                if (!SafeGameApi.StartRunProgrammatically(resolvedCharacter, resolvedDifficulty, skipTransition: true))
+                if (!SafeGameApi.StartRunProgrammatically(resolvedCharacter, resolvedDifficulty, skipTransition: true, initialRelics))
                     MelonLogger.Warning($"[CoopRunAdapter] StartRunProgrammatically failed char={resolvedCharacter}");
                 else
-                    MelonLogger.Msg($"[CoopRunAdapter] started run char={resolvedCharacter} diff={resolvedDifficulty}");
+                    MelonLogger.Msg($"[CoopRunAdapter] started run char={resolvedCharacter} diff={resolvedDifficulty} relics={initialRelics.Count}");
             });
         }
         catch (Exception ex)
