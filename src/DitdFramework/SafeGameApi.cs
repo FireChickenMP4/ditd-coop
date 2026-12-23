@@ -1765,6 +1765,17 @@ public static class SafeGameApi
             dm.DestroyDiceInHand(go);
             string locAfter = GetDicePileLocation(ad);
             int handAfter = dm.diceInHand != null ? dm.diceInHand.DiceAmount : -1;
+            if (handBefore >= 0 && handAfter != handBefore - 1)
+            {
+                // 手牌托盘里残留已移除赠骰的幽灵 GameObjectDice：DestroyDiceInHand 不会扣手牌，
+                // 若继续赠出，退还时 AddDiceToHand 会凭空多出一张牌，必须就地清除并退还能量。
+                PurgeGiftedDiceFromAllPiles(ad);
+                try { if (go.gameObject != null) UnityEngine.Object.Destroy(go.gameObject); } catch { }
+                if (energyCost > 0) { try { dm.AddEnergy(energyCost); } catch { } }
+                error = "stale_hand_dice";
+                MelonLogger.Warning($"[SafeGameApi] TakeHandDiceForGift stale hand ghost ptr={ad.Pointer.ToInt64():X} loc={locBefore}->{locAfter} hand={handBefore}->{handAfter}");
+                return false;
+            }
             MelonLogger.Msg($"[SafeGameApi] TakeHandDiceForGift ptr={ad.Pointer.ToInt64():X} loc={locBefore}->{locAfter} hand={handBefore}->{handAfter}");
             // DestroyDiceInHand 会把实体暂存到放逐堆；赠骰在途期间应从赠出方牌堆彻底移出，避免归还时重复
             PurgeGiftedDiceFromAllPiles(ad);
@@ -1791,6 +1802,11 @@ public static class SafeGameApi
             if (energyCost > 0) dm.AddEnergy(energyCost);
             string locBefore = GetDicePileLocation(dice);
             int handBefore = dm.diceInHand != null ? dm.diceInHand.DiceAmount : -1;
+            if (ContainsDicePointer(dm.diceInHand, dice.Pointer))
+            {
+                MelonLogger.Msg($"[SafeGameApi] RefundGiftedDiceToHand skip already-in-hand ptr={dice.Pointer.ToInt64():X} hand={handBefore}");
+                return true;
+            }
             dm.AddDiceToHand(dice);
             string locAfter = GetDicePileLocation(dice);
             int handAfter = dm.diceInHand != null ? dm.diceInHand.DiceAmount : -1;
@@ -1933,6 +1949,50 @@ public static class SafeGameApi
             MelonLogger.Warning($"[SafeGameApi] PlaceGiftedDiceOnBoard failed: {ex.Message}");
             return false;
         }
+    }
+
+    /// <summary>
+    /// 销毁受赠骰在本地残留的 GameObjectDice 视觉实体（含手牌托盘幽灵），
+    /// 避免已移除的赠骰仍能被当成手牌再次赠出或显示在棋盘上。
+    /// </summary>
+    public static int DestroyGiftVisualGhosts(GameObjectDice? primaryGo, ActiveDice? primaryDice, ActiveDice? alternateDice = null)
+    {
+        var targetPointers = new HashSet<IntPtr>();
+        if (primaryDice != null && primaryDice.Pointer != IntPtr.Zero) targetPointers.Add(primaryDice.Pointer);
+        if (alternateDice != null && alternateDice.Pointer != IntPtr.Zero) targetPointers.Add(alternateDice.Pointer);
+        IntPtr primaryGoPtr = primaryGo != null ? primaryGo.Pointer : IntPtr.Zero;
+        int destroyed = 0;
+        try
+        {
+            GameObjectDice[] all = UnityEngine.Object.FindObjectsOfType<GameObjectDice>(true);
+            if (all == null) return 0;
+            foreach (GameObjectDice go in all)
+            {
+                if (go == null || go.Pointer == IntPtr.Zero) continue;
+                bool match = primaryGoPtr != IntPtr.Zero && go.Pointer == primaryGoPtr;
+                if (!match && targetPointers.Count > 0)
+                {
+                    ActiveDice? active = TryGetActiveDice(go);
+                    if (active != null && active.Pointer != IntPtr.Zero && targetPointers.Contains(active.Pointer))
+                        match = true;
+                }
+                if (!match) continue;
+                try
+                {
+                    if (go.gameObject != null)
+                    {
+                        UnityEngine.Object.Destroy(go.gameObject);
+                        destroyed++;
+                    }
+                }
+                catch { }
+            }
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[SafeGameApi] DestroyGiftVisualGhosts failed: {ex.Message}");
+        }
+        return destroyed;
     }
 
     public static bool DestroyGiftedDiceFromBoard(BattleSystem? bs, BoardSlot? slot, GameObjectDice? goDice)

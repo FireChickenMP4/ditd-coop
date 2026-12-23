@@ -142,8 +142,10 @@ public class Phase41bHudStringsTests
     {
         Assert.Equal("[棋盘]", CoopHudStrings.BoardButton(CoopHudLanguage.ZhCN));
         Assert.Equal("[Board]", CoopHudStrings.BoardButton(CoopHudLanguage.EnUS));
-        Assert.True(CoopHudStrings.TeammateBoardTitle(1, "Cinder", CoopHudLanguage.ZhCN).Contains("只读"));
-        Assert.True(CoopHudStrings.TeammateBoardTitle(1, "Cinder", CoopHudLanguage.EnUS).Contains("Read-only"));
+        Assert.True(CoopHudStrings.TeammateBoardTitle(1, "Cinder", CoopHudLanguage.ZhCN).Contains("棋盘"));
+        Assert.False(CoopHudStrings.TeammateBoardTitle(1, "Cinder", CoopHudLanguage.ZhCN).Contains("只读"));
+        Assert.True(CoopHudStrings.TeammateBoardTitle(1, "Cinder", CoopHudLanguage.EnUS).Contains("Board"));
+        Assert.False(CoopHudStrings.TeammateBoardTitle(1, "Cinder", CoopHudLanguage.EnUS).Contains("Read-only"));
         Assert.True(CoopHudStrings.TeammateBoardBackShort(CoopHudLanguage.ZhCN).Contains("[返回]"));
         Assert.Equal("[Back]", CoopHudStrings.TeammateBoardBackShort(CoopHudLanguage.EnUS));
         Assert.True(CoopHudStrings.GiftToSlotToast("Attack", 4, 2, 2, 1, CoopHudLanguage.ZhCN).Contains("(2,1)"));

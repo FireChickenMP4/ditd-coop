@@ -3850,6 +3850,7 @@ public sealed class CoopBattleAdapter : System.IDisposable
         ActiveDice? goActive = SafeGameApi.TryGetActiveDice(entry.Go);
         SafeGameApi.DestroyGiftedDiceFromBoard(null, entry.Slot, entry.Go);
         PurgeReceivedGiftCopies(entry, goActive);
+        int ghosts = SafeGameApi.DestroyGiftVisualGhosts(entry.Go, entry.Dice, goActive);
         _receivedGiftPurgedCount++;
         int battleId = entry.BattleId;
         int turn = entry.TurnNumber;
@@ -3882,9 +3883,10 @@ public sealed class CoopBattleAdapter : System.IDisposable
             MelonLogger.Msg($"[CoopBattleAdapter] RemoveReceivedGiftCore {giftId} entryPtr={(entry.Dice != null ? entry.Dice.Pointer.ToInt64() : 0):X} goPtr={(goActive != null ? goActive.Pointer.ToInt64() : 0):X}");
             SafeGameApi.DestroyGiftedDiceFromBoard(null, entry.Slot, entry.Go);
             int purged = PurgeReceivedGiftCopies(entry, goActive);
+            int ghosts = SafeGameApi.DestroyGiftVisualGhosts(entry.Go, entry.Dice, goActive);
             if (_receivedGiftCompressedHistory.Count > 0)
                 purged += SafeGameApi.PurgeForeignGiftCopiesFromMainPiles(_receivedGiftCompressedHistory, _preGiftLocalPointers);
-            MelonLogger.Msg($"[CoopBattleAdapter] RemoveReceivedGiftCore {giftId} purged={purged} piles={SafeGameApi.ReadDicePileCounts()["draw"]}/{SafeGameApi.ReadDicePileCounts()["hand"]}/{SafeGameApi.ReadDicePileCounts()["discard"]}/{SafeGameApi.ReadDicePileCounts()["board"]}/{SafeGameApi.ReadDicePileCounts()["exile"]}");
+            MelonLogger.Msg($"[CoopBattleAdapter] RemoveReceivedGiftCore {giftId} purged={purged} ghosts={ghosts} piles={SafeGameApi.ReadDicePileCounts()["draw"]}/{SafeGameApi.ReadDicePileCounts()["hand"]}/{SafeGameApi.ReadDicePileCounts()["discard"]}/{SafeGameApi.ReadDicePileCounts()["board"]}/{SafeGameApi.ReadDicePileCounts()["exile"]}");
             _receivedGiftPurgedCount++;
             if (string.Equals(reason, "returned_out_of_board", StringComparison.OrdinalIgnoreCase))
                 _giftReturnedOutOfBoardCount++;

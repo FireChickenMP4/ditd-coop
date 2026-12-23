@@ -51,6 +51,11 @@ public sealed class CoopTeammateBoardViewer : System.IDisposable
     private readonly List<GameObject> _handDiceWidgets = new();
     private readonly List<SlotHit> _slotHits = new();
     private readonly List<Graphic> _hiddenLocalGraphics = new();
+    // 查看器覆盖层会盖住游戏自带鼠标光标（CursorVisual 在独立/同级 Canvas），临时把光标提到查看器上方。
+    private Canvas? _cursorOverrideCanvas;
+    private bool _cursorCanvasCreated;
+    private bool _cursorOverrideSortingOriginal;
+    private int _cursorSortingOrderOriginal;
 
     private bool _built;
     private bool _disposed;
@@ -132,6 +137,7 @@ public sealed class CoopTeammateBoardViewer : System.IDisposable
         _open = false;
         ResetViewerStats();
         try { if (_root != null) _root.gameObject.SetActive(false); } catch { }
+        RestoreGameCursorSorting();
         RestoreLocalBoardVisuals();
         CoopDiagnosticsProbe.Record("ui", "teammate_board_toggle", new { open = false, player_id = _playerId });
     }
@@ -451,12 +457,70 @@ public sealed class CoopTeammateBoardViewer : System.IDisposable
         }
     }
 
+    private void EnsureGameCursorAboveViewer()
+    {
+        if (_canvas == null) return;
+        try
+        {
+            if (_cursorOverrideCanvas != null && _cursorOverrideCanvas.Pointer != IntPtr.Zero)
+            {
+                if (_cursorOverrideCanvas.sortingOrder <= _canvas.sortingOrder)
+                    _cursorOverrideCanvas.sortingOrder = _canvas.sortingOrder + 10;
+                return;
+            }
+            CursorVisual? cursor = UnityEngine.Object.FindObjectOfType<CursorVisual>();
+            if (cursor == null || cursor.Pointer == IntPtr.Zero) return;
+            Canvas? existing = cursor.GetComponent<Canvas>();
+            if (existing != null && existing.Pointer != IntPtr.Zero)
+            {
+                _cursorOverrideCanvas = existing;
+                _cursorCanvasCreated = false;
+                _cursorOverrideSortingOriginal = existing.overrideSorting;
+                _cursorSortingOrderOriginal = existing.sortingOrder;
+                existing.overrideSorting = true;
+                existing.sortingOrder = _canvas.sortingOrder + 10;
+            }
+            else
+            {
+                Canvas created = cursor.gameObject.AddComponent<Canvas>();
+                created.overrideSorting = true;
+                created.sortingOrder = _canvas.sortingOrder + 10;
+                _cursorOverrideCanvas = created;
+                _cursorCanvasCreated = true;
+            }
+        }
+        catch { }
+    }
+
+    private void RestoreGameCursorSorting()
+    {
+        try
+        {
+            if (_cursorOverrideCanvas != null && _cursorOverrideCanvas.Pointer != IntPtr.Zero)
+            {
+                if (_cursorCanvasCreated)
+                {
+                    UnityEngine.Object.Destroy(_cursorOverrideCanvas);
+                }
+                else
+                {
+                    _cursorOverrideCanvas.overrideSorting = _cursorOverrideSortingOriginal;
+                    _cursorOverrideCanvas.sortingOrder = _cursorSortingOrderOriginal;
+                }
+            }
+        }
+        catch { }
+        _cursorOverrideCanvas = null;
+        _cursorCanvasCreated = false;
+    }
+
     private void RefreshChrome(CoopSession session, TeammateStatusMessage? status, string charName, CoopHudLanguage lang)
     {
         if (_root == null) return;
         if (!_root.gameObject.activeSelf) _root.gameObject.SetActive(true);
         if (_headerGo != null && !_headerGo.activeSelf) _headerGo.SetActive(true);
         if (_handArea != null && !_handArea.gameObject.activeSelf) _handArea.gameObject.SetActive(true);
+        EnsureGameCursorAboveViewer();
 
         float scale = _canvas != null && _canvas.scaleFactor > 0f ? _canvas.scaleFactor : 1f;
         float rootW = FallbackRootWidth;
@@ -2192,6 +2256,7 @@ public sealed class CoopTeammateBoardViewer : System.IDisposable
     private void DisposeUi()
     {
         RestoreLocalBoardVisuals();
+        RestoreGameCursorSorting();
         foreach (GameObject go in _slotWidgets) { try { if (go != null) UnityEngine.Object.Destroy(go); } catch { } }
         _slotWidgets.Clear();
         foreach (GameObject go in _handDiceWidgets) { try { if (go != null) UnityEngine.Object.Destroy(go); } catch { } }

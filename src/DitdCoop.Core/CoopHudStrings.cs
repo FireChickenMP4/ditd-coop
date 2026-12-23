@@ -107,9 +107,10 @@ public static class CoopHudStrings
     public static string TeammateBoardTitle(int playerId, string? characterName, CoopHudLanguage language)
     {
         string who = string.IsNullOrWhiteSpace(characterName) ? "Cinder" : characterName!;
+        // 选骰阶段可直接拖骰赠送到队友棋盘，标题不再标注「只读」以免误导。
         return language == CoopHudLanguage.ZhCN
-            ? $"查看 P{playerId} · {who} 的棋盘 (只读)"
-            : $"Viewing P{playerId} · {who}'s Board (Read-only)";
+            ? $"查看 P{playerId} · {who} 的棋盘"
+            : $"Viewing P{playerId} · {who}'s Board";
     }
     public static string TeammateBoardBackShort(CoopHudLanguage language)
         => language == CoopHudLanguage.ZhCN ? "[返回]" : "[Back]";
