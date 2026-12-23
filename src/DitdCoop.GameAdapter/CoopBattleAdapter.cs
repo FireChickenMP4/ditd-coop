@@ -3841,16 +3841,45 @@ public sealed class CoopBattleAdapter : System.IDisposable
         return removed;
     }
 
+    private static int CaptureLocalEnergyForGiftCleanup()
+    {
+        try { return SafeGameApi.GetPlayerEnergy(SafeGameApi.FindBattleSystem()); }
+        catch { return -1; }
+    }
+
+    // 移除受赠骰时原版可能顺带退还能量，接收方不应因此白赚能量；若钩子未拦住则恢复移除前数值。
+    private static void ClampGiftCleanupEnergyRefund(int energyBefore, string context)
+    {
+        if (energyBefore < 0) return;
+        try
+        {
+            int now = SafeGameApi.GetPlayerEnergy(SafeGameApi.FindBattleSystem());
+            if (now <= energyBefore) return;
+            DiceManager? dm = DiceManager.Instance;
+            if (dm == null) return;
+            int refund = now - energyBefore;
+            dm.RemoveEnergy(ref refund);
+            MelonLogger.Msg($"[CoopBattleAdapter] clamped gift energy refund context={context} refund={now - energyBefore} energy={energyBefore}->{SafeGameApi.GetPlayerEnergy(SafeGameApi.FindBattleSystem())}");
+        }
+        catch (Exception ex)
+        {
+            MelonLogger.Warning($"[CoopBattleAdapter] clamp gift energy refund failed: {ex.Message}");
+        }
+    }
+
     private void EvictReceivedGiftBeforePlacement(string giftId, string reason)
     {
         if (!_receivedGiftedDice.TryGetValue(giftId, out ReceivedGiftEntry? entry) || entry == null) return;
-        // 必须在原版落子前同步清空该槽，网络 Reject 延后到帧边界发送
-        _receivedGiftedDice.Remove(giftId);
-        RemoveReverseGiftMaps(entry, giftId);
+        // 必须在原版落子前同步清空该槽，网络 Reject 延后到帧边界发送；
+        // 先保留映射再移除棋盘，确保原版退能钩子仍能识别该受赠骰。
+        int energyBefore = CaptureLocalEnergyForGiftCleanup();
         ActiveDice? goActive = SafeGameApi.TryGetActiveDice(entry.Go);
         SafeGameApi.DestroyGiftedDiceFromBoard(null, entry.Slot, entry.Go);
         PurgeReceivedGiftCopies(entry, goActive);
         int ghosts = SafeGameApi.DestroyGiftVisualGhosts(entry.Go, entry.Dice, goActive);
+        _receivedGiftedDice.Remove(giftId);
+        RemoveReverseGiftMaps(entry, giftId);
+        ClampGiftCleanupEnergyRefund(energyBefore, "evict:" + giftId);
         _receivedGiftPurgedCount++;
         int battleId = entry.BattleId;
         int turn = entry.TurnNumber;
@@ -3877,13 +3906,16 @@ public sealed class CoopBattleAdapter : System.IDisposable
         try
         {
             if (!_receivedGiftedDice.TryGetValue(giftId, out ReceivedGiftEntry? entry) || entry == null) return;
-            _receivedGiftedDice.Remove(giftId);
-            RemoveReverseGiftMaps(entry, giftId);
+            int energyBefore = CaptureLocalEnergyForGiftCleanup();
             ActiveDice? goActive = SafeGameApi.TryGetActiveDice(entry.Go);
             MelonLogger.Msg($"[CoopBattleAdapter] RemoveReceivedGiftCore {giftId} entryPtr={(entry.Dice != null ? entry.Dice.Pointer.ToInt64() : 0):X} goPtr={(goActive != null ? goActive.Pointer.ToInt64() : 0):X}");
+            // 保留映射直到移除棋盘完成，让退能钩子能识别并阻断受赠骰退款；之后清映射并兑底夹紧。
             SafeGameApi.DestroyGiftedDiceFromBoard(null, entry.Slot, entry.Go);
             int purged = PurgeReceivedGiftCopies(entry, goActive);
             int ghosts = SafeGameApi.DestroyGiftVisualGhosts(entry.Go, entry.Dice, goActive);
+            _receivedGiftedDice.Remove(giftId);
+            RemoveReverseGiftMaps(entry, giftId);
+            ClampGiftCleanupEnergyRefund(energyBefore, "remove:" + giftId);
             if (_receivedGiftCompressedHistory.Count > 0)
                 purged += SafeGameApi.PurgeForeignGiftCopiesFromMainPiles(_receivedGiftCompressedHistory, _preGiftLocalPointers);
             MelonLogger.Msg($"[CoopBattleAdapter] RemoveReceivedGiftCore {giftId} purged={purged} ghosts={ghosts} piles={SafeGameApi.ReadDicePileCounts()["draw"]}/{SafeGameApi.ReadDicePileCounts()["hand"]}/{SafeGameApi.ReadDicePileCounts()["discard"]}/{SafeGameApi.ReadDicePileCounts()["board"]}/{SafeGameApi.ReadDicePileCounts()["exile"]}");
