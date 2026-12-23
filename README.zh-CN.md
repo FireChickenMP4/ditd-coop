@@ -1,10 +1,10 @@
-# DITD Co-op v0.5.2 + DitdFramework v0.2.0
+# DITD Co-op v0.5.3 + DitdFramework v0.2.0
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
 面向正版《Die in the Dungeon》(Windows x64 IL2CPP `120.0f2`) 的非官方、MIT 开源项目，单仓同时交付两部分成果：
 
-1. **开箱即用的双人在线联机 Mod（DITD Co-op v0.5.2）**
+1. **开箱即用的双人在线联机 Mod（DITD Co-op v0.5.3）**
    - Steam P2P 好友大厅邀请 + LAN TCP 回退（ZeroTier/Tailscale 可用）
    - 双端原生棋盘与手牌，Host 权威敌人账本、可调受击顺序、倒地观战/战后复活与 1:1 匀血
    - 原生 Canvas/TMP 联机 HUD、队友全身动画替身与原生头顶红心/蓝盾、只读队友棋盘查看器
@@ -57,7 +57,7 @@
 
 ### 手动安装
 
-1. 下载 Release 中的 `ditd-coop-v0.5.2.zip` 并解压合并到游戏目录：
+1. 下载 Release 中的 `ditd-coop-v0.5.3.zip` 并解压合并到游戏目录：
    - `Mods/DitdFramework.dll`、`Mods/DitdCoop.GameAdapter.dll`
    - `UserLibs/DitdCoop.Protocol.dll`、`DitdCoop.Core.dll`、`DitdCoop.Transport.Lan.dll`、`DitdCoop.Transport.Steam.dll`
    - `scripts/ditd-switch-mode.sh` / `ditd-switch-mode.ps1`（Linux/Steam Deck 与 Windows 一键切换脚本）
@@ -85,7 +85,7 @@ bash scripts/check-clean-room.sh
 
 完成 Release 构建后运行 `bash scripts/package-release.sh`：在 `.local/dist/` 生成两个 Clean-Room 压缩包并强制校验文件白名单：
 
-- `ditd-coop-v0.5.2.zip`（12 文件：框架 DLL + 联机组件 + 切换脚本 + 中英文文档 + LICENSE）
+- `ditd-coop-v0.5.3.zip`（12 文件：框架 DLL + 联机组件 + 切换脚本 + 中英文文档 + LICENSE）
 - `ditd-framework-v0.2.0.zip`（4 文件：`LICENSE`、中英文 `FRAMEWORK_GUIDE`、`Mods/DitdFramework.dll`）
 
 `bash scripts/check-clean-room.sh` 在本地与 GitHub Actions 共用，检查所有 git tracked 文件：禁止跟踪 `.dll/.exe/.bytes/.pdb/.local`、核心层零 Unity/IL2CPP/MelonLoader/Steamworks 引用、`DitdFramework` 零 `DitdCoop` 反向引用、零个人路径/密钥/内网地址。

@@ -40,6 +40,8 @@ public sealed class CoopRuntimeController
     private CoopRejoinCoordinator? _rejoinCoordinator;
     private ulong _pendingSteamJoinLobby;
     private string _rejoinCredentialTarget = string.Empty;
+    private string _lanJoinHost = string.Empty;
+    private int _lanJoinPort;
     private string _lastPersistedRejoinTarget = string.Empty;
     private string _lastPersistedRejoinToken = string.Empty;
     private int _lastPersistedRejoinPlayerId;
@@ -337,13 +339,30 @@ public sealed class CoopRuntimeController
         if (port < 1 || port > 65535)
             return ErrorJson("client port must be between 1 and 65535");
 
+        string targetHost = host.Trim();
+        // 重复点击 Join 到同一目标时幂等返回当前会话，避免重复断开重建导致丢大厅/状态。
+        if (_session != null && _role == "client" && _transportMode == "lan"
+            && _session.State != CoopSessionState.Disconnected
+            && string.Equals(_lanJoinHost, targetHost, StringComparison.OrdinalIgnoreCase)
+            && _lanJoinPort == port)
+        {
+            return Json(new Dictionary<string, object?>
+            {
+                ["ok"] = true,
+                ["role"] = "client",
+                ["host"] = targetHost,
+                ["port"] = port,
+                ["state"] = _session.State.ToString(),
+                ["idempotent"] = true,
+            });
+        }
+
         StopActiveSession(waitForStop: true);
         ProfileAndComplianceService.EnableProfileIsolation(
             "COOP",
             forceAllUnlocked: _forceAllUnlockedDebug,
             allowAchievements: _allowCoopAchievements);
 
-        string targetHost = host.Trim();
         string credentialTarget = $"lan:{targetHost.ToLowerInvariant()}:{port}";
         RejoinCredentialFile? credential = LoadRejoinCredential(credentialTarget);
         LanTcpTransport transport = LanTcpTransport.CreateClient(targetHost, port);
@@ -365,6 +384,8 @@ public sealed class CoopRuntimeController
         _role = "client";
         _transportMode = "lan";
         _boundPort = 0;
+        _lanJoinHost = targetHost;
+        _lanJoinPort = port;
         _rejoinCredentialTarget = credentialTarget;
         _lastError = null;
         _lastStatusPushMs = 0;
@@ -776,6 +797,24 @@ public sealed class CoopRuntimeController
 
     public bool ToggleOrSetReady(bool? requested)
     {
+        CoopSession? session = _session;
+        // 大厅阶段的 Ready 是开局准备状态，与战斗内回合屏障分离。
+        if (session != null && session.State == CoopSessionState.Lobby)
+        {
+            bool current = false;
+            int localId = session.LocalPlayerId.Value;
+            if (session.LobbyState?.Players != null)
+            {
+                foreach (LobbyPlayerInfo p in session.LobbyState.Players)
+                {
+                    if (p.PlayerId == localId) { current = p.Ready; break; }
+                }
+            }
+            bool targetLobbyReady = requested ?? !current;
+            session.UpdateLocalLobbyProfile(null, targetLobbyReady, null);
+            return targetLobbyReady;
+        }
+
         CoopBattleAdapter? adapter = _battleAdapter;
         if (adapter == null)
             throw new InvalidOperationException("no active battle adapter");

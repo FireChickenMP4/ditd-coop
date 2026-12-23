@@ -14,7 +14,7 @@ public class Phase41bProtocolTests
     public void Version_Is040ProtocolAnd042Coop()
     {
         Assert.Equal("0.4.0", ProtocolVersions.ProtocolVersion);
-        Assert.Equal("0.5.2", ProtocolVersions.CoopVersion);
+        Assert.Equal("0.5.3", ProtocolVersions.CoopVersion);
     }
 
     [Fact]

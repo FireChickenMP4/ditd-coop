@@ -1,10 +1,10 @@
-# DITD Co-op v0.5.2 + DitdFramework v0.2.0
+# DITD Co-op v0.5.3 + DitdFramework v0.2.0
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
 An unofficial, MIT-licensed project for **Die in the Dungeon** (Windows x64 IL2CPP `120.0f2`). This single repository delivers two things:
 
-1. **A ready-to-play 2-player online co-op mod (DITD Co-op v0.5.2)**
+1. **A ready-to-play 2-player online co-op mod (DITD Co-op v0.5.3)**
    - Steam P2P friend lobby invites with LAN TCP fallback (also works over ZeroTier/Tailscale)
    - Split native boards and hands, host-authoritative enemy ledger, adjustable attack order, downed spectating, post-battle revive and 1:1 voluntary health sharing
    - Native Canvas/TMP co-op HUD, animated full-body teammate avatars with cloned native hearts/shields, read-only teammate board viewer
@@ -59,7 +59,7 @@ Prerequisites: a legitimate copy of **Die in the Dungeon** `120.0f2` (Windows x6
 
 ### Manual Install
 
-1. Download `ditd-coop-v0.5.2.zip` from the Release and extract/merge it into the game directory:
+1. Download `ditd-coop-v0.5.3.zip` from the Release and extract/merge it into the game directory:
    - `Mods/DitdFramework.dll`, `Mods/DitdCoop.GameAdapter.dll`
    - `UserLibs/DitdCoop.Protocol.dll`, `DitdCoop.Core.dll`, `DitdCoop.Transport.Lan.dll`, `DitdCoop.Transport.Steam.dll`
    - `scripts/ditd-switch-mode.sh` / `ditd-switch-mode.ps1` (lossless vanilla/co-op switcher for Linux/Steam Deck and Windows)
@@ -87,7 +87,7 @@ Local game copy, Proton prefixes, tools, decompilation references and logs all l
 
 After a Release build, run `bash scripts/package-release.sh`. It generates two Clean-Room archives in `.local/dist/` and strictly validates the file whitelist:
 
-- `ditd-coop-v0.5.2.zip` (12 files: engine DLL + co-op components + switch scripts + English/Chinese guides + LICENSE)
+- `ditd-coop-v0.5.3.zip` (12 files: engine DLL + co-op components + switch scripts + English/Chinese guides + LICENSE)
 - `ditd-framework-v0.2.0.zip` (4 files: `LICENSE`, English/Chinese framework guides, `Mods/DitdFramework.dll`)
 
 `bash scripts/check-clean-room.sh` is shared by local runs and GitHub Actions. It scans tracked files and untracked non-ignored files: no tracked `.dll/.exe/.bytes/.pdb/.local`; core layers have zero Unity/IL2CPP/MelonLoader/Steamworks references; `DitdFramework` has zero `DitdCoop` reverse references; no personal paths, private keys or internal IP addresses.

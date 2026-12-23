@@ -3,7 +3,7 @@ using DitdCoop.Protocol;
 using MelonLoader;
 using UnityEngine;
 
-[assembly: MelonInfo(typeof(DitdCoop.GameAdapter.DitdCoopMod), "DITD Co-op", "0.5.2", "DITD Mod Contributors")]
+[assembly: MelonInfo(typeof(DitdCoop.GameAdapter.DitdCoopMod), "DITD Co-op", "0.5.3", "DITD Mod Contributors")]
 [assembly: MelonGame("ATICO", "Die in the Dungeon")]
 
 namespace DitdCoop.GameAdapter;

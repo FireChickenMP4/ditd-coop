@@ -35,7 +35,7 @@ public class Phase3ProtocolTests
     public void ProtocolVersions_Are040()
     {
         Assert.Equal("0.4.0", ProtocolVersions.ProtocolVersion);
-        Assert.Equal("0.5.2", ProtocolVersions.CoopVersion);
+        Assert.Equal("0.5.3", ProtocolVersions.CoopVersion);
         Assert.Equal("120.0f2", ProtocolVersions.TargetGameVersion);
     }
 

@@ -11,7 +11,7 @@ GAME_EXE="Die in the Dungeon.exe"
 MELON_URL="https://github.com/LavaGang/MelonLoader/releases/download/v0.7.4/MelonLoader.x64.zip"
 DOTNET_URL="https://builds.dotnet.microsoft.com/dotnet/WindowsDesktop/6.0.36/windowsdesktop-runtime-6.0.36-win-x64.exe"
 COOP_LATEST_API="https://api.github.com/repos/FireChickenMP4/ditd-coop/releases/latest"
-COOP_FALLBACK_URL="https://github.com/FireChickenMP4/ditd-coop/releases/download/v0.5.2/ditd-coop-v0.5.2.zip"
+COOP_FALLBACK_URL="https://github.com/FireChickenMP4/ditd-coop/releases/download/v0.5.3/ditd-coop-v0.5.3.zip"
 
 GAME_DIR=""
 ASSUME_YES=0

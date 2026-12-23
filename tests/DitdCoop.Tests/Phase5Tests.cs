@@ -14,7 +14,7 @@ public class Phase5VersionTests
     {
         Assert.Equal("0.4.0", ProtocolVersions.ProtocolVersion);
         Assert.Equal("0.2.0", ProtocolVersions.FrameworkVersion);
-        Assert.Equal("0.5.2", ProtocolVersions.CoopVersion);
+        Assert.Equal("0.5.3", ProtocolVersions.CoopVersion);
         Assert.Equal("120.0f2", ProtocolVersions.TargetGameVersion);
     }
 }
