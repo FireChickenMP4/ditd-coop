@@ -1,16 +1,16 @@
-# Die in the Dungeon 2-Player Co-op Guide (v0.5.0)
+# Die in the Dungeon 2-Player Co-op Guide (v0.5.1)
 
 [English](COOP_GUIDE.md) | [简体中文](COOP_GUIDE.zh-CN.md)
 
 [English](COOP_GUIDE.md) | [简体中文](COOP_GUIDE.zh-CN.md)
 
-This is an unofficial, non-commercial MIT-licensed mod for a legitimate copy of **Die in the Dungeon**. v0.5.0 keeps protocol `0.4.0` (framework `DitdFramework` `0.2.0`). Both players must run v0.5.0 (handshake checks `CoopVersion`). It loads at runtime through MelonLoader and ships no game files or assets.
+This is an unofficial, non-commercial MIT-licensed mod for a legitimate copy of **Die in the Dungeon**. v0.5.1 keeps protocol `0.4.0` (framework `DitdFramework` `0.2.0`). Both players must run v0.5.1 (handshake checks `CoopVersion`). It loads at runtime through MelonLoader and ships no game files or assets.
 
 ## 1. Installation
 
 1. Install the legitimate **Die in the Dungeon** via Steam (Windows x64, game version `120.0f2`).
 2. Install MelonLoader `v0.7.4` (x64) into the game directory; ensure `winhttp.dll` and `MelonLoader/` exist and .NET 6 Desktop Runtime is installed.
-3. Extract `ditd-coop-v0.5.0.zip` into the game directory and merge/overwrite:
+3. Extract `ditd-coop-v0.5.1.zip` into the game directory and merge/overwrite:
    - `Mods/DitdFramework.dll`
    - `Mods/DitdCoop.GameAdapter.dll`
    - `UserLibs/DitdCoop.Protocol.dll`

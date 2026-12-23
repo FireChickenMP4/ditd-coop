@@ -15,7 +15,7 @@ public class Phase4ProtocolTests
     public void VersionConstants_KeepProtocol040AndBumpCoop041()
     {
         Assert.Equal("0.4.0", ProtocolVersions.ProtocolVersion);
-        Assert.Equal("0.5.0", ProtocolVersions.CoopVersion);
+        Assert.Equal("0.5.1", ProtocolVersions.CoopVersion);
         Assert.Equal("0.2.0", ProtocolVersions.FrameworkVersion);
         Assert.Equal("120.0f2", ProtocolVersions.TargetGameVersion);
     }
