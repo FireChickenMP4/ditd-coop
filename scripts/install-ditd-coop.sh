@@ -198,17 +198,20 @@ download_file() {
     local url="$1"
     local dest="$2"
     local label="$3"
+    local part="${dest}.part"
+    rm -f "$part"
     log_info "正在下载 $label ..."
     echo "       $url"
     if command -v curl >/dev/null 2>&1; then
-        curl -fL --retry 2 --connect-timeout 15 -o "$dest" "$url"
+        curl -fL --retry 2 --connect-timeout 15 -o "$part" "$url"
     elif command -v wget >/dev/null 2>&1; then
-        wget -O "$dest" "$url"
+        wget -O "$part" "$url"
     else
         log_err "系统缺少 curl 或 wget，无法自动下载；请把离线包放至脚本同目录。"
         return 1
     fi
-    [ -s "$dest" ] || { log_err "下载结果为空: $url"; return 1; }
+    [ -s "$part" ] || { rm -f "$part"; log_err "下载结果为空: $url"; return 1; }
+    mv -f "$part" "$dest"
 }
 
 extract_zip_overwrite() {
@@ -270,6 +273,33 @@ except Exception:
     echo "$COOP_FALLBACK_URL"
 }
 
+find_local_artifact() {
+    local pattern="$1"
+    local min_bytes="${2:-1}"
+    local exclude_substr="${3:-}"
+    local d f base best="" best_mtime=0 mtime size
+    for d in "$SCRIPT_DIR" "$GAME_DIR" "$PWD" "$CACHE_DIR"; do
+        [ -d "$d" ] || continue
+        for f in "$d"/$pattern; do
+            [ -f "$f" ] || continue
+            base="$(basename "$f")"
+            if [ -n "$exclude_substr" ] && [[ "${base,,}" == *"${exclude_substr,,}"* ]]; then
+                continue
+            fi
+            size="$(stat -L -c '%s' "$f" 2>/dev/null || echo 0)"
+            [ "$size" -ge "$min_bytes" ] || continue
+            mtime="$(stat -L -c '%Y' "$f" 2>/dev/null || echo 0)"
+            if [ -z "$best" ] || [ "$mtime" -gt "$best_mtime" ]; then
+                best="$f"
+                best_mtime="$mtime"
+            fi
+        done
+    done
+    if [ -n "$best" ]; then
+        echo "$best"
+    fi
+}
+
 has_dotnet6_in_prefix() {
     local compat="$1"
     local base="$compat/pfx/drive_c/Program Files/dotnet/shared/Microsoft.WindowsDesktop.App"
@@ -325,8 +355,9 @@ while pgrep -f '(^|[/\\])Die in the Dungeon\.exe([[:space:]]|$)' >/dev/null 2>&1
     read -r -p "关闭游戏后按回车继续..." _ || true
 done
 
-TEMP_DIR="$(mktemp -d -t ditd-coop-install.XXXXXX)"
-trap 'rm -rf "$TEMP_DIR"' EXIT
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/ditd-coop-installer"
+mkdir -p "$CACHE_DIR"
+trap 'rm -f "$CACHE_DIR"/*.part' EXIT
 
 # 2. 安装 MelonLoader v0.7.4 (x64)
 echo ""
@@ -348,19 +379,29 @@ if [ "$FORCE_MELON" -eq 0 ] && [ -f "$GAME_DIR/winhttp.dll" ] && [ -d "$GAME_DIR
             log_ok "保留现有 MelonLoader。"
         fi
     fi
+elif [ -d "$GAME_DIR/MelonLoader" ] && [ ! -f "$GAME_DIR/winhttp.dll" ]; then
+    log_warn "检测到游戏目录已有 MelonLoader/ 文件夹，但缺少 winhttp.dll，将补装 MelonLoader。"
 fi
 
 if [ "$NEED_MELON" -eq 1 ]; then
-    if [ -f "$SCRIPT_DIR/MelonLoader.x64.zip" ]; then
-        log_info "使用同目录离线包: MelonLoader.x64.zip"
-        MELON_ZIP="$SCRIPT_DIR/MelonLoader.x64.zip"
+    if [ "$SCRIPT_DIR" != "$GAME_DIR" ] && [ -f "$SCRIPT_DIR/winhttp.dll" ] && [ -d "$SCRIPT_DIR/MelonLoader/net6" ]; then
+        log_info "使用同目录已解压的 MelonLoader 文件..."
+        cp -a "$SCRIPT_DIR/winhttp.dll" "$GAME_DIR/"
+        cp -a "$SCRIPT_DIR/MelonLoader" "$GAME_DIR/"
+        log_ok "MelonLoader 拷贝完成。"
     else
-        MELON_ZIP="$TEMP_DIR/MelonLoader.x64.zip"
-        download_file "$MELON_URL" "$MELON_ZIP" "MelonLoader v0.7.4 (约 24 MB)"
+        LOCAL_MELON="$(find_local_artifact 'MelonLoader*.zip' 1048576 'x86' || true)"
+        if [ -n "$LOCAL_MELON" ] && [ -f "$LOCAL_MELON" ]; then
+            log_info "使用本地离线包: $LOCAL_MELON"
+            MELON_ZIP="$LOCAL_MELON"
+        else
+            MELON_ZIP="$CACHE_DIR/MelonLoader.x64.zip"
+            download_file "$MELON_URL" "$MELON_ZIP" "MelonLoader v0.7.4 (约 24 MB)"
+        fi
+        log_info "正在解压 MelonLoader 到游戏目录..."
+        extract_zip_overwrite "$MELON_ZIP" "$GAME_DIR"
+        log_ok "MelonLoader v0.7.4 安装完成。"
     fi
-    log_info "正在解压 MelonLoader 到游戏目录..."
-    extract_zip_overwrite "$MELON_ZIP" "$GAME_DIR"
-    log_ok "MelonLoader v0.7.4 安装完成。"
 fi
 
 # 3. 安装 DITD Co-op Mod
@@ -391,13 +432,15 @@ elif [ "$HAS_UNPACKED" -eq 1 ]; then
     done
     log_ok "DITD Co-op 文件拷贝完成。"
 else
-    LOCAL_COOP_ZIP="$(ls -1t "$SCRIPT_DIR"/ditd-coop-*.zip 2>/dev/null | head -n 1 || true)"
+    LOCAL_COOP_ZIP="$(find_local_artifact 'ditd-coop-*.zip' 10240 || true)"
     if [ -n "$LOCAL_COOP_ZIP" ] && [ -f "$LOCAL_COOP_ZIP" ]; then
-        log_info "使用同目录离线包: $(basename "$LOCAL_COOP_ZIP")"
+        log_info "使用本地离线包: $LOCAL_COOP_ZIP"
         COOP_ZIP="$LOCAL_COOP_ZIP"
     else
         COOP_URL="$(resolve_latest_coop_url)"
-        COOP_ZIP="$TEMP_DIR/ditd-coop.zip"
+        COOP_NAME="$(basename "${COOP_URL%%\?*}")"
+        [[ "$COOP_NAME" == *.zip ]] || COOP_NAME="ditd-coop-latest.zip"
+        COOP_ZIP="$CACHE_DIR/$COOP_NAME"
         download_file "$COOP_URL" "$COOP_ZIP" "DITD Co-op 最新 Release"
     fi
     log_info "正在解压 DITD Co-op 到游戏目录..."
@@ -429,12 +472,12 @@ else
             fi
         fi
         if [ "$DO_DOTNET" -eq 1 ]; then
-            LOCAL_DOTNET="$(ls -1t "$SCRIPT_DIR"/windowsdesktop-runtime-6*.exe 2>/dev/null | head -n 1 || true)"
+            LOCAL_DOTNET="$(find_local_artifact 'windowsdesktop-runtime-6*.exe' 1048576 || true)"
             if [ -n "$LOCAL_DOTNET" ] && [ -f "$LOCAL_DOTNET" ]; then
-                log_info "使用同目录离线包: $(basename "$LOCAL_DOTNET")"
+                log_info "使用本地离线包: $LOCAL_DOTNET"
                 DOTNET_EXE="$LOCAL_DOTNET"
             else
-                DOTNET_EXE="$TEMP_DIR/windowsdesktop-runtime-6.0.36-win-x64.exe"
+                DOTNET_EXE="$CACHE_DIR/windowsdesktop-runtime-6.0.36-win-x64.exe"
                 download_file "$DOTNET_URL" "$DOTNET_EXE" ".NET 6.0.36 Desktop Runtime (约 55 MB)"
             fi
             mkdir -p "$COMPAT_DIR"

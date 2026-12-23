@@ -113,28 +113,53 @@ function Test-DefenderBlockException($ex) {
 function Download-File([string]$url, [string]$destPath, [string]$label) {
     Write-Info "正在下载 $label ..."
     Write-Host "       $url" -ForegroundColor DarkGray
-    $curl = Get-Command "curl.exe" -ErrorAction SilentlyContinue
-    if ($curl) {
-        & $curl.Source -fL --retry 2 --connect-timeout 15 -o $destPath $url
-        if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $destPath -PathType Leaf) -and ((Get-Item -LiteralPath $destPath).Length -gt 0)) {
-            return
-        }
-        Write-Warn "curl.exe 下载失败或文件被安全软件隔离 (exit=$LASTEXITCODE)，尝试回退到 PowerShell 下载..."
+    $partPath = "$destPath.part"
+    if (Test-Path -LiteralPath $partPath) {
+        Remove-Item -LiteralPath $partPath -Force -ErrorAction SilentlyContinue
     }
-    $prevProg = $ProgressPreference
-    $ProgressPreference = "SilentlyContinue"
+    $curl = Get-Command "curl.exe" -ErrorAction SilentlyContinue
+    $ok = $false
+    if ($curl) {
+        & $curl.Source -fL --retry 2 --connect-timeout 15 -o $partPath $url
+        if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $partPath -PathType Leaf) -and ((Get-Item -LiteralPath $partPath).Length -gt 0)) {
+            $ok = $true
+        } else {
+            Write-Warn "curl.exe 下载失败或文件被安全软件隔离 (exit=$LASTEXITCODE)，尝试回退到 PowerShell 下载..."
+            if (Test-Path -LiteralPath $partPath) {
+                Remove-Item -LiteralPath $partPath -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    if (-not $ok) {
+        $prevProg = $ProgressPreference
+        $ProgressPreference = "SilentlyContinue"
+        try {
+            Invoke-WebRequest -Uri $url -OutFile $partPath -UseBasicParsing -Headers @{ "User-Agent" = "DITD-Coop-Installer" }
+        } catch {
+            if (Test-Path -LiteralPath $partPath) {
+                Remove-Item -LiteralPath $partPath -Force -ErrorAction SilentlyContinue
+            }
+            if (Test-DefenderBlockException $_.Exception) {
+                throw "WINDOWS_DEFENDER_BLOCK::$label ($partPath)"
+            }
+            throw
+        } finally {
+            $ProgressPreference = $prevProg
+        }
+    }
+    if (-not (Test-Path -LiteralPath $partPath -PathType Leaf) -or ((Get-Item -LiteralPath $partPath).Length -le 0)) {
+        throw "下载失败或文件已被安全软件隔离: $label ($url)"
+    }
     try {
-        Invoke-WebRequest -Uri $url -OutFile $destPath -UseBasicParsing -Headers @{ "User-Agent" = "DITD-Coop-Installer" }
+        if (Test-Path -LiteralPath $destPath) {
+            Remove-Item -LiteralPath $destPath -Force -ErrorAction SilentlyContinue
+        }
+        Move-Item -LiteralPath $partPath -Destination $destPath -Force
     } catch {
         if (Test-DefenderBlockException $_.Exception) {
             throw "WINDOWS_DEFENDER_BLOCK::$label ($destPath)"
         }
         throw
-    } finally {
-        $ProgressPreference = $prevProg
-    }
-    if (-not (Test-Path -LiteralPath $destPath -PathType Leaf) -or ((Get-Item -LiteralPath $destPath).Length -le 0)) {
-        throw "下载失败或文件已被安全软件隔离: $label ($url)"
     }
 }
 
@@ -191,6 +216,25 @@ function Resolve-LatestCoopDownloadUrl {
         Write-Warn "查询最新版本 API 失败，回退至 v0.5.0 直链。"
     }
     return $CoopFallbackUrl
+}
+
+function Find-LocalArtifact([string[]]$searchDirs, [string]$pattern, [long]$minBytes = 1, [string]$excludePattern = "") {
+    $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $found = @()
+    foreach ($d in $searchDirs) {
+        if ([string]::IsNullOrWhiteSpace($d)) { continue }
+        if (-not (Test-Path -LiteralPath $d -PathType Container)) { continue }
+        $full = (Resolve-Path -LiteralPath $d).Path
+        if (-not $seen.Add($full)) { continue }
+        $items = Get-ChildItem -LiteralPath $full -Filter $pattern -File -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.Length -ge $minBytes -and (
+                    [string]::IsNullOrEmpty($excludePattern) -or ($_.Name -notlike $excludePattern)
+                )
+            }
+        if ($items) { $found += $items }
+    }
+    return ($found | Sort-Object LastWriteTime -Descending | Select-Object -First 1)
 }
 
 function Copy-ItemTree([string]$src, [string]$dst) {
@@ -264,8 +308,10 @@ while (Get-Process -Name "Die in the Dungeon" -ErrorAction SilentlyContinue) {
     Read-Host | Out-Null
 }
 
-$TempDir = Join-Path $env:TEMP ("ditd-coop-install-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
-[IO.Directory]::CreateDirectory($TempDir) | Out-Null
+$CacheDir = Join-Path $env:LOCALAPPDATA "DITD-Coop-Installer-Cache"
+[IO.Directory]::CreateDirectory($CacheDir) | Out-Null
+
+$SearchDirs = @($ScriptDir, $GameDir, (Get-Location).Path, $CacheDir)
 
 try {
     # 2. 检查 / 安装 .NET 6 Desktop Runtime (x64)
@@ -275,17 +321,15 @@ try {
         Write-Ok ".NET 6 Desktop Runtime (x64) 已就绪。"
     } else {
         Write-Warn "未检测到 .NET 6 Desktop Runtime (x64)，MelonLoader (IL2CPP) 启动需要此运行库。"
-        $localDotnet = Get-ChildItem -LiteralPath $ScriptDir -Filter "windowsdesktop-runtime-6*.exe" -File -ErrorAction SilentlyContinue |
-            Sort-Object LastWriteTime -Descending |
-            Select-Object -First 1
+        $localDotnet = Find-LocalArtifact $SearchDirs "windowsdesktop-runtime-6*.exe" 1048576
         $dotnetExe = $null
         if ($localDotnet) {
-            Write-Info "发现同目录离线安装包: $($localDotnet.Name)"
+            Write-Info "发现本地离线安装包: $($localDotnet.FullName)"
             $dotnetExe = $localDotnet.FullName
         } else {
             $yn = Read-Host "是否自动下载并安装官方 .NET 6.0.36 Desktop Runtime? [Y/n]"
             if ([string]::IsNullOrWhiteSpace($yn) -or $yn.Trim().ToLowerInvariant().StartsWith("y")) {
-                $dotnetExe = Join-Path $TempDir "windowsdesktop-runtime-6.0.36-win-x64.exe"
+                $dotnetExe = Join-Path $CacheDir "windowsdesktop-runtime-6.0.36-win-x64.exe"
                 Download-File $DotnetUrl $dotnetExe ".NET 6.0.36 Desktop Runtime (约 55 MB)"
             } else {
                 Write-Warn "已跳过 .NET 6 安装；如启动报缺少 runtime，请自行安装 .NET 6 Desktop Runtime (x64)。"
@@ -331,20 +375,33 @@ try {
             $needMelon = $false
             Write-Ok "保留现有 MelonLoader。"
         }
+    } elseif ((Test-Path -LiteralPath (Join-Path $GameDir "MelonLoader")) -and -not (Test-Path -LiteralPath $winhttpPath)) {
+        Write-Warn "检测到游戏目录已有 MelonLoader\ 文件夹，但缺少 winhttp.dll（可能被安全软件隔离或未解压完整），将补装 MelonLoader。"
     }
 
     if ($needMelon) {
-        $localMelon = Join-Path $ScriptDir "MelonLoader.x64.zip"
-        if (Test-Path -LiteralPath $localMelon -PathType Leaf) {
-            Write-Info "使用同目录离线包: MelonLoader.x64.zip"
-            $melonZip = $localMelon
+        $scriptHasUnpackedMelon = (Test-Path -LiteralPath (Join-Path $ScriptDir "winhttp.dll") -PathType Leaf) `
+            -and (Test-Path -LiteralPath (Join-Path $ScriptDir "MelonLoader\net6") -PathType Container) `
+            -and (-not [string]::Equals((Resolve-Path -LiteralPath $ScriptDir).Path.TrimEnd("\"), $GameDir.TrimEnd("\"), [StringComparison]::OrdinalIgnoreCase))
+
+        $localMelon = Find-LocalArtifact $SearchDirs "MelonLoader*.zip" 1048576 "*x86*"
+        if ($scriptHasUnpackedMelon) {
+            Write-Info "使用同目录已解压的 MelonLoader 文件..."
+            Copy-ItemTree (Join-Path $ScriptDir "winhttp.dll") (Join-Path $GameDir "winhttp.dll")
+            Copy-ItemTree (Join-Path $ScriptDir "MelonLoader") (Join-Path $GameDir "MelonLoader")
+            Write-Ok "MelonLoader 拷贝完成。"
         } else {
-            $melonZip = Join-Path $TempDir "MelonLoader.x64.zip"
-            Download-File $MelonUrl $melonZip "MelonLoader v0.7.4 (约 24 MB)"
+            if ($localMelon) {
+                Write-Info "使用本地离线包: $($localMelon.FullName)"
+                $melonZip = $localMelon.FullName
+            } else {
+                $melonZip = Join-Path $CacheDir "MelonLoader.x64.zip"
+                Download-File $MelonUrl $melonZip "MelonLoader v0.7.4 (约 24 MB)"
+            }
+            Write-Info "正在解压 MelonLoader 到游戏目录..."
+            Expand-ZipOverwrite $melonZip $GameDir "MelonLoader v0.7.4"
+            Write-Ok "MelonLoader v0.7.4 安装完成。"
         }
-        Write-Info "正在解压 MelonLoader 到游戏目录..."
-        Expand-ZipOverwrite $melonZip $GameDir "MelonLoader v0.7.4"
-        Write-Ok "MelonLoader v0.7.4 安装完成。"
     }
 
     # 4. 安装 DITD Co-op Mod
@@ -384,15 +441,17 @@ try {
         }
         Write-Ok "DITD Co-op 文件拷贝完成。"
     } else {
-        $localCoopZip = Get-ChildItem -LiteralPath $ScriptDir -Filter "ditd-coop-*.zip" -File -ErrorAction SilentlyContinue |
-            Sort-Object LastWriteTime -Descending |
-            Select-Object -First 1
+        $localCoopZip = Find-LocalArtifact $SearchDirs "ditd-coop-*.zip" 10240
         if ($localCoopZip) {
-            Write-Info "使用同目录离线包: $($localCoopZip.Name)"
+            Write-Info "使用本地离线包: $($localCoopZip.FullName)"
             $coopZip = $localCoopZip.FullName
         } else {
             $coopUrl = Resolve-LatestCoopDownloadUrl
-            $coopZip = Join-Path $TempDir "ditd-coop.zip"
+            $coopFileName = [IO.Path]::GetFileName(([Uri]$coopUrl).AbsolutePath)
+            if ([string]::IsNullOrWhiteSpace($coopFileName) -or -not $coopFileName.EndsWith(".zip", [StringComparison]::OrdinalIgnoreCase)) {
+                $coopFileName = "ditd-coop-latest.zip"
+            }
+            $coopZip = Join-Path $CacheDir $coopFileName
             Download-File $coopUrl $coopZip "DITD Co-op 最新 Release"
         }
         Write-Info "正在解压 DITD Co-op 到游戏目录..."
@@ -451,23 +510,25 @@ try {
         Write-Err "Windows 安全中心 / 杀毒软件拦截了压缩包或代理 DLL: $blockedItem"
         Write-Host ""
         Write-Host "原因说明:" -ForegroundColor Yellow
-        Write-Host "  MelonLoader (开源 Unity Mod 加载器，含 winhttp.dll) 常被 Windows Defender 误报拦截。"
+        Write-Host "  MelonLoader (开源 Unity Mod 加载器，通过 winhttp.dll + dobby.dll 注入游戏) 常被 Windows Defender 误报。"
+        Write-Host "  如果目录里的压缩包或 winhttp.dll 突然消失，说明已被 Defender 移入隔离区，本脚本绝不会删除已下载的离线包。"
         Write-Host ""
         Write-Host "处理方法 (请由你确认后手动放行):" -ForegroundColor Yellow
         Write-Host "  1. 打开 [Windows 安全中心] -> [病毒和威胁防护] -> [保护历史记录]"
-        Write-Host "     找到刚才拦截的条目，确认来源为官方 MelonLoader / 本项目后选择 [操作 -> 允许/还原]。"
+        Write-Host "     找到刚才拦截的条目，确认来源为官方 MelonLoader / 本项目后选择 [操作 -> 还原 / 在设备上允许]。"
         Write-Host "  2. 如重复拦截，可在 [病毒和威胁防护设置 -> 管理设置 -> 添加或删除排除项] 中"
         Write-Host "     将以下目录加入排除项:"
         Write-Host "       - 游戏目录: $GameDir"
+        Write-Host "       - 缓存目录: $CacheDir"
         Write-Host "       - 脚本目录: $ScriptDir"
-        Write-Host "  3. 放行后重新双击本脚本即可（已完成的步骤会自动跳过）。"
+        Write-Host "  3. 放行后重新双击本脚本即可（已下载的包保留在缓存目录，无需重新下载）。"
     } else {
         Write-Err "安装失败: $errMsg"
-        Write-Host "如遇 GitHub 下载慢/超时，可手动把 MelonLoader.x64.zip 和 ditd-coop-v0.5.0.zip 放到本脚本同目录后重试。" -ForegroundColor Yellow
+        Write-Host "提示: 已下载成功的离线包保留在缓存目录 ($CacheDir)，重试时无需重新下载。" -ForegroundColor Yellow
+        Write-Host "也可手动把 MelonLoader.x64.zip 和 ditd-coop-v0.5.0.zip 放到本脚本同目录后重试。" -ForegroundColor Yellow
     }
     exit 1
 } finally {
-    if (Test-Path -LiteralPath $TempDir) {
-        Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
-    }
+    Get-ChildItem -LiteralPath $CacheDir -Filter "*.part" -File -ErrorAction SilentlyContinue |
+        Remove-Item -Force -ErrorAction SilentlyContinue
 }
