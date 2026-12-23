@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Text;
 using DitdCoop.Core;
@@ -20,8 +21,13 @@ public sealed class CoopOverlayUi
     private const float BarWidth = 480f;
     private const float BarHeight = 28f;
     private const float BarRightMargin = 120f;
-    private const float PanelWidth = 420f;
-    private const float PanelHeight = 600f;
+    public const float PanelWidth = CoopOverlayGeometry.PanelWidth;
+    public const float PanelHeight = CoopOverlayGeometry.PanelHeight;
+    public const float PanelTop = CoopOverlayGeometry.PanelTop;
+    public const float PanelRightMargin = CoopOverlayGeometry.PanelRightMargin;
+    // 高分屏下 IMGUI 默认 12px 字号偏小，整体等比放大并允许面板内切换。
+    public const float DefaultUiScale = CoopOverlayGeometry.DefaultUiScale;
+    private static readonly float[] UiScaleOptions = { 1f, 1.25f, 1.5f, 1.75f };
     private static readonly string[] SelectableCharacters = { "Cinder", "Lisver", "Nera", "Mango" };
     private static readonly string[] DifficultyOptions = { "D0", "D1", "D2", "D3" };
 
@@ -36,16 +42,42 @@ public sealed class CoopOverlayUi
     private long _lastErrorLogMs;
     private Vector2 _panelScroll;
     private GUIStyle? _statusLabelStyle;
+    private float _uiScale;
+    // IMGUI 每帧至少 Layout+Repaint 两次回调，开面板时的昂贵查询必须节流缓存，否则会明显掉帧。
+    private const long PanelDataRefreshMs = 500;
+    private const long FriendsRefreshMs = 2000;
+    private long _panelDataRefreshedAtMs = -PanelDataRefreshMs;
+    private RunProgressInfo? _cachedRunProgress;
+    private MapStatusSnapshot? _cachedMapStatus;
+    private string _cachedSceneName = string.Empty;
+    private (int Hp, int MaxHp, int Block) _cachedLocalHealth;
+    private bool _cachedSteamAvailable;
+    private List<HandDiceSummary> _cachedHandDice = new();
+    private List<LocalPotionSummary> _cachedPotions = new();
+    private List<Dictionary<string, object?>> _cachedReceivedGifts = new();
+    private long _friendsRefreshedAtMs = -FriendsRefreshMs;
+    private IReadOnlyList<SteamFriendInfo> _cachedFriends = Array.Empty<SteamFriendInfo>();
+    private static readonly RunProgressInfo EmptyRunProgress = new("-", "-", 0, "-", "-", 0, 0, 0, 0);
+    private static readonly MapStatusSnapshot EmptyMapStatus = new("-", "-", 0, "-", 0, 0, "-", false, new List<MapTileSummary>(), new List<MapTileSummary>(), new Dictionary<string, int>());
 
     public CoopOverlayUi(CoopRuntimeController controller)
     {
         _controller = controller ?? throw new ArgumentNullException(nameof(controller));
+        _uiScale = LoadUiScale();
+        _controller.OverlayUiScale = _uiScale;
     }
 
     public void OnGui()
     {
+        Matrix4x4 previousMatrix = GUI.matrix;
         try
         {
+            float scale = _uiScale;
+            if (Math.Abs(scale - 1f) > 0.001f)
+                GUI.matrix = Matrix4x4.TRS(Vector3.zero, Quaternion.identity, new Vector3(scale, scale, 1f));
+            float viewWidth = Screen.width / scale;
+            float viewHeight = Screen.height / scale;
+
             Event? evt = Event.current;
             KeyCode toggleKey = _controller.OverlayToggleKey;
             if (evt != null && evt.type == EventType.KeyDown && evt.keyCode == toggleKey)
@@ -55,14 +87,14 @@ public sealed class CoopOverlayUi
             }
 
             if (ShouldShowStatusBar())
-                DrawStatusBar();
+                DrawStatusBar(viewWidth, viewHeight);
             if (!_controller.NativeHudActive)
             {
-                DrawTeammateHud();
-                DrawBlockerNotice();
+                DrawTeammateHud(viewWidth);
+                DrawBlockerNotice(viewWidth);
             }
             if (_expanded)
-                DrawPanel();
+                DrawPanel(viewWidth, viewHeight);
         }
         catch (Exception ex)
         {
@@ -73,6 +105,38 @@ public sealed class CoopOverlayUi
                 MelonLogger.Warning($"[CoopOverlay] OnGUI failed: {ex.Message}");
             }
         }
+        finally
+        {
+            GUI.matrix = previousMatrix;
+        }
+    }
+
+    private static float LoadUiScale()
+    {
+        float scale = CoopPreferences.Read("OverlayUiScale", DefaultUiScale, "IMGUI overlay scale factor");
+        string? env = Environment.GetEnvironmentVariable("DITD_COOP_UI_SCALE");
+        if (!string.IsNullOrWhiteSpace(env)
+            && float.TryParse(env.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out float parsed)
+            && parsed >= 0.5f && parsed <= 3f)
+            scale = parsed;
+        return scale >= 0.5f && scale <= 3f ? scale : DefaultUiScale;
+    }
+
+    private string CycleUiScale()
+    {
+        int next = 0;
+        for (int i = 0; i < UiScaleOptions.Length; i++)
+        {
+            if (Math.Abs(UiScaleOptions[i] - _uiScale) < 0.01f)
+            {
+                next = (i + 1) % UiScaleOptions.Length;
+                break;
+            }
+        }
+        _uiScale = UiScaleOptions[next];
+        _controller.OverlayUiScale = _uiScale;
+        CoopPreferences.Write("OverlayUiScale", _uiScale, DefaultUiScale, "IMGUI overlay scale factor");
+        return $"ui_scale={Mathf.RoundToInt(_uiScale * 100f)}%";
     }
 
     private void SetExpanded(bool expanded)
@@ -92,10 +156,10 @@ public sealed class CoopOverlayUi
         return false;
     }
 
-    private void DrawStatusBar()
+    private void DrawStatusBar(float viewWidth, float viewHeight)
     {
-        float rightMargin = Math.Max(BarRightMargin, Screen.height * BarRightMargin / 720f);
-        float x = Math.Max(8f, Screen.width - BarWidth - rightMargin);
+        float rightMargin = Math.Max(BarRightMargin, viewHeight * BarRightMargin / 720f);
+        float x = Math.Max(8f, viewWidth - BarWidth - rightMargin);
         var rect = new Rect(x, 6f, BarWidth, BarHeight);
         GUI.Box(rect, string.Empty);
         float buttonWidth = 104f;
@@ -142,13 +206,13 @@ public sealed class CoopOverlayUi
         return sb.ToString();
     }
 
-    private void DrawTeammateHud()
+    private void DrawTeammateHud(float viewWidth)
     {
         CoopSession? session = _controller.Session;
         if (session == null || session.State == CoopSessionState.Disconnected)
             return;
 
-        float x = Math.Max(8f, Screen.width - BarWidth - 8f);
+        float x = Math.Max(8f, viewWidth - BarWidth - 8f);
         string blocker = _controller.RunAdapter?.StatusNotice ?? string.Empty;
         float y = 36f + (string.IsNullOrEmpty(blocker) ? 0f : 28f);
         float width = 360f;
@@ -218,23 +282,68 @@ public sealed class CoopOverlayUi
         return string.Empty;
     }
 
-    private void DrawBlockerNotice()
+    private void DrawBlockerNotice(float viewWidth)
     {
         string notice = _controller.RunAdapter?.StatusNotice ?? string.Empty;
         if (string.IsNullOrEmpty(notice)) return;
-        float width = Math.Min(620f, Screen.width - 32f);
-        float x = Math.Max(8f, (Screen.width - width) / 2f);
+        float width = Math.Min(620f, viewWidth - 32f);
+        float x = Math.Max(8f, (viewWidth - width) / 2f);
         var rect = new Rect(x, 38f, width, 24f);
         GUI.Box(rect, string.Empty);
         GUI.Label(new Rect(rect.x + 8f, rect.y + 3f, rect.width - 16f, rect.height - 6f), notice);
     }
 
-    private void DrawPanel()
+    private void RefreshPanelDataIfDue()
     {
-        float x = Math.Max(8f, Screen.width - PanelWidth - 8f);
-        float maxHeight = Math.Max(260f, Screen.height - 48f);
+        long now = Environment.TickCount64;
+        if (now - _panelDataRefreshedAtMs < PanelDataRefreshMs)
+            return;
+        _panelDataRefreshedAtMs = now;
+        // 查询失败时保留上次缓存或空默认值，避免下帧重复触发昂贵查询。
+        try { _cachedRunProgress = SafeGameApi.ReadRunProgress() ?? _cachedRunProgress ?? EmptyRunProgress; } catch { }
+        try { _cachedMapStatus = SafeGameApi.ReadMapStatus() ?? _cachedMapStatus ?? EmptyMapStatus; } catch { }
+        try { _cachedSceneName = SafeGameApi.GetActiveSceneName() ?? string.Empty; } catch { }
+        try { _cachedLocalHealth = _controller.GetLocalHealthSnapshot(); } catch { }
+        try { _cachedSteamAvailable = _controller.SteamAvailable || (_transportMode == "steam" && SteamProbe(out _)); } catch { }
+        CoopBattleAdapter? adapter = _controller.BattleAdapter;
+        if (adapter != null)
+        {
+            try
+            {
+                BattleSystem? bs = SafeGameApi.FindBattleSystem();
+                _cachedHandDice = bs != null ? SafeGameApi.ReadHandDice(bs) : new List<HandDiceSummary>();
+                _cachedPotions = DitdFramework.SafeGameApi.ReadLocalPotions();
+            }
+            catch { }
+            try { _cachedReceivedGifts = adapter.GetReceivedGiftSummaries() ?? new List<Dictionary<string, object?>>(); } catch { }
+        }
+        else
+        {
+            _cachedHandDice = new List<HandDiceSummary>();
+            _cachedPotions = new List<LocalPotionSummary>();
+            _cachedReceivedGifts = new List<Dictionary<string, object?>>();
+        }
+    }
+
+    private IReadOnlyList<SteamFriendInfo> GetCachedFriends()
+    {
+        long now = Environment.TickCount64;
+        if (now - _friendsRefreshedAtMs >= FriendsRefreshMs)
+        {
+            _friendsRefreshedAtMs = now;
+            try { _cachedFriends = _controller.GetOnlineSteamFriends() ?? Array.Empty<SteamFriendInfo>(); }
+            catch { _cachedFriends = Array.Empty<SteamFriendInfo>(); }
+        }
+        return _cachedFriends;
+    }
+
+    private void DrawPanel(float viewWidth, float viewHeight)
+    {
+        RefreshPanelDataIfDue();
+        float x = Math.Max(PanelRightMargin, viewWidth - PanelWidth - PanelRightMargin);
+        float maxHeight = Math.Max(260f, viewHeight - 48f);
         float panelHeight = Math.Min(PanelHeight, maxHeight);
-        var area = new Rect(x, 38f, PanelWidth, panelHeight);
+        var area = new Rect(x, PanelTop, PanelWidth, panelHeight);
         GUILayout.BeginArea(area, GUI.skin.box);
         _panelScroll = GUILayout.BeginScrollView(_panelScroll);
 
@@ -304,6 +413,12 @@ public sealed class CoopOverlayUi
         if (GUILayout.Button($"HUD Font: {(_controller.NativeHud.IsPixelFontMode ? "Pixel" : "HD (CJK)")}"))
             _lastResult = RunSafely(() => _controller.ToggleHudFontMode());
 
+        string uiScaleLabel = zhUi
+            ? $"面板缩放: {Mathf.RoundToInt(_uiScale * 100f)}%"
+            : $"UI Scale: {Mathf.RoundToInt(_uiScale * 100f)}%";
+        if (GUILayout.Button(uiScaleLabel))
+            _lastResult = RunSafely(() => CycleUiScale());
+
         bool zhResolved = string.Equals(_controller.HudLanguageResolved, "zh-CN", StringComparison.OrdinalIgnoreCase);
         bool gameChinese = zhResolved;
         CoopHudLanguageMode langMode = CoopHudStrings.ParseMode(_controller.HudLanguageMode);
@@ -366,8 +481,7 @@ public sealed class CoopOverlayUi
 
         if (string.Equals(_transportMode, "steam", StringComparison.OrdinalIgnoreCase))
         {
-            bool steamAvailable = _controller.SteamAvailable
-                || SteamProbe(out _);
+            bool steamAvailable = _cachedSteamAvailable;
             if (!steamAvailable)
             {
                 GUILayout.Label("Steam offline - switch to LAN mode");
@@ -397,7 +511,7 @@ public sealed class CoopOverlayUi
                     GUILayout.EndHorizontal();
                 }
 
-                IReadOnlyList<SteamFriendInfo> friends = _controller.GetOnlineSteamFriends();
+                IReadOnlyList<SteamFriendInfo> friends = GetCachedFriends();
                 GUILayout.Label($"Online friends ({friends.Count})");
                 int shown = 0;
                 foreach (SteamFriendInfo friend in friends)
@@ -530,16 +644,15 @@ public sealed class CoopOverlayUi
         if (session == null || session.State == CoopSessionState.Disconnected)
             return;
         CoopRunAdapter? run = _controller.RunAdapter;
-        RunProgressInfo progress = SafeGameApi.ReadRunProgress();
-        MapStatusSnapshot mapStatus = SafeGameApi.ReadMapStatus();
+        RunProgressInfo progress = _cachedRunProgress ?? EmptyRunProgress;
+        MapStatusSnapshot mapStatus = _cachedMapStatus ?? EmptyMapStatus;
         GUILayout.Label("--- Run Progress ---");
         GUILayout.Label($"Area {progress.AreaIndex} {progress.AreaTitle} | State {progress.GameState}/{progress.MapState} | Coord ({mapStatus.CurrentX},{mapStatus.CurrentY})");
         GUILayout.Label($"Battles won: {Math.Max(progress.BattlesWon, run?.BattlesWon ?? 0)} | Gold {progress.Gold} | Node wait: {(run?.NodeBarrierWaiting == true ? run.NodeBarrierType : "-")}");
         string notice = run?.StatusNotice ?? string.Empty;
         if (!string.IsNullOrEmpty(notice))
             GUILayout.Label(notice);
-        string sceneName = string.Empty;
-        try { sceneName = DitdFramework.SafeGameApi.GetActiveSceneName(); } catch { }
+        string sceneName = _cachedSceneName;
         bool onEndScene = string.Equals(sceneName, "GAME_WIN", StringComparison.OrdinalIgnoreCase)
             || string.Equals(sceneName, "GAME_OVER", StringComparison.OrdinalIgnoreCase);
         if (run?.RunFinished == true || onEndScene || (session.State == CoopSessionState.Lobby && !string.IsNullOrEmpty(run?.LastRunSummary)))
@@ -586,8 +699,7 @@ public sealed class CoopOverlayUi
         GUILayout.BeginHorizontal();
         GUILayout.Label($"Gift Hand Die -> P{targetId}", GUILayout.ExpandWidth(true));
         GUILayout.EndHorizontal();
-        BattleSystem? bs = DitdFramework.SafeGameApi.FindBattleSystem();
-        List<HandDiceSummary> hand = bs != null ? DitdFramework.SafeGameApi.ReadHandDice(bs) : new List<HandDiceSummary>();
+        List<HandDiceSummary> hand = _cachedHandDice;
         if (hand.Count == 0)
         {
             GUILayout.Label("No hand dice.");
@@ -614,7 +726,7 @@ public sealed class CoopOverlayUi
             }
         }
 
-        List<Dictionary<string, object?>> received = adapter.GetReceivedGiftSummaries();
+        List<Dictionary<string, object?>> received = _cachedReceivedGifts;
         GUILayout.Label($"Received Gifts ({received.Count})");
         if (received.Count > 0)
         {
@@ -645,7 +757,7 @@ public sealed class CoopOverlayUi
         }
 
         GUILayout.Label($"Support Potion -> P{targetId}");
-        List<LocalPotionSummary> potions = bs != null ? DitdFramework.SafeGameApi.ReadLocalPotions() : new List<LocalPotionSummary>();
+        List<LocalPotionSummary> potions = _cachedPotions;
         if (potions.Count == 0)
         {
             GUILayout.Label("No potions.");
@@ -719,7 +831,7 @@ public sealed class CoopOverlayUi
         GUILayout.Label("--- Post-Battle Donation ---");
         GUILayout.Label("Free 1 HP revive; 1:1 lossless donation (keep >= 1 HP)");
 
-        (int localHp, int _, int __) = _controller.GetLocalHealthSnapshot();
+        (int localHp, int _, int __) = _cachedLocalHealth;
         foreach (int targetId in otherIds)
         {
             session.Teammates.TryGetValue(targetId, out TeammateStatusMessage? status);
@@ -779,13 +891,13 @@ public sealed class CoopOverlayUi
 
         CoopBattleAdapter? adapter = _controller.BattleAdapter;
         CoopRunAdapter? run = _controller.RunAdapter;
-        (int localHp, int localMaxHp, int localBlock) = _controller.GetLocalHealthSnapshot();
+        (int localHp, int localMaxHp, int localBlock) = _cachedLocalHealth;
         IReadOnlyList<int> attackOrder = session.AttackOrder;
         IReadOnlyList<EnemyStateDto>? snapshotEnemies = session.LatestEnemySnapshot?.Enemies;
         string stateHash = session.LatestEnemySnapshot?.StateHash ?? string.Empty;
         string localHash = adapter?.LocalStateHash ?? string.Empty;
         long revision = session.LatestEnemySnapshot?.Revision ?? 0;
-        MapStatusSnapshot mapStatus = SafeGameApi.ReadMapStatus();
+        MapStatusSnapshot mapStatus = _cachedMapStatus ?? EmptyMapStatus;
 
         var sb = new StringBuilder();
         sb.Append("State: ").Append(session.State)

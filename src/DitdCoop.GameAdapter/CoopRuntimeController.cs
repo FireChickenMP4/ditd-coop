@@ -57,6 +57,7 @@ public sealed class CoopRuntimeController
     public UnityEngine.KeyCode OverlayToggleKey { get; set; } = UnityEngine.KeyCode.F9;
     public bool OverlayExpanded { get; private set; }
     public void SetOverlayExpanded(bool expanded) => OverlayExpanded = expanded;
+    public float OverlayUiScale { get; set; } = CoopOverlayUi.DefaultUiScale;
 
     public CoopRuntimeController()
     {
@@ -143,15 +144,13 @@ public sealed class CoopRuntimeController
 
     public bool IsPointerOverOverlayPanel(UnityEngine.Vector2 screenPoint)
     {
-        if (!OverlayExpanded) return false;
-        const float panelWidth = 420f;
-        float maxHeight = Math.Max(260f, UnityEngine.Screen.height - 48f);
-        float panelHeight = Math.Min(600f, maxHeight);
-        float guiX = screenPoint.x;
-        float guiY = UnityEngine.Screen.height - screenPoint.y;
-        float panelX = Math.Max(8f, UnityEngine.Screen.width - panelWidth - 8f);
-        return guiX >= panelX && guiX <= panelX + panelWidth
-            && guiY >= 38f && guiY <= 38f + panelHeight;
+        return CoopOverlayGeometry.IsOverPanel(
+            UnityEngine.Screen.width,
+            UnityEngine.Screen.height,
+            OverlayUiScale,
+            screenPoint.x,
+            screenPoint.y,
+            OverlayExpanded);
     }
 
     public bool SetForceAllUnlockedDebug(bool enabled)

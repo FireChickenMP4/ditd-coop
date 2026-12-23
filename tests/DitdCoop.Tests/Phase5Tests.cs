@@ -341,3 +341,37 @@ public class Phase5IsolatedSaveSeedTests
         Assert.Equal(0, IsolatedSaveSeedCore.ParseSlotFromIsolatedPath("/x/SaveData_RELEASE.bytes"));
     }
 }
+
+public class Phase5OverlayGeometryTests
+{
+    // 1920x1080 默认 1.5x：虚拟面板 x=852..1272、y=38..638（屏幕坐标 y 从下往上 442..1042）
+    [Fact]
+    public void ScaledPanel_HitTest_MatchesVirtualRect()
+    {
+        // 虚拟面板左边缘内侧（换算回屏幕坐标）：旧未缩放判定会漏掉这里
+        Assert.True(CoopOverlayGeometry.IsOverPanel(1920f, 1080f, 1.5f, 1280f, 1080f - 60f, true));
+        // 虚拟面板右侧区域仍命中
+        Assert.True(CoopOverlayGeometry.IsOverPanel(1920f, 1080f, 1.5f, 1900f, 1080f - 700f, true));
+        // 面板左侧战场区域不命中
+        Assert.False(CoopOverlayGeometry.IsOverPanel(1920f, 1080f, 1.5f, 1200f, 1080f - 300f, true));
+        // 面板下方区域不命中（虚拟 y 超过 638）
+        Assert.False(CoopOverlayGeometry.IsOverPanel(1920f, 1080f, 1.5f, 1600f, 60f, true));
+        // 未展开不命中
+        Assert.False(CoopOverlayGeometry.IsOverPanel(1920f, 1080f, 1.5f, 1600f, 1080f - 300f, false));
+    }
+
+    [Fact]
+    public void ScaleOne_Panel_MatchesLegacyUnscaledRect()
+    {
+        Assert.True(CoopOverlayGeometry.IsOverPanel(1920f, 1080f, 1f, 1600f, 1080f - 300f, true));
+        Assert.False(CoopOverlayGeometry.IsOverPanel(1920f, 1080f, 1f, 1480f, 1080f - 300f, true));
+    }
+
+    [Fact]
+    public void SmallScreen_PanelHeightClampsToViewport()
+    {
+        // 1280x720 缩放 1.75x：虚拟高度 411.4，面板高度被裁到 363.4（虚拟 y 38..401.4）
+        Assert.True(CoopOverlayGeometry.IsOverPanel(1280f, 720f, 1.75f, 1200f, 720f - 100f, true));
+        Assert.False(CoopOverlayGeometry.IsOverPanel(1280f, 720f, 1.75f, 1200f, 5f, true));
+    }
+}
