@@ -86,7 +86,7 @@ secret_patterns = [
     re.compile(r"(?<![0-9])(?:10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|192\.168\.[0-9]{1,3}\.[0-9]{1,3}|172\.(?:1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3})(?![0-9])"),
 ]
 text_exts = {
-    ".cs", ".csproj", ".sln", ".props", ".md", ".txt", ".sh", ".ps1", ".py", ".yml", ".yaml",
+    ".cs", ".csproj", ".sln", ".props", ".md", ".txt", ".sh", ".ps1", ".bat", ".py", ".yml", ".yaml",
     ".json", ".cfg", ".xml", ".gitignore", ".editorconfig",
 }
 for path in tracked:

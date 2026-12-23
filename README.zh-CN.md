@@ -50,6 +50,13 @@
 
 前置条件：正版《Die in the Dungeon》`120.0f2`（Windows x64）、[MelonLoader v0.7.4](https://melonwiki.xyz/)（x64，游戏目录需有 `winhttp.dll` 与 `MelonLoader/`，并安装 .NET 6 Desktop Runtime）。
 
+### 一键安装（推荐）
+
+- **Windows**：直接双击 [`scripts/install-ditd-coop.bat`](scripts/install-ditd-coop.bat) —— 自动定位 Steam 游戏目录、检查/安装 .NET 6 Desktop Runtime、安装 MelonLoader v0.7.4 与最新联机 Mod（同目录放离线包时优先离线安装）。
+- **Linux / Steam Deck**：执行 `bash scripts/install-ditd-coop.sh` —— 自动定位 Steam 库与 Proton prefix，安装 MelonLoader、联机 Mod 与 .NET 6（同目录放离线包时优先离线安装）；随后按提示在 Steam 启动选项添加 `WINEDLLOVERRIDES="winhttp=n,b" %command%`。
+
+### 手动安装
+
 1. 下载 Release 中的 `ditd-coop-v0.5.0.zip` 并解压合并到游戏目录：
    - `Mods/DitdFramework.dll`、`Mods/DitdCoop.GameAdapter.dll`
    - `UserLibs/DitdCoop.Protocol.dll`、`DitdCoop.Core.dll`、`DitdCoop.Transport.Lan.dll`、`DitdCoop.Transport.Steam.dll`

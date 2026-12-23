@@ -52,6 +52,13 @@ An unofficial, MIT-licensed project for **Die in the Dungeon** (Windows x64 IL2C
 
 Prerequisites: a legitimate copy of **Die in the Dungeon** `120.0f2` (Windows x64), [MelonLoader v0.7.4](https://melonwiki.xyz/) (x64; the game directory must contain `winhttp.dll` and `MelonLoader/`, plus .NET 6 Desktop Runtime).
 
+### One-Click Installers (Recommended)
+
+- **Windows**: double-click [`scripts/install-ditd-coop.bat`](scripts/install-ditd-coop.bat) — auto-detects the Steam game folder, checks/installs .NET 6 Desktop Runtime, installs MelonLoader v0.7.4 and the latest co-op release (uses offline files in the same folder first if present).
+- **Linux / Steam Deck**: run `bash scripts/install-ditd-coop.sh` — auto-detects Steam libraries and Proton prefix, installs MelonLoader, co-op mod, and .NET 6 into Proton compatdata (uses offline files in the same folder first if present); then add `WINEDLLOVERRIDES="winhttp=n,b" %command%` to Steam launch options.
+
+### Manual Install
+
 1. Download `ditd-coop-v0.5.0.zip` from the Release and extract/merge it into the game directory:
    - `Mods/DitdFramework.dll`, `Mods/DitdCoop.GameAdapter.dll`
    - `UserLibs/DitdCoop.Protocol.dll`, `DitdCoop.Core.dll`, `DitdCoop.Transport.Lan.dll`, `DitdCoop.Transport.Steam.dll`
