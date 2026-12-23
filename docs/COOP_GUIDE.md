@@ -1,66 +1,68 @@
-# Die in the Dungeon 双人合作联机指南（v0.5.0）
+# Die in the Dungeon 2-Player Co-op Guide (v0.5.0)
 
-本项目是面向正版《Die in the Dungeon》的非官方、非商业开源 Mod（MIT License）。v0.5.0 消息格式沿用协议 `0.4.0`（框架 `DitdFramework` 版本 `0.2.0`），联机双方需同为 v0.5.0（握手校验 `CoopVersion`），通过 MelonLoader 在游戏运行时加载，不包含任何游戏本体文件或资源。
+[English](COOP_GUIDE.md) | [简体中文](COOP_GUIDE.zh-CN.md)
 
-## 1. 安装
+This is an unofficial, non-commercial MIT-licensed mod for a legitimate copy of **Die in the Dungeon**. v0.5.0 keeps protocol `0.4.0` (framework `DitdFramework` `0.2.0`). Both players must run v0.5.0 (handshake checks `CoopVersion`). It loads at runtime through MelonLoader and ships no game files or assets.
 
-1. 通过 Steam 安装正版《Die in the Dungeon》（Windows x64，游戏版本 `120.0f2`）。
-2. 安装 MelonLoader `v0.7.4`（x64）到游戏目录；确保游戏目录存在 `winhttp.dll` 与 `MelonLoader/`，并已安装 .NET 6 Desktop Runtime。
-3. 解压 `ditd-coop-v0.5.0.zip` 到游戏目录并合并覆盖：
+## 1. Installation
+
+1. Install the legitimate **Die in the Dungeon** via Steam (Windows x64, game version `120.0f2`).
+2. Install MelonLoader `v0.7.4` (x64) into the game directory; ensure `winhttp.dll` and `MelonLoader/` exist and .NET 6 Desktop Runtime is installed.
+3. Extract `ditd-coop-v0.5.0.zip` into the game directory and merge/overwrite:
    - `Mods/DitdFramework.dll`
    - `Mods/DitdCoop.GameAdapter.dll`
    - `UserLibs/DitdCoop.Protocol.dll`
    - `UserLibs/DitdCoop.Core.dll`
    - `UserLibs/DitdCoop.Transport.Lan.dll`
    - `UserLibs/DitdCoop.Transport.Steam.dll`
-4. 启动游戏，联机模式会自动启用隔离存档与合规拦截，不会写入原版存档。
+4. Launch the game. Co-op automatically enables isolated saves and compliance blocking and never writes to vanilla saves.
 
-## 2. 联机传输模式
+## 2. Connection Modes
 
-### 2.1 Steam P2P 好友大厅（推荐）
+### 2.1 Steam P2P Friend Lobby (Recommended)
 
-- 双方登录 Steam 并启动游戏，按 `F9` 打开联机面板，连接区选择 `Steam P2P`。
-- Host 点击 `[Create Steam Lobby]`，面板会显示 `Lobby ID`，点击 `[Copy]` 可复制。
-- Host 点击 `[Invite Friend]` 打开 Steam 好友邀请界面，或直接点击在线好友列表中的 `[Invite]`。
-- Client 在 Steam 接受邀请后会自动加入大厅；也可以手动输入 `Lobby ID` 点击 `[Join Lobby]`。
-- 若 Steam 未初始化（离线或未启动客户端），面板会提示 `Steam offline - switch to LAN mode`，此时可切换到 LAN TCP。
+- Both players sign in to Steam and launch the game, press `F9` to open the panel, and choose `Steam P2P`.
+- Host clicks `[Create Steam Lobby]`; the panel shows a `Lobby ID` with a `[Copy]` button.
+- Host clicks `[Invite Friend]` to open the Steam invite overlay, or clicks `[Invite]` on an online friend card.
+- The client accepts the Steam invite to join automatically, or enters the `Lobby ID` and clicks `[Join Lobby]`.
+- If Steam is unavailable (offline or client not running), the panel shows `Steam offline - switch to LAN mode`; switch to LAN TCP.
 
-### 2.2 LAN / ZeroTier 回退
+### 2.2 LAN / ZeroTier Fallback
 
-- 面板连接区切换到 `LAN TCP`。
-- Host 填写端口（默认 `17900`）点击 `[Host]`；Client 填写 Host 的局域网或 ZeroTier IP 与端口点击 `[Join]`。
-- 连接建立后双方角色、难度与 `Ready` 状态会同步到大厅；Host 点击 `[Start Run]` 开局。
+- Switch the connection section to `LAN TCP`.
+- Host enters a port (default `17900`) and clicks `[Host]`; Client enters the host's LAN/ZeroTier IP and port and clicks `[Join]`.
+- Once connected, characters, difficulty and `Ready` state sync to the lobby; Host clicks `[Start Run]`.
 
-## 3. 游戏内交互（原生风格联机 HUD）
+## 3. In-Game Interactions (Native-Style Co-op HUD)
 
-- **可折叠左上角队友栏**：默认收起为左上角小胶囊 `[队友 P1:20/20 >]` / `[Party P1:20/20 >]`，点击展开紧凑队友明细卡（仅远端队友），显示角色徽标、生命/护盾、能量 `E`、手牌/棋盘 `H/B`、前后排与状态徽标；展开状态持久化到 MelonPreferences，也可在 F9 面板切换。
-- **战场全身动画替身与原生血心克隆**：队友使用纯视觉全身 Animator 替身与本地玩家并排站位，头顶克隆原生 `EntityCanvas` 视觉树（像素红心、液面数字与蓝盾），脚下暖深棕金边名牌提供 `[换]`/`[Swap]` 与 `[棋盘]`/`[Board]` 按钮；可双端同步交换受击顺序与站位。
-- **查看队友实时棋盘（只读）**：战斗中点击 `[棋盘]`/`[Board]` 或按 `Tab` 打开原位只读覆盖层，复用本地原生棋盘底图、格位与克隆骰子展示队友棋盘及手牌；`Esc`/`Tab`/`[返回]` 关闭，绝不修改本地棋盘真实状态。
-- **点击 + 拖放双支持赠骰**：`SelectDice` 阶段选中己方手牌骰子后，队友全身外围会出现青金脉冲提示框；既可以先点击手牌再点击队友替身/队友卡/查看器空位，也可以**按住手牌骰子直接拖到队友全身热区或查看器空位后松开左键**完成赠骰。两条通道共享去重门，同一次点击/松手不会重复送出两颗骰子。受赠骰子在接收方棋盘内可自由拖动换格且不扣能量；移出棋盘自动拦截并退还赠出方手牌与能量；若留在棋盘上打出，下一回合会从接收方全部牌堆清除并归还赠出方弃牌堆。
-- **直觉跨玩家药水支援**：`SelectDice` 阶段持有可支援队友的药水时，队友脚下名牌下方会出现快捷按钮；也可在原版药水栏按住 `Shift` 点击药水快捷支援。
-- **战后分血**：战斗胜利后，队友脚下名牌下方会出现 `[+1]` `[+3]` `[均分]`/`[Even]` 按钮，按 1:1 无损比例分血且强制保留自身至少 1 HP。
-- **顶部状态提示条与 Toast**：`D1` 徽章下方、`FINISH` 上方安全区显示等待 Ready、节点离场等待、断线重连、换位/赠骰/分血 Toast。
-- **自动跟随游戏语言（中/英双语）与 HUD 字体**：HUD 默认 `Auto` 跟随游戏语言，可切换中文/英文并持久化；字体支持 HD（拉丁 `LiberationSans SDF` + 中文 fallback `NotoSansSC-Bold LW`，运行时自检 `missing_cjk_count == 0`）与像素字体切换。
+- **Collapsible top-left party panel**: collapsed by default into a small pill `[队友 P1:20/20 >]` / `[Party P1:20/20 >]`. Clicking expands compact remote-teammate cards showing badge, HP/shield, energy `E`, hand/board `H/B`, front/back slot and status badges. Expansion state persists in MelonPreferences and can also be toggled from the F9 panel.
+- **Battlefield animated avatars and cloned native hearts**: teammates use pure-visual full-body Animator avatars aligned with the local player, with cloned native `EntityCanvas` visuals (pixel heart, liquid fill number, native blue shield). A warm dark-gold nameplate at their feet provides `[Swap]`/`[换]` and `[Board]`/`[棋盘]` buttons; attack order and positions can be swapped in sync on both ends.
+- **Read-only teammate board viewer**: in battle, click `[Board]`/`[棋盘]` or press `Tab` to open an in-place read-only overlay reusing the local native board texture, slots and cloned dice to show the teammate's board and hand. `Esc`/`Tab`/`[Back]` closes it; it never mutates the real local board.
+- **Click + drag-release gifting**: during `SelectDice`, selecting a hand die highlights teammate avatars with a pulsing cyan-gold frame. You can either click the die then click a teammate avatar/card/empty viewer slot, or **hold the hand die and drag it onto a teammate hotzone or viewer empty slot and release the left mouse button**. Both paths share a dedup gate so one click or release never sends two dice. Received dice can be freely dragged between board slots without energy cost; moving one off-board intercepts and refunds the sender's hand/energy; if played on the board, it is purged from all receiver piles next turn and returned to the sender's discard pile.
+- **Cross-player potion support**: during `SelectDice`, potions that can help a teammate show quick buttons under the teammate nameplate; holding `Shift` and clicking a potion in the native potion bar also supports the teammate.
+- **Post-battle health sharing**: after winning a battle, `[+1]` `[+3]` `[Even]`/`[均分]` buttons appear under teammate nameplates. Health is shared 1:1 without loss and the donor always keeps at least 1 HP.
+- **Top status notices and toasts**: the safe area below the `D1` badge and above `FINISH` shows Ready/node-barrier/reconnect/swap/gift/donation toasts.
+- **Game language auto-follow (Chinese/English) and HUD font**: HUD defaults to `Auto` following the game language and can switch between Chinese/English persistently. Fonts support HD (Latin `LiberationSans SDF` + Chinese fallback `NotoSansSC-Bold LW`, runtime self-check `missing_cjk_count == 0`) and pixel font.
 
-## 4. 存档继承、无水印体验与合规开关
+## 4. Save Inheritance, Watermark-Free Experience and Compliance Switches
 
-- **首次进入联机只读继承原版存档**：首次启动联机且隔离档 `SaveData_COOP_slot{n}.bytes` 不存在时，自动只读拷贝同目录原版存档（`SaveData_RELEASE.bytes` / `SaveData_RELEASE_slot{n}.bytes`）作为隔离初始档，先写 `.seed.tmp` 再原子移动；原版存档全程只读，SHA-256 零变动。后续联机进度写入隔离档。
-- **默认无水印**：`Unlock All (Debug)` 默认关闭，不再开启 `Unlockables.ForceMode = ForceAllUnlockedAndSeen`，左上角 `Debug Unlockables Mode: ForceAllUnlockedAndSeen` 水印彻底消失；F9 面板设置区可手动切换 `Unlock All (Debug): Off / On` 并持久化。
-  - 自动化测试环境可用环境变量 `DITD_COOP_FORCE_UNLOCK=1` 临时覆盖为开启。
-- **联机成就与排行榜拆分**：
-  - `Co-op Achievements: Blocked (Default)`（默认禁用）：隔离态下 AchievementTracker、SteamLeaderboard 与 SteamStats 写入均被拦截；
-  - F9 面板可切换为 `Co-op Achievements: Allowed`（中文 `联机成就: 允许`）并持久化，开启时排行榜与统计仍保持强制拦截并提示；
-  - DevBridge 命令 `coop_set_allow_achievements <on|off>` 与 `compliance_status`/`coop_compliance_status` 可查询当前状态与拦截计数。
-- **粘性隔离**：隔离期间已开局后关闭联机会保持隔离直到重启游戏，避免联机内存态写回原版存档。
+- **First co-op entry read-only vanilla save inheritance**: when the isolated save `SaveData_COOP_slot{n}.bytes` does not exist on first co-op launch, the mod performs a one-time read-only copy of the vanilla save in the same directory (`SaveData_RELEASE.bytes` / `SaveData_RELEASE_slot{n}.bytes`) into the isolated initial slot via `.seed.tmp` + atomic move. Vanilla saves remain read-only with unchanged SHA-256 throughout; later co-op progress writes to the isolated save.
+- **No debug watermark by default**: `Unlock All (Debug)` defaults to Off and no longer enables `Unlockables.ForceMode = ForceAllUnlockedAndSeen`, so the top-left `Debug Unlockables Mode: ForceAllUnlockedAndSeen` watermark is completely gone. The F9 settings section can toggle `Unlock All (Debug): Off / On` persistently.
+  - Automated test environments can override it with `DITD_COOP_FORCE_UNLOCK=1`.
+- **Split co-op achievements and leaderboards**:
+  - `Co-op Achievements: Blocked (Default)`: in isolation, AchievementTracker, SteamLeaderboard and SteamStats writes are all blocked by default;
+  - The F9 panel can toggle to `Co-op Achievements: Allowed` (Chinese `联机成就: 允许`) persistently; leaderboards and stats remain force-blocked with a notice;
+  - DevBridge commands `coop_set_allow_achievements <on|off>` and `compliance_status` / `coop_compliance_status` expose current state and blocked counters.
+- **Sticky isolation**: once a run has started during isolation, turning co-op off keeps isolation active until the game process exits, preventing co-op memory state from being written back to vanilla saves.
 
-## 5. 战斗断线重连
+## 5. Battle Disconnect Rejoin
 
-- Host 在局内保留权威敌人账本、会话 Token、Lobby 槽位、受击顺序与节点屏障状态，不会因 Client 掉线炸局。
-- Client 异常退出后重新启动游戏，`F9` 面板重新加入同一大厅（或接受同一 Steam 邀请）；Host 自动识别为局内重连并下发 `RunRejoinSnapshot`。
-- Client 优先从隔离存档 `SaveData_COOP_slot{n}.bytes` 恢复卡组、圣物、药水与地图进度；存档缺失或种子不匹配时会以相同种子重新开局并追赶当前战斗。
-- 进入战斗后客户端对齐敌人 HP/格挡/Modifier、死亡态、倒地/Ready、受击顺序与血量，并同步刷新原生 `TURN` 文本。
+- Host keeps the authoritative enemy ledger, session token, lobby slots, attack order and node barrier state while a client is down.
+- After an abnormal client exit, relaunch the game and join the same lobby from the F9 panel (or accept the same Steam invite); Host detects an in-run rejoin and sends `RunRejoinSnapshot`.
+- The client restores deck, relics, potions and map progress from `SaveData_COOP_slot{n}.bytes`; if the save is missing or seed-mismatched, it starts over with the same seed and catches up with the current battle.
+- On entering battle, the client aligns enemy HP/block/modifiers, death state, downed/Ready flags, attack order and health, and refreshes the native `TURN` text.
 
-## 6. Vanilla / Co-op 一键切换脚本
+## 6. Vanilla / Co-op One-Click Switcher
 
 ```bash
 # Linux / Proton / Steam Deck
@@ -78,15 +80,15 @@ pwsh -File scripts/ditd-switch-mode.ps1 coop
 pwsh -File scripts/ditd-switch-mode.ps1 -GameDir "C:\...\Die in the Dungeon" status
 ```
 
-脚本通过隔离停用目录 `.ditd-coop-disabled/` 无损移入/移出 `winhttp.dll`（优先停用，Vanilla 模式零 MelonLoader 加载开销）；不存在 `winhttp.dll` 时切换 `Mods/Ditd*.dll`。重复切换幂等，且绝不会触碰任何 `SaveData*.bytes` 存档文件。
+The scripts losslessly move `winhttp.dll` into/out of the `.ditd-coop-disabled/` directory (disabling `winhttp.dll` first gives zero MelonLoader loading overhead in Vanilla mode). If `winhttp.dll` is absent, they switch `Mods/Ditd*.dll` instead. Repeated switching is idempotent and never touches any `SaveData*.bytes` save file.
 
-## 7. 诊断与故障恢复
+## 7. Diagnostics and Recovery
 
-- `F9` 面板保留：
-  - `[Dump Snapshot]` / `[导出日志快照]`：将当前会话/队友/棋盘/牌堆/赠骰与最近事件写入 `UserData/DitdCoop_Diagnostics.jsonl`（滚动保留最近 3 份，单文件上限 5MB），也支持 DevBridge `coop_dump_diag`；
-  - `[Force Resync]`：请求 Host 重发权威敌人快照与当前回合屏障；
-  - `[Force Unlock]`：卡在节点/回合屏障时释放本地屏障并重放原生收尾；
-  - `[Back to Lobby]`：结束当前结算并切回标题大厅；
-  - 设置区：`Co-op Achievements`、`Unlock All (Debug)`、`HUD Font`、`HUD Lang`、`Party Panel`。
-- `coop_ui_status` 暴露 `teammate_board_*`（`face_ratio >= 0.35`、`visual_mode=native_visual_dice`）、`missing_cjk_count`、`gift_hotzones`、`teammate_board_slot_hits` 等实时诊断字段供自动化验收。
-- 若出现严重状态不一致，建议双方回到标题后重新建房；联机存档隔离会保持到游戏进程退出。
+- The `F9` panel keeps:
+  - `[Dump Snapshot]` / `[导出日志快照]`: writes session/teammates/board/piles/gifts and recent events to `UserData/DitdCoop_Diagnostics.jsonl` (keeps the last 3 rotated files, 5 MB cap each); also available via DevBridge `coop_dump_diag`;
+  - `[Force Resync]`: asks Host to resend the authoritative enemy snapshot and current turn barrier;
+  - `[Force Unlock]`: releases local barriers and replays native finishing when stuck on node/turn barriers;
+  - `[Back to Lobby]`: finishes current resolution and returns to the title lobby;
+  - Settings section: `Co-op Achievements`, `Unlock All (Debug)`, `HUD Font`, `HUD Lang`, `Party Panel`.
+- `coop_ui_status` exposes live diagnostics including `teammate_board_*` (`face_ratio >= 0.35`, `visual_mode=native_visual_dice`), `missing_cjk_count`, `gift_hotzones`, `teammate_board_slot_hits`, etc.
+- If state becomes severely desynced, both players should return to title and host a new session; save isolation stays sticky until the game process exits.

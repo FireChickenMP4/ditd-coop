@@ -36,6 +36,8 @@ require_file "$ROOT/src/DitdCoop.Transport.Lan/bin/$CONFIG/DitdCoop.Transport.La
 require_file "$ROOT/src/DitdCoop.Transport.Steam/bin/$CONFIG/DitdCoop.Transport.Steam.dll"
 require_file "$ROOT/docs/COOP_GUIDE.md"
 require_file "$ROOT/docs/FRAMEWORK_GUIDE.md"
+require_file "$ROOT/docs/FRAMEWORK_GUIDE.zh-CN.md"
+require_file "$ROOT/docs/COOP_GUIDE.zh-CN.md"
 require_file "$ROOT/scripts/ditd-switch-mode.sh"
 require_file "$ROOT/scripts/ditd-switch-mode.ps1"
 require_file "$ROOT/LICENSE"
@@ -53,15 +55,17 @@ cp "$ROOT/scripts/ditd-switch-mode.sh" "$COOP_STAGE_DIR/scripts/"
 cp "$ROOT/scripts/ditd-switch-mode.ps1" "$COOP_STAGE_DIR/scripts/"
 cp "$ROOT/docs/COOP_GUIDE.md" "$COOP_STAGE_DIR/COOP_GUIDE.md"
 cp "$ROOT/docs/COOP_GUIDE.md" "$COOP_STAGE_DIR/docs/COOP_GUIDE.md"
+cp "$ROOT/docs/COOP_GUIDE.zh-CN.md" "$COOP_STAGE_DIR/docs/COOP_GUIDE.zh-CN.md"
 cp "$ROOT/LICENSE" "$COOP_STAGE_DIR/LICENSE"
 
 cp "$ROOT/src/DitdFramework/bin/$CONFIG/DitdFramework.dll" "$FRAMEWORK_STAGE_DIR/Mods/"
 cp "$ROOT/docs/FRAMEWORK_GUIDE.md" "$FRAMEWORK_STAGE_DIR/FRAMEWORK_GUIDE.md"
+cp "$ROOT/docs/FRAMEWORK_GUIDE.zh-CN.md" "$FRAMEWORK_STAGE_DIR/FRAMEWORK_GUIDE.zh-CN.md"
 cp "$ROOT/LICENSE" "$FRAMEWORK_STAGE_DIR/LICENSE"
 
 rm -f "$COOP_ZIP_PATH" "$FRAMEWORK_ZIP_PATH"
 ( cd "$COOP_STAGE_DIR" && zip -q -X -r "$COOP_ZIP_PATH" LICENSE COOP_GUIDE.md Mods UserLibs docs scripts )
-( cd "$FRAMEWORK_STAGE_DIR" && zip -q -X -r "$FRAMEWORK_ZIP_PATH" LICENSE FRAMEWORK_GUIDE.md Mods )
+( cd "$FRAMEWORK_STAGE_DIR" && zip -q -X -r "$FRAMEWORK_ZIP_PATH" LICENSE FRAMEWORK_GUIDE.md FRAMEWORK_GUIDE.zh-CN.md Mods )
 
 scan_zip() {
     local zip_path="$1"
@@ -75,6 +79,7 @@ if mode == "coop":
         "LICENSE",
         "COOP_GUIDE.md",
         "docs/COOP_GUIDE.md",
+        "docs/COOP_GUIDE.zh-CN.md",
         "scripts/ditd-switch-mode.sh",
         "scripts/ditd-switch-mode.ps1",
         "Mods/DitdFramework.dll",
@@ -88,6 +93,7 @@ elif mode == "framework":
     expected = {
         "LICENSE",
         "FRAMEWORK_GUIDE.md",
+        "FRAMEWORK_GUIDE.zh-CN.md",
         "Mods/DitdFramework.dll",
     }
 else:
